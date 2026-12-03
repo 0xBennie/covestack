@@ -1,0 +1,570 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+
+export interface CoveMcpContext {
+  daemonUrl: string;
+  defaultProjectId?: string;
+  defaultSessionId?: string;
+  defaultGoalId?: string;
+  spawnDepth?: number;
+}
+
+export function createCoveMcpServer(context: CoveMcpContext): McpServer {
+  const daemonUrl = context.daemonUrl.replace(/\/+$/, '');
+  const server = new McpServer({
+    name: 'coveworker-pmo',
+    version: '0.2.0',
+  });
+
+  async function api<T>(urlPath: string, init?: RequestInit): Promise<T> {
+    const res = await fetch(`${daemonUrl}${urlPath}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-cove-actor': 'agent',
+        ...(init?.headers || {}),
+      },
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`Daemon API ${res.status} (${urlPath}): ${text}`);
+    }
+    return text ? (JSON.parse(text) as T) : ({} as T);
+  }
+
+  async function resolveProjectId(projectId?: string): Promise<string> {
+    if (projectId) return projectId;
+    if (context.defaultProjectId) return context.defaultProjectId;
+    const projects = await api<Array<{ id: string }>>('/api/projects');
+    if (projects.length === 0) {
+      throw new Error('No projects found in CoveWorker.');
+    }
+    return projects[0].id;
+  }
+
+  function okJson(data: unknown) {
+    return {
+      content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+    };
+  }
+
+  server.tool(
+    'board_read',
+    '读取项目看板快照（第一性原理、任务列表 Goals、待处理灵感 Ideas、待拍板决策 Decisions、Worktrees 与活跃 Runs）',
+    {
+      projectId: z.string().optional().describe('项目 ID；留空则使用当前会话项目或默认项目'),
+    },
+    async ({ projectId }) => {
+      const pid = await resolveProjectId(projectId);
+      const data = await api(`/api/projects/${encodeURIComponent(pid)}/board`);
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'board_update_principles',
+    '更新项目第一性原理文档',
+    {
+      projectId: z.string().optional(),
+      firstPrinciples: z.string().describe('项目第一性原理 Markdown 文本'),
+    },
+    async ({ projectId, firstPrinciples }) => {
+      const pid = await resolveProjectId(projectId);
+      const data = await api(`/api/projects/${encodeURIComponent(pid)}/principles`, {
+        method: 'PATCH',
+        body: JSON.stringify({ firstPrinciples }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'goal_upsert',
+    '新增或更新看板任务 Goal（含阶段负责 Genie 分配 stageAssignments 与主/支线 track）',
+    {
+      projectId: z.string().optional(),
+      goalId: z.string().optional().describe('更新现有 Goal 时传入；省略则创建新 Goal'),
+      title: z.string().optional(),
+      description: z.string().optional(),
+      horizon: z.enum(['near', 'mid', 'far']).optional(),
+      status: z
+        .enum([
+          'not_started',
+          'developing',
+          'awaiting_test',
+          'testing',
+          'awaiting_acceptance',
+          'needs_decision',
+          'done',
+        ])
+        .optional(),
+      track: z.enum(['main', 'side', 'watcher']).optional(),
+      acceptanceMode: z.enum(['ai_auto', 'human']).optional(),
+      assignedRoleId: z.string().nullable().optional(),
+      stageAssignments: z
+        .object({
+          plan: z.string().nullable().optional(),
+          develop: z.string().nullable().optional(),
+          test: z.string().nullable().optional(),
+          accept: z.string().nullable().optional(),
+        })
+        .optional(),
+      priority: z.number().int().min(1).max(5).optional(),
+    },
+    async ({ projectId, goalId, ...fields }) => {
+      const pid = await resolveProjectId(projectId);
+      const data = goalId
+        ? await api(`/api/goals/${encodeURIComponent(goalId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(fields),
+          })
+        : await api('/api/goals', {
+            method: 'POST',
+            body: JSON.stringify({
+              projectId: pid,
+              ...fields,
+              title: fields.title || '未命名任务',
+            }),
+          });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'goal_delete',
+    '删除单个看板任务 Goal（受服务端决策审批守卫保护：必须先通过 decision_create 创建决策卡并由用户拍板 approved 后传入 decisionId）',
+    {
+      goalId: z.string().describe('要删除的 Goal ID'),
+      decisionId: z.string().describe('已批准（approved）的人类决策卡 ID'),
+    },
+    async ({ goalId, decisionId }) => {
+      const data = await api(
+        `/api/goals/${encodeURIComponent(goalId)}?decisionId=${encodeURIComponent(decisionId)}`,
+        { method: 'DELETE' }
+      );
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'goals_clear',
+    '批量清空项目看板任务（受服务端决策审批守卫保护：必须先调用 decision_create 等待用户拍板 approved 后传入 decisionId）',
+    {
+      projectId: z.string().optional(),
+      decisionId: z.string().describe('已批准（approved）的人类决策卡 ID'),
+      horizon: z.enum(['near', 'mid', 'far']).optional().describe('可选：仅清空指定视野区间'),
+      includeDoneOnly: z.boolean().optional().describe('可选：若为 true 则仅清空 done 状态任务'),
+    },
+    async ({ projectId, decisionId, horizon, includeDoneOnly }) => {
+      const pid = await resolveProjectId(projectId);
+      const data = await api(`/api/projects/${encodeURIComponent(pid)}/goals/clear`, {
+        method: 'POST',
+        body: JSON.stringify({
+          decisionId,
+          horizon,
+          includeDoneOnly: Boolean(includeDoneOnly),
+        }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'idea_triage',
+    '更新灵感箱 Idea 分拣状态（scheduled / merged / conflict / archived）',
+    {
+      ideaId: z.string(),
+      status: z.enum(['inbox', 'scheduled', 'merged', 'conflict', 'archived']),
+      linkedGoalId: z.string().optional(),
+      pmoNote: z.string().optional(),
+      conflictReason: z.string().optional(),
+    },
+    async ({ ideaId, ...body }) => {
+      const data = await api(`/api/ideas/${encodeURIComponent(ideaId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'decision_create',
+    '生成人类拍板决策卡（并在当前对话中联立可点击选项卡；危险/批量删除操作前必调）',
+    {
+      projectId: z.string().optional(),
+      goalId: z.string().optional(),
+      sessionId: z.string().optional().describe('发起决策卡的对话 Session ID；默认当前会话'),
+      title: z.string(),
+      summary: z.string(),
+      recommendation: z.string(),
+      options: z
+        .array(
+          z.object({
+            id: z.string(),
+            label: z.string(),
+            consequence: z.string().default(''),
+          })
+        )
+        .min(1),
+      riskType: z
+        .enum(['normal', 'frontend_ux', 'high_risk_guard', 'review_limit', 'db_destructive'])
+        .default('normal'),
+    },
+    async ({ projectId, goalId, sessionId, ...rest }) => {
+      const pid = await resolveProjectId(projectId);
+      const sid = sessionId || context.defaultSessionId;
+      const gid = goalId ?? context.defaultGoalId ?? undefined;
+      const data = await api('/api/decisions', {
+        method: 'POST',
+        body: JSON.stringify({
+          projectId: pid,
+          goalId: gid,
+          sessionId: sid,
+          ...rest,
+        }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'ask_question',
+    '在当前对话流中弹出轻量级「渐进澄清提问卡」（适用于 /grill-me 需求对齐与交互选择题，不会污染待拍板看板）',
+    {
+      sessionId: z.string().optional().describe('目标会话 ID；默认当前会话'),
+      questions: z
+        .array(
+          z.object({
+            id: z.string().optional(),
+            question: z.string(),
+            options: z
+              .array(
+                z.object({
+                  id: z.string().optional(),
+                  label: z.string(),
+                  recommended: z.boolean().optional(),
+                })
+              )
+              .min(1),
+          })
+        )
+        .min(1)
+        .max(5),
+    },
+    async ({ sessionId, questions }) => {
+      const sid = sessionId || context.defaultSessionId;
+      if (!sid) {
+        throw new Error('sessionId is required for ask_question.');
+      }
+      const data = await api(`/api/sessions/${encodeURIComponent(sid)}/questions`, {
+        method: 'POST',
+        body: JSON.stringify({ questions }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'loop_schedule',
+    '管理当前会话的 Daemon 定时巡检任务（/loop）：创建、查询、暂停、恢复或取消周期巡检',
+    {
+      action: z.enum(['create', 'list', 'pause', 'resume', 'cancel']).default('list'),
+      projectId: z.string().optional(),
+      sessionId: z.string().optional(),
+      goalId: z.string().optional(),
+      loopId: z.string().optional(),
+      prompt: z.string().optional().describe('action=create 时的巡检指令'),
+      intervalSec: z.number().int().min(10).max(86400).optional().describe('巡检周期秒数（最少 10 秒）'),
+      maxRuns: z.number().int().min(1).max(200).optional().describe('最大执行轮次，默认 10'),
+    },
+    async ({ action, projectId, sessionId, goalId, loopId, prompt, intervalSec, maxRuns }) => {
+      const pid = await resolveProjectId(projectId);
+      const sid = sessionId || context.defaultSessionId;
+      if (action === 'list') {
+        const q = sid ? `?sessionId=${encodeURIComponent(sid)}` : '';
+        return okJson(await api(`/api/loops${q}`));
+      }
+      if (action === 'create') {
+        if (!sid || !prompt || !intervalSec) {
+          throw new Error('sessionId, prompt, and intervalSec are required when action=create.');
+        }
+        return okJson(
+          await api('/api/loops', {
+            method: 'POST',
+            body: JSON.stringify({
+              projectId: pid,
+              sessionId: sid,
+              goalId: goalId ?? context.defaultGoalId ?? null,
+              prompt,
+              intervalSec,
+              maxRuns: maxRuns ?? 10,
+            }),
+          })
+        );
+      }
+      if (!loopId) {
+        throw new Error('loopId is required for pause/resume/cancel.');
+      }
+      if (action === 'cancel') {
+        return okJson(await api(`/api/loops/${encodeURIComponent(loopId)}`, { method: 'DELETE' }));
+      }
+      return okJson(
+        await api(`/api/loops/${encodeURIComponent(loopId)}/${action}`, { method: 'POST' })
+      );
+    }
+  );
+
+  server.tool(
+    'context_read',
+    '读取任务共享上下文胶囊（Task Context Capsule）：facts_only 仅返回代码事实层（文件路径/行号/已验证命令），用于独立盲审与冷启动降本；full 返回事实层与交接草稿层',
+    {
+      goalId: z.string().optional().describe('Goal ID；留空则使用当前会话所属 Goal'),
+      mode: z.enum(['facts_only', 'full']).default('facts_only'),
+    },
+    async ({ goalId, mode }) => {
+      const gid = goalId || context.defaultGoalId;
+      if (!gid) {
+        throw new Error('goalId is required when current session is not bound to a Goal.');
+      }
+      const data = await api(
+        `/api/goals/${encodeURIComponent(gid)}/capsule?mode=${encodeURIComponent(mode)}`
+      );
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'context_publish',
+    '向任务上下文胶囊写入客观事实层（factsLayer/fileMap/verifiedCommands）或交接草稿层（handoffLayer），减少下游 agent 重复全库扫描',
+    {
+      goalId: z.string().optional().describe('Goal ID；留空则使用当前会话所属 Goal'),
+      factsLayer: z.string().optional().describe('客观事实层：文件映射、符号锚点、已跑通/失败的命令与结论'),
+      handoffLayer: z.string().optional().describe('主观交接草稿：设计取舍、待办建议（隔离盲审模式下不会被读取）'),
+      fileMap: z.array(z.string()).optional(),
+      verifiedCommands: z.array(z.string()).optional(),
+      sessionId: z.string().optional(),
+    },
+    async ({ goalId, sessionId, ...body }) => {
+      const gid = goalId || context.defaultGoalId;
+      if (!gid) {
+        throw new Error('goalId is required when current session is not bound to a Goal.');
+      }
+      const data = await api(`/api/goals/${encodeURIComponent(gid)}/capsule`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          ...body,
+          updatedBySessionId: sessionId || context.defaultSessionId || null,
+        }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'artifact_read',
+    '按 ID 读取被工具输出折叠的原始大文本产物（如 #art-xxx）',
+    {
+      artifactId: z.string().describe('产物 ID（例如 art-xxxxxxxx）'),
+    },
+    async ({ artifactId }) => {
+      const cleanId = artifactId.replace(/^#/, '');
+      const data = await api(`/api/artifacts/${encodeURIComponent(cleanId)}`);
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'lead_dispatch',
+    '将归属于某个主线 Goal 的任务指令直接委托给该任务的 Task Lead（任务协作舱负责人）统筹拆解、管理或由其派生 Subagent；推荐全局 PMO 推进已有主线任务时优先调用此工具',
+    {
+      goalId: z.string().describe('目标主线/支线 Goal ID'),
+      prompt: z.string().describe('交代给该任务 Task Lead 的明确需求与验收标准'),
+      parentSessionId: z.string().optional(),
+      wait: z.boolean().default(true).describe('true=等待 Task Lead 执行并返回结果；false=异步转交'),
+    },
+    async ({ goalId, prompt, parentSessionId, wait }) => {
+      const data = await api(`/api/goals/${encodeURIComponent(goalId)}/lead-dispatch`, {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt,
+          parentSessionId: parentSessionId || context.defaultSessionId,
+          wait,
+        }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'subagent_spawn',
+    '派遣或临时派生一个 Subagent。必须优先匹配 9 个已有预设工牌 roleSlug（pmo/idea-king/frontend/backend/reviewer/tester/copywriter/researcher/fact-checker，如代码或方案调研必优先选 researcher）；仅当预设均不满足时才传具体的专才 label（禁止留空或使用泛泛的「临时专家」）',
+    {
+      projectId: z.string().optional(),
+      parentSessionId: z.string().optional().describe('父会话 ID；默认当前会话'),
+      goalId: z.string().optional().describe('关联 Goal ID；默认当前 Goal'),
+      roleSlug: z
+        .string()
+        .optional()
+        .describe(
+          '优先填写已有工牌 slug：pmo(项目经理) | idea-king(点子王) | frontend(前端设计师) | backend(后端大师) | reviewer(审查官) | tester(测试工程师) | copywriter(文案高手) | researcher(调研员) | fact-checker(核查员)'
+        ),
+      label: z
+        .string()
+        .optional()
+        .describe('仅当上述 9 个预设工牌均不满足时填写具体专才称谓（如「SQLite 锁审计员」，禁止填「临时专家」）'),
+      prompt: z.string().describe('派给该 subagent 的明确任务指令与完成判据'),
+      systemPrompt: z.string().optional().describe('可选：为临时 subagent 追加专项系统提示'),
+      engineId: z.string().optional().describe('可选：指定路由的 CLI 引擎（gemini / codex / catpaw / dsh）'),
+      model: z.string().optional().describe('可选：指定具体模型'),
+      effort: z.string().optional().describe('可选：推理强度（low / medium / high / xhigh / max）'),
+      permission: z.enum(['read_only', 'worktree_write', 'full_write']).optional(),
+      workspaceMode: z
+        .enum(['inherit', 'shared_worktree', 'isolated_worktree'])
+        .default('inherit')
+        .describe('inherit=沿用当前目录；shared_worktree=复用任务 Worktree；isolated_worktree=新开独立并行 Worktree'),
+      contextMode: z
+        .enum(['isolated', 'facts_only', 'handoff'])
+        .default('facts_only')
+        .describe('isolated=完全盲审零上游；facts_only=仅注入胶囊事实层；handoff=同时附带交接草稿'),
+      wait: z.boolean().default(true).describe('true=同步等待完成并返回输出；false=后台异步启动'),
+    },
+    async ({ projectId, parentSessionId, goalId, ...rest }) => {
+      const pid = await resolveProjectId(projectId);
+      const parentId = parentSessionId || context.defaultSessionId;
+      if (!parentId) {
+        throw new Error('parentSessionId is required (not found in MCP context or arguments).');
+      }
+      const data = await api('/api/subagents/spawn', {
+        method: 'POST',
+        body: JSON.stringify({
+          projectId: pid,
+          parentSessionId: parentId,
+          goalId: goalId ?? context.defaultGoalId ?? null,
+          ...rest,
+        }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'subagent_send',
+    '向已派生的 Subagent 会话追加多轮消息或补充追问',
+    {
+      childSessionId: z.string().describe('由 subagent_spawn 返回的 childSessionId'),
+      content: z.string().describe('发送给该 Subagent 的后续消息'),
+      parentSessionId: z.string().optional(),
+      wait: z.boolean().default(true),
+    },
+    async ({ childSessionId, content, parentSessionId, wait }) => {
+      const data = await api(`/api/subagents/${encodeURIComponent(childSessionId)}/send`, {
+        method: 'POST',
+        body: JSON.stringify({
+          content,
+          parentSessionId: parentSessionId || context.defaultSessionId,
+          wait,
+        }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'role_dispatch',
+    '向指定 Genie 角色派发任务（向后兼容接口；若存在当前父会话则自动通过 subagent_spawn 建立可通信子会话）',
+    {
+      projectId: z.string().optional(),
+      roleSlug: z.string(),
+      goalId: z.string().optional(),
+      content: z.string(),
+      modelOverride: z.string().optional(),
+      effortOverride: z.string().optional(),
+      useWorktree: z.boolean().optional(),
+      sessionId: z.string().optional(),
+    },
+    async ({ projectId, roleSlug, goalId, content, modelOverride, effortOverride, useWorktree, sessionId }) => {
+      const pid = await resolveProjectId(projectId);
+      const parentId = sessionId || context.defaultSessionId;
+      if (parentId) {
+        const data = await api('/api/subagents/spawn', {
+          method: 'POST',
+          body: JSON.stringify({
+            projectId: pid,
+            parentSessionId: parentId,
+            goalId: goalId ?? context.defaultGoalId ?? null,
+            roleSlug,
+            prompt: content,
+            model: modelOverride,
+            effort: effortOverride,
+            workspaceMode: useWorktree ? 'isolated_worktree' : 'shared_worktree',
+            contextMode: 'facts_only',
+            wait: true,
+          }),
+        });
+        return okJson(data);
+      }
+
+      const roles = await api<Array<{ id: string; slug: string }>>('/api/roles');
+      const role = roles.find((r) => r.slug === roleSlug);
+      if (!role) throw new Error(`Unknown role slug: ${roleSlug}`);
+      const sessions = await api<Array<{ id: string; mode: string; goalId?: string | null }>>(
+        `/api/sessions?projectId=${encodeURIComponent(pid)}`
+      );
+      let sid = sessions.find((s) => s.goalId === goalId || s.mode === 'pmo_chat')?.id;
+      if (!sid) {
+        const created = await api<{ id: string }>('/api/sessions', {
+          method: 'POST',
+          body: JSON.stringify({
+            projectId: pid,
+            title: `MCP Dispatch: ${roleSlug}`,
+            mode: 'pmo_chat',
+            goalId: goalId ?? null,
+          }),
+        });
+        sid = created.id;
+      }
+      const chatRes = await api(`/api/sessions/${encodeURIComponent(sid)}/chat`, {
+        method: 'POST',
+        body: JSON.stringify({
+          content,
+          roleId: role.id,
+          modelOverride,
+          effortOverride,
+          goalId,
+        }),
+      });
+      return okJson(chatRes);
+    }
+  );
+
+  server.tool(
+    'plan_update',
+    '更新当前会话的实时多步任务清单卡片（仅在多步复杂任务时调用，前端将以简洁三态清单展示进度）',
+    {
+      sessionId: z.string().optional().describe('目标会话 ID；留空则使用当前会话'),
+      items: z
+        .array(
+          z.object({
+            id: z.string().optional(),
+            label: z.string(),
+            status: z.enum(['pending', 'in_progress', 'completed']).default('pending'),
+          })
+        )
+        .describe('按执行顺序排列的步骤列表；传空数组可清空清单'),
+    },
+    async ({ sessionId, items }) => {
+      const sid = sessionId || context.defaultSessionId;
+      if (!sid) {
+        throw new Error('sessionId is required when updating task plan.');
+      }
+      const data = await api(`/api/sessions/${encodeURIComponent(sid)}/plan`, {
+        method: 'POST',
+        body: JSON.stringify({ items }),
+      });
+      return okJson(data);
+    }
+  );
+
+  return server;
+}

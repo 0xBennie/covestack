@@ -1,0 +1,2655 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  ChatMessage,
+  CliInjectionPreview,
+  CollapsedTrace,
+  ContextIsolationMode,
+  Decision,
+  DecisionOption,
+  DecisionRisk,
+  EngineConfig,
+  Goal,
+  GoalStageKey,
+  GoalStatus,
+  GoalTrack,
+  Idea,
+  Project,
+  ProjectRuleFile,
+  Role,
+  RolePermission,
+  ServerWsEvent,
+  Session,
+  SkillDescriptor,
+  StageAssignments,
+  TaskContextCapsule,
+  TaskRun,
+  TraceStep,
+  WorkspaceSpawnMode,
+} from '@coveworker/shared';
+import type { DaemonPaths } from '../config.js';
+import {
+  mapGoalRow,
+  mapIdeaRow,
+  mapMessageRow,
+  mapProjectRow,
+  mapRoleRow,
+  mapSessionRow,
+  mapTaskContextCapsuleRow,
+  mapTaskRunRow,
+  mapWorktreeRow,
+  type DbHandle,
+} from '../db/database.js';
+import { scanSkills } from '../skills/scanner.js';
+import type { WorkerRegistry } from '../workers/registry.js';
+import { createWorktree, hasHeadCommit, isGitRepo } from '../workers/worktree.js';
+import { WorktreeWriteLock } from '../workers/write-lock.js';
+import type { ContextManager } from './context.js';
+import { createDecisionRecord } from './decisions.js';
+import type { HeartbeatWatchdog } from './heartbeat.js';
+import type { QuotaTracker } from './quota.js';
+
+export interface HandleChatInput {
+  content: string;
+  roleId?: string;
+  modelOverride?: string;
+  effortOverride?: string;
+  permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
+  goalId?: string;
+  attachments?: Array<{
+    id: string;
+    fileName: string;
+    storedName: string;
+    filePath: string;
+    url: string;
+    mimeType: string;
+    size: number;
+    isImage: boolean;
+  }>;
+}
+
+export interface HandleChatResult {
+  userMessage: ChatMessage;
+  assistantMessages: ChatMessage[];
+  runs: TaskRun[];
+}
+
+export function parseRoleMentions(content: string, roles: Role[]): Role[] {
+  const matches = content.match(/@([^\s@，。！？,.:;!?]+)/g);
+  if (!matches) return [];
+
+  const found: Role[] = [];
+  const seen = new Set<string>();
+
+  for (const token of matches) {
+    const clean = token.slice(1).toLowerCase();
+    let role =
+      roles.find((r) => r.slug.toLowerCase() === clean || r.name.toLowerCase() === clean) ||
+      roles.find((r) => clean.startsWith(r.name.toLowerCase()) || clean.startsWith(r.slug.toLowerCase())) ||
+      roles.find((r) => r.name.toLowerCase().startsWith(clean) || r.slug.toLowerCase().startsWith(clean));
+
+    // Handle Chinese no-space shorthand like "@后端写模块" or "@审一下"
+    if (!role) {
+      const maxLen = Math.min(clean.length, 6);
+      for (let len = maxLen; len >= 1; len--) {
+        const prefix = clean.slice(0, len);
+        const candidates = roles.filter(
+          (r) =>
+            r.name.toLowerCase().startsWith(prefix) ||
+            r.slug.toLowerCase().startsWith(prefix)
+        );
+        if (candidates.length === 1 && (len >= 2 || prefix.length === 1)) {
+          role = candidates[0];
+          break;
+        }
+      }
+    }
+
+    if (role && !seen.has(role.id)) {
+      seen.add(role.id);
+      found.push(role);
+    }
+  }
+  return found;
+}
+
+export function parseSkillMentions(content: string, skills: SkillDescriptor[]): SkillDescriptor[] {
+  const matches = content.match(/(?:^|\s)\/([a-zA-Z0-9._-]+)/g);
+  if (!matches) return [];
+
+  const found: SkillDescriptor[] = [];
+  const seen = new Set<string>();
+  for (const raw of matches) {
+    const clean = raw.trim().slice(1).toLowerCase();
+    const skill = skills.find((s) => s.name.toLowerCase() === clean);
+    if (skill && !seen.has(skill.name)) {
+      seen.add(skill.name);
+      found.push(skill);
+    }
+  }
+  return found;
+}
+
+export function buildEffectiveSystemPrompt(params: {
+  role: Role;
+  project: Project;
+  boundSkills?: SkillDescriptor[];
+  invokedSkills?: SkillDescriptor[];
+  ruleFiles?: ProjectRuleFile[];
+  extraContextNote?: string;
+}): string {
+  const sections: string[] = [params.role.systemPrompt.trim()];
+
+  sections.push(
+    [
+      '[第一性原理与协作护栏]',
+      params.project.firstPrinciples?.trim() || '（当前项目尚未配置第一性原理）',
+      '【冲突护栏】当任何 Skill、项目规则文件或子指令与上述项目第一性原理或权限边界（read_only / worktree_write / full_write）冲突时，以第一性原理与权限边界为准。最佳实践推荐写在内置 Skill 中，按需采用而非死板套用。',
+    ].join('\n')
+  );
+
+  if (params.role.isCoordinator) {
+    sections.push(
+      [
+        '[原生决策卡弹窗协议]',
+        '当涉及删数据、停服务、花钱、对外发消息、重大架构取舍或需要用户拍板确认时，严禁只用纯文本让用户回复 1/2/3。必须在回复末尾输出如下 JSON 代码块，前端会自动弹出可点击的原生决策卡并在用户拍板后回传结果：',
+        '```cove-decision',
+        '{"title":"决策标题","summary":"用 1-2 句人话说明影响范围与风险","riskType":"high_risk_guard","recommendation":"opt_1","options":[{"id":"opt_1","label":"方案一名称","consequence":"简述后果"},{"id":"opt_2","label":"方案二名称","consequence":"简述后果"}]}',
+        '```',
+        'riskType 可选值：normal | frontend_ux | high_risk_guard | review_limit | db_destructive。',
+      ].join('\n')
+    );
+  }
+
+  const mergedSkills = new Map<string, { skill: SkillDescriptor; invoked: boolean }>();
+  for (const skill of params.boundSkills ?? []) {
+    mergedSkills.set(skill.name, { skill, invoked: false });
+  }
+  for (const skill of params.invokedSkills ?? []) {
+    mergedSkills.set(skill.name, { skill, invoked: true });
+  }
+
+  if (mergedSkills.size > 0) {
+    const lines = Array.from(mergedSkills.values()).map(({ skill, invoked }) => {
+      const badge = invoked ? '[本轮 /显式点名] ' : '';
+      return `- ${badge}${skill.name}: ${skill.description} (SKILL.md: ${skill.filePath})`;
+    });
+    sections.push(
+      [
+        '[可用 Skills 渐进式索引（仅在命中当前任务时按文件路径按需读取 SKILL.md，避免提前全量加载浪费上下文）]',
+        ...lines,
+      ].join('\n')
+    );
+  }
+
+  if ((params.ruleFiles ?? []).length > 0) {
+    const ruleLines = (params.ruleFiles ?? []).map(
+      (r) => `- ${r.name} (${r.filePath}, ${r.sizeBytes} bytes)`
+    );
+    sections.push(['[项目根规范文件（工作目录已自动覆盖，必要时可参阅）]', ...ruleLines].join('\n'));
+  }
+
+  if (params.extraContextNote?.trim()) {
+    sections.push(params.extraContextNote.trim());
+  }
+
+  return sections.join('\n\n');
+}
+
+export function buildCliInjectionPreview(params: {
+  role: Role;
+  engine: EngineConfig;
+  project: Project;
+  allSkills: SkillDescriptor[];
+  ruleFiles: ProjectRuleFile[];
+}): CliInjectionPreview {
+  const boundSet = new Set(params.role.skillNames ?? []);
+  const boundSkills = params.allSkills.filter((s) => boundSet.has(s.name));
+  const effectiveSystemPrompt = buildEffectiveSystemPrompt({
+    role: params.role,
+    project: params.project,
+    boundSkills,
+    ruleFiles: params.ruleFiles,
+  });
+
+  const isReadOnly = params.role.permission === 'read_only';
+  const worktreePolicy = isReadOnly
+    ? 'read_only：仅允许在主仓库目录只读检索，禁止直接写入源码，不分配写入 Worktree。'
+    : 'worktree_write：由 PMO 自动分配独立 Git Worktree 沙箱分支（.worktrees/<goal>）进行隔离修改，完成后仅回传结构化摘要。';
+
+  let permissionFlags: string[] = [];
+  let cliCommandPreview = '';
+  const bin = params.engine.binaryPath || params.engine.type;
+  const model = params.role.primaryModel || params.engine.defaultModel;
+  const effort = params.role.primaryEffort || params.engine.defaultEffort;
+
+  if (params.engine.type === 'claude') {
+    const mode = isReadOnly ? 'plan' : 'acceptEdits';
+    permissionFlags = ['--permission-mode', mode];
+    if (params.role.isCoordinator) {
+      permissionFlags.push('--mcp-config', '<project>.mcp.json');
+    }
+    cliCommandPreview = `${bin} -p "<task_prompt>" --output-format stream-json --verbose --include-partial-messages --model ${model} --effort ${effort} ${permissionFlags.join(' ')} --append-system-prompt "<effectiveSystemPrompt>"`;
+  } else if (params.engine.type === 'codex') {
+    const sandbox = isReadOnly ? 'read-only' : 'workspace-write';
+    permissionFlags = ['--sandbox', sandbox, "-c 'notify=[]'"];
+    cliCommandPreview = `${bin} exec --json --cd "${params.project.repoPath}" --sandbox ${sandbox} --skip-git-repo-check -c 'notify=[]' -m ${model} -c model_reasoning_effort="${effort}" "[角色规范]\\n<effectiveSystemPrompt>\\n\\n[任务]\\n<task_prompt>"`;
+  } else if (params.engine.type === 'gemini') {
+    const hasEffortSuffix = /-(low|medium|high|xhigh|max)$/i.test(model);
+    permissionFlags = isReadOnly
+      ? ['--mode', 'auto', '--settings:deny-writes']
+      : ['--mode', 'auto', '--dangerously-skip-permissions'];
+    cliCommandPreview = `${bin} -p "[角色规范]\\n<effectiveSystemPrompt>\\n\\n[任务]\\n<task_prompt>" --output-format stream-json --model ${model}${hasEffortSuffix ? '' : ` --effort ${effort}`} ${permissionFlags.join(' ')}`;
+  } else {
+    permissionFlags = [`permission:${params.role.permission}`];
+    cliCommandPreview = `${bin} ${params.engine.argsTemplate || `--cwd "${params.project.repoPath}" --model ${model} --prompt "<combined_prompt>"`}`;
+  }
+
+  return {
+    roleId: params.role.id,
+    engineId: params.engine.id,
+    permission: params.role.permission,
+    cliCommandPreview,
+    permissionFlags,
+    worktreePolicy,
+    effectiveSystemPrompt,
+    boundSkills,
+    projectRules: params.ruleFiles,
+  };
+}
+
+/**
+ * Strictly isolated prompt for blind-review advisors (e.g. 点子王).
+ * Never receives PMO drafts or tendencies — only raw user text, First Principles, and repo context.
+ */
+export function buildBlindAdvisorPrompt(
+  project: Project,
+  userRawPrompt: string
+): string {
+  return [
+    '【独立盲审模式】请完全独立思考，不要猜测或顺从其他角色草稿。',
+    '',
+    `项目名称：${project.name}`,
+    `仓库路径：${project.repoPath}`,
+    '项目第一性原理：',
+    project.firstPrinciples || '（尚未设置）',
+    '',
+    '用户原始需求：',
+    userRawPrompt,
+  ].join('\n');
+}
+
+export class PmoOrchestrator {
+  private readonly writeLock = new WorktreeWriteLock();
+  private readonly pendingDecisionsBySession = new Map<string, string[]>();
+  private portResolver?: () => number;
+
+  constructor(
+    private readonly db: DbHandle,
+    private readonly paths: DaemonPaths,
+    private readonly workerRegistry: WorkerRegistry,
+    private readonly quotaTracker: QuotaTracker,
+    private readonly contextManager: ContextManager,
+    private readonly heartbeatWatchdog: HeartbeatWatchdog,
+    private readonly broadcast?: (event: ServerWsEvent) => void
+  ) {}
+
+  setPortResolver(resolver: () => number): void {
+    this.portResolver = resolver;
+  }
+
+  private resolveDaemonPort(): number {
+    const port = this.portResolver?.();
+    return port && port > 0 ? port : this.paths.port;
+  }
+
+  notifyDecisionOnSession(sessionId: string | null | undefined, decision: Decision): void {
+    if (!sessionId) return;
+    const activeRun = this.db
+      .prepare(`SELECT id FROM task_runs WHERE session_id = ? AND status IN ('running', 'queued') LIMIT 1`)
+      .get(sessionId) as { id: string } | undefined;
+    if (activeRun) {
+      const list = this.pendingDecisionsBySession.get(sessionId) ?? [];
+      list.push(decision.id);
+      this.pendingDecisionsBySession.set(sessionId, list);
+      return;
+    }
+    this.insertMessage({
+      sessionId,
+      senderType: 'system',
+      content: `📋 已生成决策卡「${decision.title}」，请在下方卡片拍板。`,
+      metadata: {
+        kind: 'decision_card',
+        decisionId: decision.id,
+      },
+    });
+  }
+
+  archiveGoalChildSessions(goalId: string): Session[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM sessions WHERE goal_id = ? AND archived = 0`)
+      .all(goalId) as Record<string, unknown>[];
+    if (rows.length === 0) return [];
+    const now = Date.now();
+    this.db
+      .prepare(`UPDATE sessions SET archived = 1, updated_at = ? WHERE goal_id = ? AND archived = 0`)
+      .run(now, goalId);
+    const updated = (
+      this.db
+        .prepare(`SELECT * FROM sessions WHERE id IN (${rows.map(() => '?').join(',')})`)
+        .all(...rows.map((r) => String(r.id))) as Record<string, unknown>[]
+    ).map(mapSessionRow);
+    for (const s of updated) {
+      this.broadcast?.({ type: 'session:updated', payload: { session: s } });
+    }
+    return updated;
+  }
+
+  getTaskCapsule(goalId: string, mode: 'facts_only' | 'full' = 'full'): TaskContextCapsule | null {
+    const row = this.db
+      .prepare('SELECT * FROM task_context_capsules WHERE goal_id = ?')
+      .get(goalId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const capsule = mapTaskContextCapsuleRow(row);
+    if (mode === 'facts_only') {
+      return { ...capsule, handoffLayer: '' };
+    }
+    return capsule;
+  }
+
+  upsertTaskCapsule(
+    goalId: string,
+    input: {
+      factsLayer?: string;
+      handoffLayer?: string;
+      fileMap?: string[];
+      verifiedCommands?: string[];
+      updatedBySessionId?: string | null;
+    }
+  ): TaskContextCapsule {
+    const goalRow = this.db
+      .prepare('SELECT project_id FROM goals WHERE id = ?')
+      .get(goalId) as { project_id: string } | undefined;
+    if (!goalRow) throw new Error(`Goal not found: ${goalId}`);
+
+    const prev = this.getTaskCapsule(goalId, 'full');
+    const now = Date.now();
+    const factsLayer = input.factsLayer !== undefined ? input.factsLayer : prev?.factsLayer ?? '';
+    const handoffLayer =
+      input.handoffLayer !== undefined ? input.handoffLayer : prev?.handoffLayer ?? '';
+    const fileMap = input.fileMap !== undefined ? input.fileMap : prev?.fileMap ?? [];
+    const verifiedCommands =
+      input.verifiedCommands !== undefined ? input.verifiedCommands : prev?.verifiedCommands ?? [];
+    const updatedBySessionId =
+      input.updatedBySessionId !== undefined
+        ? input.updatedBySessionId
+        : prev?.updatedBySessionId ?? null;
+
+    this.db
+      .prepare(
+        `INSERT INTO task_context_capsules (
+          goal_id, project_id, facts_layer, handoff_layer, file_map, verified_commands, updated_by_session_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(goal_id) DO UPDATE SET
+          facts_layer = excluded.facts_layer,
+          handoff_layer = excluded.handoff_layer,
+          file_map = excluded.file_map,
+          verified_commands = excluded.verified_commands,
+          updated_by_session_id = excluded.updated_by_session_id,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        goalId,
+        goalRow.project_id,
+        factsLayer,
+        handoffLayer,
+        JSON.stringify(fileMap),
+        JSON.stringify(verifiedCommands),
+        updatedBySessionId,
+        now
+      );
+
+    return this.getTaskCapsule(goalId, 'full')!;
+  }
+
+  getWriteLock(): WorktreeWriteLock {
+    return this.writeLock;
+  }
+
+  listRoles(): Role[] {
+    const rows = this.db
+      .prepare('SELECT * FROM roles ORDER BY sort_order ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map(mapRoleRow);
+  }
+
+  private getSessionOrThrow(sessionId: string): Session {
+    const row = this.db
+      .prepare('SELECT * FROM sessions WHERE id = ?')
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (!row) throw new Error(`Session not found: ${sessionId}`);
+    return mapSessionRow(row);
+  }
+
+  private getProjectOrThrow(projectId: string): Project {
+    const row = this.db
+      .prepare('SELECT * FROM projects WHERE id = ?')
+      .get(projectId) as Record<string, unknown> | undefined;
+    if (!row) throw new Error(`Project not found: ${projectId}`);
+    return mapProjectRow(row);
+  }
+
+  private buildCompactBoardSummary(projectId: string): string {
+    const goals = (
+      this.db
+        .prepare('SELECT * FROM goals WHERE project_id = ? ORDER BY sort_order ASC LIMIT 12')
+        .all(projectId) as Record<string, unknown>[]
+    ).map(mapGoalRow);
+    if (goals.length === 0) return '（当前暂无看板目标）';
+    return goals
+      .map(
+        (g) =>
+          `- [${g.horizon}/${g.status}${g.runtimeHealth === 'stalled' ? '/已停滞' : ''}] ${g.title}`
+      )
+      .join('\n');
+  }
+
+  private ensureMcpConfigIfBuilt(projectId: string): string | null {
+    const mcpServerEntry = path.resolve(process.cwd(), 'packages/daemon/dist/mcp/server.js');
+    const altEntry = path.resolve(process.cwd(), 'dist/mcp/server.js');
+    const resolvedEntry = fs.existsSync(mcpServerEntry)
+      ? mcpServerEntry
+      : fs.existsSync(altEntry)
+        ? altEntry
+        : null;
+    if (!resolvedEntry) return null;
+
+    fs.mkdirSync(this.paths.mcpConfigRoot, { recursive: true });
+    const cfgPath = path.join(this.paths.mcpConfigRoot, `${projectId}.mcp.json`);
+    const cfg = {
+      mcpServers: {
+        coveworker: {
+          command: process.execPath,
+          args: [resolvedEntry],
+          env: {
+            COVE_DAEMON_URL: `http://127.0.0.1:${this.paths.port}`,
+            COVE_PROJECT_ID: projectId,
+          },
+        },
+      },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
+    return cfgPath;
+  }
+
+  async dispatchRoleTask(params: {
+    session: Session;
+    project: Project;
+    role: Role;
+    prompt: string;
+    goalId?: string | null;
+    modelOverride?: string;
+    effortOverride?: string;
+    permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
+    resumeSessionId?: string | null;
+    externalSessionTargetId?: string | null;
+    useWorktree?: boolean;
+    forceIsolatedWorktree?: boolean;
+    capsuleMode?: 'none' | 'facts_only' | 'full';
+    extraContextNote?: string;
+    streamToChat?: boolean;
+    invokedSkills?: SkillDescriptor[];
+  }): Promise<{
+    run: TaskRun;
+    finalText: string;
+    handoffSummary: string;
+    trace: CollapsedTrace;
+    degradedNotice?: string;
+  }> {
+    const resolution = this.quotaTracker.resolveEngineForRole(params.role, {
+      modelOverride: params.modelOverride,
+      effortOverride: params.effortOverride,
+    });
+
+    const isWritable =
+      params.role.permission !== 'read_only' && params.permissionPreset !== 'read_only';
+    const forceNewWorktree = Boolean(params.forceIsolatedWorktree && isWritable);
+    const wantsWorktree =
+      forceNewWorktree ||
+      (isWritable &&
+        (params.useWorktree === true ||
+          (params.useWorktree !== false && params.role.permission === 'worktree_write')));
+
+    let cwd = params.project.repoPath;
+    let worktreeId: string | null = forceNewWorktree ? null : params.session.worktreeId ?? null;
+
+    if (!forceNewWorktree && !worktreeId && params.goalId) {
+      const goalRow = this.db
+        .prepare('SELECT worktree_id FROM goals WHERE id = ?')
+        .get(params.goalId) as { worktree_id: string | null } | undefined;
+      if (goalRow?.worktree_id) {
+        worktreeId = goalRow.worktree_id;
+      }
+    }
+
+    if (wantsWorktree) {
+      let resolvedActive = false;
+      if (!forceNewWorktree && worktreeId) {
+        const wtRow = this.db
+          .prepare(`SELECT * FROM worktrees WHERE id = ? AND status = 'active'`)
+          .get(worktreeId) as Record<string, unknown> | undefined;
+        if (wtRow) {
+          const wt = mapWorktreeRow(wtRow);
+          if (fs.existsSync(wt.path)) {
+            cwd = wt.path;
+            resolvedActive = true;
+          }
+        }
+      }
+      if (
+        !resolvedActive &&
+        (await isGitRepo(params.project.repoPath)) &&
+        (await hasHeadCommit(params.project.repoPath))
+      ) {
+        const wt = await this.writeLock.withLock(`git-wt:${params.project.id}`, () =>
+          createWorktree({
+            db: this.db,
+            worktreeRoot: this.paths.worktreeRoot,
+            projectId: params.project.id,
+            repoPath: params.project.repoPath,
+            goalId: params.goalId,
+            baseBranch: params.project.defaultBranch,
+          })
+        );
+        worktreeId = wt.id;
+        cwd = wt.path;
+      }
+
+      if (worktreeId) {
+        this.db
+          .prepare('UPDATE sessions SET worktree_id = ?, updated_at = ? WHERE id = ?')
+          .run(worktreeId, Date.now(), params.session.id);
+        if (params.goalId && !forceNewWorktree) {
+          this.db
+            .prepare('UPDATE sessions SET worktree_id = ? WHERE goal_id = ? AND worktree_id IS NULL')
+            .run(worktreeId, params.goalId);
+        }
+      }
+    } else if (worktreeId && params.role.permission === 'read_only') {
+      const wtRow = this.db
+        .prepare(`SELECT * FROM worktrees WHERE id = ? AND status = 'active'`)
+        .get(worktreeId) as Record<string, unknown> | undefined;
+      if (wtRow) {
+        const wt = mapWorktreeRow(wtRow);
+        if (fs.existsSync(wt.path)) cwd = wt.path;
+      }
+    }
+
+    const physicalLockKey = !isWritable
+      ? null
+      : worktreeId
+        ? `wt:${worktreeId}`
+        : `cwd:${cwd}`;
+
+    const executeLockedOrParallel = async (): Promise<{
+      run: TaskRun;
+      finalText: string;
+      handoffSummary: string;
+      trace: CollapsedTrace;
+      degradedNotice?: string;
+    }> => {
+
+    const worker = this.workerRegistry.pickWorker(resolution.engine.type);
+    const runId = `run-${randomUUID().slice(0, 10)}`;
+    const now = Date.now();
+
+    this.db
+      .prepare(
+        `INSERT INTO task_runs (
+          id, session_id, project_id, goal_id, role_id, worker_node_id,
+          engine_id, model, worktree_id, status, started_at, last_heartbeat_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`
+      )
+      .run(
+        runId,
+        params.session.id,
+        params.project.id,
+        params.goalId ?? null,
+        params.role.id,
+        worker.id,
+        resolution.engine.id,
+        resolution.model,
+        worktreeId,
+        now,
+        now
+      );
+
+    if (params.goalId) {
+      this.db
+        .prepare(
+          `UPDATE goals SET active_run_id = ?, assigned_role_id = COALESCE(assigned_role_id, ?), runtime_health = 'active', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`
+        )
+        .run(runId, params.role.id, now, now, params.goalId);
+      const goalRow = this.db
+        .prepare('SELECT * FROM goals WHERE id = ?')
+        .get(params.goalId) as Record<string, unknown> | undefined;
+      if (goalRow) {
+        this.broadcast?.({
+          type: 'board:updated',
+          payload: { projectId: params.project.id, goal: mapGoalRow(goalRow) },
+        });
+      }
+    }
+
+    const runRowInitial = this.db
+      .prepare('SELECT * FROM task_runs WHERE id = ?')
+      .get(runId) as Record<string, unknown>;
+    this.broadcast?.({
+      type: 'run:status',
+      payload: { run: mapTaskRunRow(runRowInitial) },
+    });
+
+    const mcpConfigPath =
+      resolution.engine.type === 'claude' ? this.ensureMcpConfigIfBuilt(params.project.id) : null;
+    const mcpQuery = new URLSearchParams({
+      projectId: params.project.id,
+      sessionId: params.session.id,
+      spawnDepth: String(params.session.spawnDepth ?? 0),
+      ...(params.goalId ? { goalId: params.goalId } : {}),
+    });
+    const activePort = this.resolveDaemonPort();
+    const mcpHttpUrl = `http://127.0.0.1:${activePort}/mcp?${mcpQuery.toString()}`;
+    const mcpEnv: Record<string, string> = {
+      COVE_DAEMON_URL: `http://127.0.0.1:${activePort}`,
+      COVE_PROJECT_ID: params.project.id,
+      COVE_SESSION_ID: params.session.id,
+      COVE_SPAWN_DEPTH: String(params.session.spawnDepth ?? 0),
+      ...(params.goalId ? { COVE_GOAL_ID: params.goalId } : {}),
+    };
+
+    const traceSteps: TraceStep[] = [];
+    if (resolution.degraded && resolution.reason) {
+      traceSteps.push({
+        id: randomUUID().slice(0, 8),
+        kind: 'warning',
+        label: '已自动降级接力',
+        detail: resolution.reason,
+        timestamp: Date.now(),
+      });
+    }
+
+    const skillScan = scanSkills(params.project.repoPath);
+    const boundSkillSet = new Set(params.role.skillNames ?? []);
+    const boundSkills = skillScan.skills.filter((s) => boundSkillSet.has(s.name));
+
+    const capsuleMode = params.capsuleMode ?? 'facts_only';
+    const capsule =
+      params.goalId && capsuleMode !== 'none'
+        ? this.getTaskCapsule(params.goalId, capsuleMode === 'full' ? 'full' : 'facts_only')
+        : null;
+    const capsuleParts: string[] = [];
+    if (capsule) {
+      if (capsule.factsLayer.trim()) {
+        capsuleParts.push(`[Task Context Capsule · 事实层]\n${capsule.factsLayer.trim()}`);
+      }
+      if (capsule.fileMap.length > 0) {
+        capsuleParts.push(`已定位关键文件：${capsule.fileMap.join(', ')}`);
+      }
+      if (capsule.verifiedCommands.length > 0) {
+        capsuleParts.push(`已验证命令：${capsule.verifiedCommands.join(' ; ')}`);
+      }
+      if (capsuleMode === 'full' && capsule.handoffLayer.trim()) {
+        capsuleParts.push(`[Task Context Capsule · 交接草稿层]\n${capsule.handoffLayer.trim()}`);
+      }
+    }
+    let subagentRosterNote = '';
+    let leadProgressNote = '';
+    if (params.session.pmoRole === 'task_overview' && params.goalId) {
+      const gRow = this.db
+        .prepare('SELECT * FROM goals WHERE id = ?')
+        .get(params.goalId) as Record<string, unknown> | undefined;
+      if (gRow) {
+        const g = mapGoalRow(gRow);
+        const allRoles = this.listRoles();
+        const roleLabel = (rid?: string | null) => {
+          if (!rid) return '未指定';
+          const r = allRoles.find((x) => x.id === rid);
+          return r ? `${r.name}(${r.slug})` : rid;
+        };
+        const stages = g.stageAssignments || {};
+        const stageSummary = [
+          `plan=${roleLabel(stages.plan)}`,
+          `develop=${roleLabel(stages.develop)}`,
+          `test=${roleLabel(stages.test)}`,
+          `accept=${roleLabel(stages.accept)}`,
+        ].join(' | ');
+        leadProgressNote = [
+          `[当前任务进程与协作编排（你是本任务 Task Lead）]`,
+          `任务：「${g.title}」(${g.id}) | 状态：${g.status} | 赛道：${g.track} | 验收：${g.acceptanceMode}`,
+          g.staleStages?.length ? `⚠️ 待复测过期阶段：${g.staleStages.join(', ')}` : '',
+          `各环节预设协同 Genie：${stageSummary}`,
+          `推进权限：你可根据实际需要跨阶段跳跃协同任意 Genie（用 subagent_spawn 派出、subagent_send 多轮沟通），完成后用 context_publish 沉淀事实并调用 goal_upsert(goalId="${g.id}", status=...) 更新任务进程。`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+      }
+
+      const activeSubs = this.db
+        .prepare(
+          `SELECT id, title, role_id, status, worktree_id FROM sessions
+           WHERE goal_id = ? AND pmo_role = 'task_genie' AND archived = 0
+           ORDER BY updated_at DESC`
+        )
+        .all(params.goalId) as Array<{
+        id: string;
+        title: string;
+        role_id: string;
+        status: string;
+        worktree_id: string | null;
+      }>;
+      if (activeSubs.length > 0) {
+        const lines = activeSubs.map((sub) => {
+          const lastMsg = this.db
+            .prepare(
+              `SELECT content FROM messages WHERE session_id = ? AND sender_type = 'role' ORDER BY created_at DESC LIMIT 1`
+            )
+            .get(sub.id) as { content: string } | undefined;
+          const summary = lastMsg?.content
+            ? `｜最近汇报: ${lastMsg.content.replace(/\s+/g, ' ').trim().slice(0, 90)}`
+            : '';
+          return `- ${sub.title} (childSessionId=${sub.id}, roleId=${sub.role_id}, status=${sub.status}${sub.worktree_id ? `, worktree=${sub.worktree_id}` : ''})${summary}`;
+        });
+        subagentRosterNote = `[当前任务活跃 Subagents 花名册（可直接用 subagent_send(childSessionId, ...) 追问或接管）]\n${lines.join('\n')}`;
+      }
+    }
+
+    const controlContextLine = `[CoveWorker 调度上下文] projectId=${params.project.id}, sessionId=${params.session.id}${params.goalId ? `, goalId=${params.goalId}` : ''}, spawnDepth=${params.session.spawnDepth ?? 0}`;
+    const extraContextNote = [
+      controlContextLine,
+      leadProgressNote,
+      ...capsuleParts,
+      subagentRosterNote,
+      params.extraContextNote || '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const effectiveSystemPrompt = buildEffectiveSystemPrompt({
+      role: params.role,
+      project: params.project,
+      boundSkills,
+      invokedSkills: params.invokedSkills,
+      ruleFiles: skillScan.ruleFiles,
+      extraContextNote,
+    });
+
+    let effectiveResumeSessionId = params.resumeSessionId ?? null;
+    if (effectiveResumeSessionId) {
+      const targetSessId = params.externalSessionTargetId || params.session.id;
+      const lastCompletedRun = this.db
+        .prepare(
+          `SELECT engine_id FROM task_runs
+           WHERE session_id = ? AND status = 'completed'
+           ORDER BY started_at DESC LIMIT 1`
+        )
+        .get(targetSessId) as { engine_id: string } | undefined;
+      if (lastCompletedRun && lastCompletedRun.engine_id !== resolution.engine.id) {
+        effectiveResumeSessionId = null;
+      }
+    }
+
+    try {
+      const result = await worker.execute(
+        {
+          runId,
+          sessionId: params.session.id,
+          projectId: params.project.id,
+          goalId: params.goalId,
+          roleId: params.role.id,
+          roleSlug: params.role.slug,
+          engine: resolution.engine,
+          model: resolution.model,
+          effort: resolution.effort,
+          permission: params.role.permission,
+          permissionPreset: params.permissionPreset,
+          cwd,
+          prompt: params.prompt,
+          systemPrompt: effectiveSystemPrompt,
+          resumeSessionId: effectiveResumeSessionId,
+          mcpConfigPath,
+          mcpHttpUrl,
+          mcpEnv,
+        },
+        {
+          onHeartbeat: () => this.heartbeatWatchdog.recordHeartbeat(runId),
+          onTextDelta: (delta) => {
+            if (params.streamToChat !== false) {
+              this.broadcast?.({
+                type: 'run:delta',
+                payload: {
+                  runId,
+                  sessionId: params.session.id,
+                  goalId: params.goalId,
+                  roleId: params.role.id,
+                  delta,
+                },
+              });
+            }
+          },
+          onTraceStep: (step) => {
+            traceSteps.push(step);
+            this.broadcast?.({
+              type: 'run:trace',
+              payload: {
+                runId,
+                sessionId: params.session.id,
+                goalId: params.goalId,
+                roleId: params.role.id,
+                step,
+              },
+            });
+          },
+          onPlanUpdate: (items) => {
+            this.broadcast?.({
+              type: 'run:plan',
+              payload: {
+                runId,
+                sessionId: params.session.id,
+                goalId: params.goalId,
+                items,
+              },
+            });
+          },
+          onExternalSessionId: (extId) => {
+            const targetSessId = params.externalSessionTargetId || params.session.id;
+            if (
+              params.externalSessionTargetId ||
+              params.role.isCoordinator ||
+              params.session.roleId === params.role.id
+            ) {
+              this.db
+                .prepare('UPDATE sessions SET external_session_id = ?, updated_at = ? WHERE id = ?')
+                .run(extId, Date.now(), targetSessId);
+            }
+          },
+          onRateLimit: (engineId, message, cooldownMs) => {
+            this.quotaTracker.markRateLimited(engineId, cooldownMs, message);
+          },
+        }
+      );
+
+      const finishedAt = Date.now();
+      this.db
+        .prepare(
+          `UPDATE task_runs
+           SET status = 'completed', finished_at = ?, last_heartbeat_at = ?,
+               token_input = ?, token_output = ?, handoff_summary = ?
+           WHERE id = ?`
+        )
+        .run(
+          finishedAt,
+          finishedAt,
+          result.inputTokens,
+          result.outputTokens,
+          result.handoffSummary,
+          runId
+        );
+
+      this.quotaTracker.recordUsage(
+        resolution.engine.id,
+        runId,
+        params.role.id,
+        resolution.model,
+        result.inputTokens,
+        result.outputTokens
+      );
+      this.contextManager.addSessionTokens(
+        params.session.id,
+        result.inputTokens + result.outputTokens
+      );
+
+      if (params.goalId) {
+        this.db
+          .prepare(
+            `UPDATE goals SET active_run_id = NULL, runtime_health = 'idle', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`
+          )
+          .run(finishedAt, finishedAt, params.goalId);
+        const goalRow = this.db
+          .prepare('SELECT * FROM goals WHERE id = ?')
+          .get(params.goalId) as Record<string, unknown> | undefined;
+        if (goalRow) {
+          this.broadcast?.({
+            type: 'board:updated',
+            payload: { projectId: params.project.id, goal: mapGoalRow(goalRow) },
+          });
+        }
+      }
+
+      const doneRow = this.db
+        .prepare('SELECT * FROM task_runs WHERE id = ?')
+        .get(runId) as Record<string, unknown>;
+      const doneRun = mapTaskRunRow(doneRow);
+      this.broadcast?.({ type: 'run:status', payload: { run: doneRun } });
+
+      return {
+        run: doneRun,
+        finalText: result.finalText,
+        handoffSummary: result.handoffSummary,
+        trace: {
+          durationMs: finishedAt - now,
+          steps: [...traceSteps, ...result.steps],
+          artifactIds: result.artifactIds,
+        },
+        degradedNotice: resolution.degraded ? resolution.reason : undefined,
+      };
+    } catch (err) {
+      const finishedAt = Date.now();
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isCancelled = /aborted/i.test(errMsg);
+      this.db
+        .prepare(
+          `UPDATE task_runs SET status = ?, finished_at = ?, error = ? WHERE id = ?`
+        )
+        .run(isCancelled ? 'cancelled' : 'failed', finishedAt, errMsg, runId);
+
+      if (params.goalId) {
+        this.db
+          .prepare(
+            `UPDATE goals SET active_run_id = NULL, runtime_health = 'idle', updated_at = ? WHERE id = ?`
+          )
+          .run(finishedAt, params.goalId);
+      }
+
+      const failRow = this.db
+        .prepare('SELECT * FROM task_runs WHERE id = ?')
+        .get(runId) as Record<string, unknown>;
+      this.broadcast?.({ type: 'run:status', payload: { run: mapTaskRunRow(failRow) } });
+      throw err;
+    }
+    };
+
+    return physicalLockKey
+      ? this.writeLock.withLock(physicalLockKey, executeLockedOrParallel)
+      : executeLockedOrParallel();
+  }
+
+  private saveRoleReplyMessage(params: {
+    sessionId: string;
+    roleId: string;
+    content: string;
+    collapsedTrace?: CollapsedTrace | null;
+    metadata?: Record<string, unknown> | null;
+  }): ChatMessage | null {
+    const pendingDecisionIds = this.pendingDecisionsBySession.get(params.sessionId) ?? [];
+    this.pendingDecisionsBySession.delete(params.sessionId);
+
+    const trimmed = params.content.trim();
+    const firstDecisionId =
+      (params.metadata?.decisionId as string | undefined) || pendingDecisionIds[0];
+    const mergedMeta: Record<string, unknown> = {
+      ...(params.metadata || {}),
+      ...(firstDecisionId ? { decisionId: firstDecisionId } : {}),
+      ...(pendingDecisionIds.length > 0 ? { decisionIds: pendingDecisionIds } : {}),
+    };
+
+    if (!trimmed) {
+      if (firstDecisionId) {
+        return this.insertMessage({
+          sessionId: params.sessionId,
+          senderType: 'role',
+          roleId: params.roleId,
+          content: '📋 已生成决策卡（见下方卡片），请拍板确认后我再继续执行。',
+          collapsedTrace: params.collapsedTrace ?? null,
+          metadata: mergedMeta,
+        });
+      }
+      this.insertMessage({
+        sessionId: params.sessionId,
+        senderType: 'system',
+        content: '⚠️ 本轮调用未返回有效文本输出，可重新发送或切换模型重试。',
+        collapsedTrace: params.collapsedTrace ?? null,
+        metadata: { kind: 'empty_reply_notice', roleId: params.roleId },
+      });
+      return null;
+    }
+
+    return this.insertMessage({
+      sessionId: params.sessionId,
+      senderType: 'role',
+      roleId: params.roleId,
+      content: params.content,
+      collapsedTrace: params.collapsedTrace ?? null,
+      metadata: Object.keys(mergedMeta).length > 0 ? mergedMeta : null,
+    });
+  }
+
+  private extractAndCreateDecision(
+    sessionId: string,
+    rawContent: string
+  ): { content: string; decision: Decision | null } {
+    const match = rawContent.match(/```cove-decision\s*([\s\S]*?)```/);
+    if (!match) return { content: rawContent, decision: null };
+
+    try {
+      const parsed = JSON.parse(match[1].trim()) as Record<string, unknown>;
+      const title = typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : '';
+      const summary =
+        typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim() : '';
+      const rawOptions = Array.isArray(parsed.options) ? parsed.options : [];
+      const options: DecisionOption[] = rawOptions
+        .map((o, idx) => {
+          if (!o || typeof o !== 'object') return null;
+          const rec = o as Record<string, unknown>;
+          const label = typeof rec.label === 'string' ? rec.label.trim() : '';
+          if (!label) return null;
+          return {
+            id: typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `opt_${idx + 1}`,
+            label,
+            consequence: typeof rec.consequence === 'string' ? rec.consequence.trim() : '',
+          };
+        })
+        .filter((x): x is DecisionOption => Boolean(x));
+
+      if (!title || options.length === 0) {
+        return { content: rawContent, decision: null };
+      }
+
+      const sess = this.getSessionOrThrow(sessionId);
+      const validRisks: DecisionRisk[] = [
+        'normal',
+        'frontend_ux',
+        'high_risk_guard',
+        'review_limit',
+        'db_destructive',
+      ];
+      const riskType: DecisionRisk = validRisks.includes(parsed.riskType as DecisionRisk)
+        ? (parsed.riskType as DecisionRisk)
+        : 'high_risk_guard';
+      const recommendation =
+        typeof parsed.recommendation === 'string' && options.some((o) => o.id === parsed.recommendation)
+          ? parsed.recommendation
+          : options[0].id;
+
+      const decision = createDecisionRecord(
+        this.db,
+        this.broadcast ?? (() => {}),
+        {
+          projectId: sess.projectId,
+          goalId: sess.goalId ?? null,
+          title,
+          summary: summary || title,
+          recommendation,
+          options,
+          riskType,
+        }
+      );
+
+      const stripped = rawContent.replace(match[0], '').trim();
+      return {
+        content: stripped || `已为你弹出决策卡「${decision.title}」，请在弹窗中拍板。`,
+        decision,
+      };
+    } catch {
+      return { content: rawContent, decision: null };
+    }
+  }
+
+  private insertMessage(params: {
+    sessionId: string;
+    senderType: ChatMessage['senderType'];
+    roleId?: string | null;
+    content: string;
+    collapsedTrace?: CollapsedTrace | null;
+    mentions?: string[];
+    metadata?: Record<string, unknown> | null;
+  }): ChatMessage {
+    let finalContent = params.content;
+    let finalMetadata = params.metadata ? { ...params.metadata } : null;
+
+    if (params.senderType === 'role' && finalContent.includes('```cove-decision')) {
+      const extracted = this.extractAndCreateDecision(params.sessionId, finalContent);
+      finalContent = extracted.content;
+      if (extracted.decision) {
+        finalMetadata = { ...(finalMetadata || {}), decisionId: extracted.decision.id };
+      }
+    }
+
+    const id = `msg-${randomUUID().slice(0, 10)}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO messages (id, session_id, sender_type, role_id, content, collapsed_trace, mentions, metadata, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        params.sessionId,
+        params.senderType,
+        params.roleId ?? null,
+        finalContent,
+        params.collapsedTrace ? JSON.stringify(params.collapsedTrace) : null,
+        JSON.stringify(params.mentions ?? []),
+        finalMetadata ? JSON.stringify(finalMetadata) : null,
+        now
+      );
+
+    this.db
+      .prepare('UPDATE sessions SET updated_at = ? WHERE id = ?')
+      .run(now, params.sessionId);
+
+    this.broadcast?.({
+      type: 'message:created',
+      payload: { sessionId: params.sessionId, messageId: id },
+    });
+
+    const row = this.db
+      .prepare('SELECT * FROM messages WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    return mapMessageRow(row);
+  }
+
+  getPrimaryPmoSession(projectId: string): Session | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM sessions WHERE project_id = ? AND pmo_role = 'primary' ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(projectId) as Record<string, unknown> | undefined;
+    return row ? mapSessionRow(row) : null;
+  }
+
+  notifyPrimaryPmo(
+    projectId: string,
+    text: string,
+    metadata?: Record<string, unknown>
+  ): ChatMessage | null {
+    const primary = this.getPrimaryPmoSession(projectId);
+    if (!primary) return null;
+    return this.insertMessage({
+      sessionId: primary.id,
+      senderType: 'system',
+      content: text,
+      metadata: { kind: 'pmo_side_brief', ...(metadata || {}) },
+    });
+  }
+
+  rotatePrimaryPmo(projectId: string): {
+    previous: Session | null;
+    current: Session;
+    handoffSummary: string;
+  } {
+    const project = this.getProjectOrThrow(projectId);
+    const previous = this.getPrimaryPmoSession(projectId);
+    const now = Date.now();
+
+    let recentDigest = '（上一班次暂无对话记录）';
+    if (previous) {
+      const recentMsgs = (
+        this.db
+          .prepare(
+            `SELECT * FROM messages WHERE session_id = ? AND sender_type != 'system' ORDER BY created_at DESC LIMIT 6`
+          )
+          .all(previous.id) as Record<string, unknown>[]
+      )
+        .map(mapMessageRow)
+        .filter((m) => !m.content.trim().startsWith('【PMO 换班锚点交接'))
+        .reverse();
+      if (recentMsgs.length > 0) {
+        recentDigest = recentMsgs
+          .map(
+            (m) =>
+              `- [${m.senderType}] ${m.content.replace(/\s+/g, ' ').trim().slice(0, 140)}`
+          )
+          .join('\n');
+      }
+      this.db
+        .prepare(
+          `UPDATE sessions SET pmo_role = 'archived_readonly', archived = 1, updated_at = ? WHERE id = ?`
+        )
+        .run(now, previous.id);
+      this.broadcast?.({
+        type: 'session:updated',
+        payload: { session: this.getSessionOrThrow(previous.id) },
+      });
+    }
+
+    const activeGoals = (
+      this.db
+        .prepare(
+          `SELECT * FROM goals WHERE project_id = ? AND status != 'done' ORDER BY sort_order ASC LIMIT 10`
+        )
+        .all(projectId) as Record<string, unknown>[]
+    ).map(mapGoalRow);
+    const activeDigest =
+      activeGoals.length > 0
+        ? activeGoals
+            .map(
+              (g) =>
+                `- [${g.track === 'side' ? '支线' : '主线'}/${g.status}] ${g.title}`
+            )
+            .join('\n')
+        : '（当前暂无进行中目标）';
+
+    const handoffSummary = [
+      `【PMO 换班锚点交接 · ${project.name}】`,
+      `项目第一性原理：\n${project.firstPrinciples || '（未设置）'}`,
+      `当前活跃任务：\n${activeDigest}`,
+      `上一班次近况摘要：\n${recentDigest}`,
+    ].join('\n\n');
+
+    const newId = `sess-${randomUUID().slice(0, 8)}`;
+    this.db
+      .prepare(
+        `INSERT INTO sessions (id, project_id, title, mode, pmo_role, role_id, goal_id, status, archived, created_at, updated_at)
+         VALUES (?, ?, 'PMO 指挥台', 'pmo_chat', 'primary', 'role-pmo', NULL, 'idle', 0, ?, ?)`
+      )
+      .run(newId, projectId, now, now);
+
+    this.insertMessage({
+      sessionId: newId,
+      senderType: 'system',
+      content: handoffSummary,
+      metadata: { kind: 'pmo_rotation_anchor', previousSessionId: previous?.id ?? null },
+    });
+
+    const current = this.getSessionOrThrow(newId);
+    this.broadcast?.({ type: 'session:updated', payload: { session: current } });
+    return {
+      previous: previous ? this.getSessionOrThrow(previous.id) : null,
+      current,
+      handoffSummary,
+    };
+  }
+
+  ensureTaskOverviewSession(goalId: string): Session {
+    const goalRow = this.db
+      .prepare('SELECT * FROM goals WHERE id = ?')
+      .get(goalId) as Record<string, unknown> | undefined;
+    if (!goalRow) throw new Error(`Goal not found: ${goalId}`);
+    const goal = mapGoalRow(goalRow);
+    const leadRoleId = goal.assignedRoleId || 'role-pmo';
+
+    const existing = this.db
+      .prepare(
+        `SELECT * FROM sessions WHERE goal_id = ? AND pmo_role = 'task_overview' ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(goalId) as Record<string, unknown> | undefined;
+    if (existing) {
+      const sess = mapSessionRow(existing);
+      if (goal.assignedRoleId && sess.roleId !== goal.assignedRoleId) {
+        this.db
+          .prepare('UPDATE sessions SET role_id = ?, updated_at = ? WHERE id = ?')
+          .run(goal.assignedRoleId, Date.now(), sess.id);
+        const synced = this.getSessionOrThrow(sess.id);
+        this.broadcast?.({ type: 'session:updated', payload: { session: synced } });
+        return synced;
+      }
+      return sess;
+    }
+
+    const id = `sess-${randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO sessions (id, project_id, title, mode, pmo_role, role_id, goal_id, worktree_id, status, archived, created_at, updated_at)
+         VALUES (?, ?, ?, 'pmo_chat', 'task_overview', ?, ?, ?, 'idle', 0, ?, ?)`
+      )
+      .run(id, goal.projectId, goal.title, leadRoleId, goal.id, goal.worktreeId ?? null, now, now);
+
+    const created = this.getSessionOrThrow(id);
+    this.broadcast?.({ type: 'session:updated', payload: { session: created } });
+    return created;
+  }
+
+  syncGoalLeadSession(goalId: string, assignedRoleId: string): Session | null {
+    const existing = this.db
+      .prepare(
+        `SELECT id FROM sessions WHERE goal_id = ? AND pmo_role = 'task_overview' ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(goalId) as { id: string } | undefined;
+    if (!existing) return null;
+    this.db
+      .prepare('UPDATE sessions SET role_id = ?, updated_at = ? WHERE id = ?')
+      .run(assignedRoleId, Date.now(), existing.id);
+    const synced = this.getSessionOrThrow(existing.id);
+    this.broadcast?.({ type: 'session:updated', payload: { session: synced } });
+    return synced;
+  }
+
+  summonTaskGenie(goalId: string, roleId: string): Session {
+    const goalRow = this.db
+      .prepare('SELECT * FROM goals WHERE id = ?')
+      .get(goalId) as Record<string, unknown> | undefined;
+    if (!goalRow) throw new Error(`Goal not found: ${goalId}`);
+    const goal = mapGoalRow(goalRow);
+
+    const role = this.listRoles().find((r) => r.id === roleId);
+    if (!role) throw new Error(`Genie not found: ${roleId}`);
+
+    const existing = this.db
+      .prepare(
+        `SELECT * FROM sessions WHERE goal_id = ? AND role_id = ? AND pmo_role = 'task_genie' AND archived = 0 LIMIT 1`
+      )
+      .get(goalId, roleId) as Record<string, unknown> | undefined;
+    if (existing) return mapSessionRow(existing);
+
+    const id = `sess-${randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO sessions (id, project_id, title, mode, pmo_role, role_id, goal_id, worktree_id, status, archived, created_at, updated_at)
+         VALUES (?, ?, ?, 'pmo_chat', 'task_genie', ?, ?, ?, 'idle', 0, ?, ?)`
+      )
+      .run(id, goal.projectId, `${goal.title} · ${role.name}`, role.id, goal.id, goal.worktreeId ?? null, now, now);
+
+    const created = this.getSessionOrThrow(id);
+    this.broadcast?.({ type: 'session:updated', payload: { session: created } });
+    return created;
+  }
+
+  private resolveSessionRole(session: Session, roles: Role[], explicitRoleId?: string): Role {
+    if (session.pmoRole === 'task_genie') {
+      const exact = roles.find((r) => r.id === session.roleId);
+      if (exact) return exact;
+      const coordinator = roles.find((r) => r.isCoordinator) || roles[0];
+      const labelName = session.title.split(' · ')[0]?.trim() || '临时专才';
+      return {
+        ...coordinator,
+        id: session.roleId,
+        slug: session.roleId.replace(/^role-/, ''),
+        name: labelName,
+        title: '临时派生 Subagent',
+        isCoordinator: false,
+        permission: 'worktree_write',
+      };
+    }
+    if (session.pmoRole === 'task_overview') {
+      const goalRow = session.goalId
+        ? (this.db.prepare('SELECT assigned_role_id FROM goals WHERE id = ?').get(session.goalId) as
+            | { assigned_role_id: string | null }
+            | undefined)
+        : undefined;
+      const leadRoleId = goalRow?.assigned_role_id || session.roleId;
+      return (
+        roles.find((r) => r.id === leadRoleId) ||
+        roles.find((r) => r.id === session.roleId) ||
+        roles.find((r) => r.isCoordinator) ||
+        roles[0]
+      );
+    }
+    return (
+      roles.find((r) => r.id === (explicitRoleId || session.roleId)) ||
+      roles.find((r) => r.isCoordinator) ||
+      roles[0]
+    );
+  }
+
+  async spawnSubagent(input: {
+    projectId: string;
+    parentSessionId: string;
+    goalId?: string | null;
+    roleSlug?: string;
+    roleId?: string;
+    label?: string;
+    prompt: string;
+    systemPrompt?: string;
+    engineId?: string;
+    model?: string;
+    effort?: string;
+    permission?: RolePermission;
+    workspaceMode?: WorkspaceSpawnMode;
+    contextMode?: ContextIsolationMode;
+    wait?: boolean;
+  }): Promise<{
+    childSessionId: string;
+    runId?: string;
+    status: 'completed' | 'running' | 'failed';
+    roleId: string;
+    roleName: string;
+    engineId?: string;
+    model?: string;
+    worktreeId?: string | null;
+    finalText?: string;
+    error?: string;
+  }> {
+    const parent = this.getSessionOrThrow(input.parentSessionId);
+    const nextDepth = (parent.spawnDepth ?? 0) + 1;
+    if (nextDepth > 3) {
+      throw new Error('已达到最大 Subagent 嵌套深度上限 (3)，请直接向父级汇报结论。');
+    }
+
+    const project = this.getProjectOrThrow(input.projectId || parent.projectId);
+    const roles = this.listRoles();
+    if (!input.roleId && !input.roleSlug && !input.label?.trim()) {
+      throw new Error(
+        '请指定预设角色 roleSlug（如 researcher/frontend/backend/reviewer/tester/idea-king/copywriter/fact-checker/pmo），或仅在预设均不满足时填写具体的专才 label。'
+      );
+    }
+    const matchedPreset =
+      (input.roleId ? roles.find((r) => r.id === input.roleId) : undefined) ||
+      (input.roleSlug ? roles.find((r) => r.slug === input.roleSlug) : undefined) ||
+      (input.label ? roles.find((r) => r.name === input.label || r.slug === input.label) : undefined);
+
+    const baseRole = matchedPreset || roles.find((r) => r.isCoordinator) || roles[0];
+    const cleanLabel = input.label?.trim() || (matchedPreset ? matchedPreset.name : '');
+    const bannedGenericLabels = new Set([
+      '临时专家',
+      '临时',
+      '专家',
+      '临时工',
+      'worker',
+      'subagent',
+      'adhoc',
+    ]);
+    if (!matchedPreset && (!cleanLabel || bannedGenericLabels.has(cleanLabel.toLowerCase()))) {
+      throw new Error(
+        `请不要使用泛泛的「${cleanLabel || '空名称'}」作为临时工牌：调研类优先用 roleSlug: "researcher"，如确需临时派生请提供具体专才名称（如「远程组网架构顾问」）。`
+      );
+    }
+    const customSlug =
+      matchedPreset?.slug ||
+      `adhoc-${cleanLabel
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'worker'}`;
+
+    const resolvedRole: Role = {
+      ...baseRole,
+      id: matchedPreset ? matchedPreset.id : `role-${customSlug}`,
+      slug: customSlug,
+      name: cleanLabel,
+      title: matchedPreset ? matchedPreset.title : '临时派生 Subagent',
+      isCoordinator: false,
+      permission: input.permission ?? (matchedPreset ? matchedPreset.permission : 'worktree_write'),
+      primaryEngineId: input.engineId || baseRole.primaryEngineId,
+      primaryModel: input.model || (input.engineId ? 'default' : baseRole.primaryModel),
+      primaryEffort: input.effort || baseRole.primaryEffort,
+      systemPrompt: input.systemPrompt
+        ? matchedPreset
+          ? `${matchedPreset.systemPrompt}\n\n[专项补充指令]\n${input.systemPrompt}`
+          : input.systemPrompt
+        : matchedPreset
+          ? matchedPreset.systemPrompt
+          : `你是临时派生的专项 Subagent「${cleanLabel}」。请聚焦父级分配的具体任务，独立核查并给出清晰可验证的结果。`,
+    };
+
+    const effectiveGoalId = input.goalId !== undefined ? input.goalId : parent.goalId ?? null;
+    const workspaceMode: WorkspaceSpawnMode = input.workspaceMode ?? 'inherit';
+    const contextMode: ContextIsolationMode = input.contextMode ?? 'facts_only';
+
+    let inheritedWorktreeId: string | null = null;
+    if (workspaceMode === 'shared_worktree' && effectiveGoalId) {
+      const gRow = this.db
+        .prepare('SELECT worktree_id, title FROM goals WHERE id = ?')
+        .get(effectiveGoalId) as { worktree_id: string | null; title?: string } | undefined;
+      inheritedWorktreeId = gRow?.worktree_id ?? parent.worktreeId ?? null;
+    } else if (workspaceMode === 'inherit') {
+      inheritedWorktreeId = parent.worktreeId ?? null;
+    }
+
+    const goalTitleRow = effectiveGoalId
+      ? (this.db.prepare('SELECT title FROM goals WHERE id = ?').get(effectiveGoalId) as
+          | { title: string }
+          | undefined)
+      : undefined;
+    const childTitle = goalTitleRow
+      ? `${resolvedRole.name} · ${goalTitleRow.title}`
+      : `${resolvedRole.name} · Subagent`;
+
+    const childId = `sess-${randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO sessions (
+          id, project_id, title, mode, pmo_role, role_id, goal_id,
+          worktree_id, status, archived, parent_session_id, spawn_depth, created_at, updated_at
+        ) VALUES (?, ?, ?, 'pmo_chat', 'task_genie', ?, ?, ?, 'running', 0, ?, ?, ?, ?)`
+      )
+      .run(
+        childId,
+        project.id,
+        childTitle,
+        resolvedRole.id,
+        effectiveGoalId,
+        inheritedWorktreeId,
+        parent.id,
+        nextDepth,
+        now,
+        now
+      );
+
+    const childSession = this.getSessionOrThrow(childId);
+    this.broadcast?.({ type: 'session:updated', payload: { session: childSession } });
+
+    this.insertMessage({
+      sessionId: childId,
+      senderType: 'user',
+      content: input.prompt,
+      metadata: {
+        kind: 'subagent_spawn_prompt',
+        parentSessionId: parent.id,
+        contextMode,
+        workspaceMode,
+      },
+    });
+
+    const capsuleMode: 'none' | 'facts_only' | 'full' =
+      contextMode === 'isolated'
+        ? 'none'
+        : contextMode === 'handoff'
+          ? 'full'
+          : 'facts_only';
+
+    const overviewForReceipt =
+      effectiveGoalId && parent.pmoRole !== 'task_overview'
+        ? this.ensureTaskOverviewSession(effectiveGoalId)
+        : null;
+    if (overviewForReceipt) {
+      this.insertMessage({
+        sessionId: overviewForReceipt.id,
+        senderType: 'system',
+        roleId: resolvedRole.id,
+        content: `📋 **${parent.title}** 同步派出 **${resolvedRole.name}**（\`${childId}\`，${contextMode} / ${workspaceMode}）协助本任务。`,
+        metadata: {
+          kind: 'subagent_visibility_receipt',
+          childSessionId: childId,
+          parentSessionId: parent.id,
+        },
+      });
+    }
+
+    const executeChild = async () => {
+      try {
+        const res = await this.dispatchRoleTask({
+          session: childSession,
+          project,
+          role: resolvedRole,
+          prompt: input.prompt,
+          goalId: effectiveGoalId,
+          modelOverride: input.model,
+          effortOverride: input.effort,
+          permissionPreset: resolvedRole.permission === 'read_only' ? 'read_only' : 'auto',
+          useWorktree: workspaceMode !== 'inherit' && resolvedRole.permission !== 'read_only',
+          forceIsolatedWorktree: workspaceMode === 'isolated_worktree',
+          capsuleMode,
+          extraContextNote: `[Subagent 隔离配置] parentSessionId=${parent.id}, spawnDepth=${nextDepth}, contextMode=${contextMode}, workspaceMode=${workspaceMode}`,
+          streamToChat: true,
+        });
+
+        this.saveRoleReplyMessage({
+          sessionId: childId,
+          roleId: resolvedRole.id,
+          content: res.finalText,
+          collapsedTrace: res.trace,
+          metadata: {
+            kind: 'subagent_reply',
+            parentSessionId: parent.id,
+            degradedNotice: res.degradedNotice,
+          },
+        });
+
+        if (overviewForReceipt) {
+          const brief = (res.handoffSummary || res.finalText).replace(/\s+/g, ' ').trim().slice(0, 140);
+          this.insertMessage({
+            sessionId: overviewForReceipt.id,
+            senderType: 'system',
+            roleId: resolvedRole.id,
+            content: `✅ **${resolvedRole.name}**（\`${childId}\`）已完成：${brief || '已输出结论'}`,
+            metadata: {
+              kind: 'subagent_visibility_receipt',
+              childSessionId: childId,
+              parentSessionId: parent.id,
+            },
+          });
+        }
+
+        const latestChild = this.getSessionOrThrow(childId);
+        return {
+          childSessionId: childId,
+          runId: res.run.id,
+          status: 'completed' as const,
+          roleId: resolvedRole.id,
+          roleName: resolvedRole.name,
+          engineId: res.run.engineId,
+          model: res.run.model ?? undefined,
+          worktreeId: latestChild.worktreeId ?? null,
+          finalText: res.finalText,
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.insertMessage({
+          sessionId: childId,
+          senderType: 'system',
+          content: `⚠️ Subagent 执行失败：${errMsg}`,
+          metadata: { kind: 'subagent_error', parentSessionId: parent.id },
+        });
+        if (overviewForReceipt) {
+          this.insertMessage({
+            sessionId: overviewForReceipt.id,
+            senderType: 'system',
+            roleId: resolvedRole.id,
+            content: `⚠️ **${resolvedRole.name}**（\`${childId}\`）执行失败：${errMsg}`,
+            metadata: {
+              kind: 'subagent_visibility_receipt',
+              childSessionId: childId,
+              parentSessionId: parent.id,
+            },
+          });
+        }
+        return {
+          childSessionId: childId,
+          status: 'failed' as const,
+          roleId: resolvedRole.id,
+          roleName: resolvedRole.name,
+          error: errMsg,
+        };
+      } finally {
+        this.db
+          .prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?`)
+          .run(Date.now(), childId);
+        this.broadcast?.({
+          type: 'session:updated',
+          payload: { session: this.getSessionOrThrow(childId) },
+        });
+      }
+    };
+
+    if (input.wait === false) {
+      void executeChild();
+      return {
+        childSessionId: childId,
+        status: 'running',
+        roleId: resolvedRole.id,
+        roleName: resolvedRole.name,
+        worktreeId: inheritedWorktreeId,
+      };
+    }
+
+    return executeChild();
+  }
+
+  async sendToSubagent(
+    childSessionId: string,
+    input: { content: string; parentSessionId?: string; wait?: boolean }
+  ): Promise<{
+    childSessionId: string;
+    runId?: string;
+    status: 'completed' | 'running' | 'failed';
+    finalText?: string;
+    error?: string;
+  }> {
+    const child = this.getSessionOrThrow(childSessionId);
+    const project = this.getProjectOrThrow(child.projectId);
+    const roles = this.listRoles();
+    const role = this.resolveSessionRole(child, roles);
+
+    this.db
+      .prepare(`UPDATE sessions SET status = 'running', archived = 0, updated_at = ? WHERE id = ?`)
+      .run(Date.now(), childSessionId);
+    this.broadcast?.({
+      type: 'session:updated',
+      payload: { session: this.getSessionOrThrow(childSessionId) },
+    });
+
+    this.insertMessage({
+      sessionId: childSessionId,
+      senderType: 'user',
+      content: input.content,
+      metadata: {
+        kind: 'subagent_followup',
+        parentSessionId: input.parentSessionId ?? child.parentSessionId ?? null,
+      },
+    });
+
+    const runTurn = async () => {
+      try {
+        const res = await this.dispatchRoleTask({
+          session: child,
+          project,
+          role,
+          prompt: input.content,
+          goalId: child.goalId ?? null,
+          permissionPreset: role.permission === 'read_only' ? 'read_only' : 'auto',
+          resumeSessionId: child.externalSessionId,
+          useWorktree: Boolean(child.worktreeId) && role.permission !== 'read_only',
+          streamToChat: true,
+        });
+
+        this.saveRoleReplyMessage({
+          sessionId: childSessionId,
+          roleId: role.id,
+          content: res.finalText,
+          collapsedTrace: res.trace,
+          metadata: {
+            kind: 'subagent_reply',
+            degradedNotice: res.degradedNotice,
+          },
+        });
+
+        return {
+          childSessionId,
+          runId: res.run.id,
+          status: 'completed' as const,
+          finalText: res.finalText,
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.insertMessage({
+          sessionId: childSessionId,
+          senderType: 'system',
+          content: `⚠️ Subagent 续接失败：${errMsg}`,
+          metadata: { kind: 'subagent_error' },
+        });
+        return {
+          childSessionId,
+          status: 'failed' as const,
+          error: errMsg,
+        };
+      } finally {
+        this.db
+          .prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?`)
+          .run(Date.now(), childSessionId);
+        this.broadcast?.({
+          type: 'session:updated',
+          payload: { session: this.getSessionOrThrow(childSessionId) },
+        });
+      }
+    };
+
+    if (input.wait === false) {
+      void runTurn();
+      return { childSessionId, status: 'running' };
+    }
+
+    return runTurn();
+  }
+
+  async leadDispatch(
+    goalId: string,
+    input: { prompt: string; parentSessionId?: string; wait?: boolean }
+  ): Promise<{
+    goalId: string;
+    overviewSessionId: string;
+    leadRoleId: string;
+    leadRoleName: string;
+    status: 'completed' | 'running' | 'failed';
+    finalText?: string;
+    error?: string;
+  }> {
+    const overview = this.ensureTaskOverviewSession(goalId);
+    const project = this.getProjectOrThrow(overview.projectId);
+    const roles = this.listRoles();
+    const leadRole = this.resolveSessionRole(overview, roles);
+
+    const senderLabel = input.parentSessionId
+      ? this.getSessionOrThrow(input.parentSessionId).title
+      : '全局 PMO';
+
+    this.db
+      .prepare(`UPDATE sessions SET status = 'running', archived = 0, updated_at = ? WHERE id = ?`)
+      .run(Date.now(), overview.id);
+    this.broadcast?.({
+      type: 'session:updated',
+      payload: { session: this.getSessionOrThrow(overview.id) },
+    });
+
+    const promptText = `【来自 ${senderLabel} 的委托】\n${input.prompt}`;
+    this.insertMessage({
+      sessionId: overview.id,
+      senderType: 'user',
+      content: promptText,
+      metadata: {
+        kind: 'lead_dispatch_handoff',
+        parentSessionId: input.parentSessionId ?? null,
+      },
+    });
+
+    const runLead = async () => {
+      try {
+        const res = await this.dispatchRoleTask({
+          session: overview,
+          project,
+          role: leadRole,
+          prompt: promptText,
+          goalId,
+          permissionPreset: leadRole.permission === 'read_only' ? 'read_only' : 'auto',
+          resumeSessionId: overview.externalSessionId,
+          useWorktree: leadRole.permission === 'worktree_write',
+          streamToChat: true,
+        });
+
+        this.saveRoleReplyMessage({
+          sessionId: overview.id,
+          roleId: leadRole.id,
+          content: res.finalText,
+          collapsedTrace: res.trace,
+          metadata: {
+            kind: 'lead_dispatch_reply',
+            degradedNotice: res.degradedNotice,
+          },
+        });
+
+        return {
+          goalId,
+          overviewSessionId: overview.id,
+          leadRoleId: leadRole.id,
+          leadRoleName: leadRole.name,
+          status: 'completed' as const,
+          finalText: res.finalText,
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.insertMessage({
+          sessionId: overview.id,
+          senderType: 'system',
+          content: `⚠️ Task Lead 调度失败：${errMsg}`,
+          metadata: { kind: 'chat_error', roleId: leadRole.id },
+        });
+        return {
+          goalId,
+          overviewSessionId: overview.id,
+          leadRoleId: leadRole.id,
+          leadRoleName: leadRole.name,
+          status: 'failed' as const,
+          error: errMsg,
+        };
+      } finally {
+        this.db
+          .prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?`)
+          .run(Date.now(), overview.id);
+        this.broadcast?.({
+          type: 'session:updated',
+          payload: { session: this.getSessionOrThrow(overview.id) },
+        });
+      }
+    };
+
+    if (input.wait === false) {
+      void runLead();
+      return {
+        goalId,
+        overviewSessionId: overview.id,
+        leadRoleId: leadRole.id,
+        leadRoleName: leadRole.name,
+        status: 'running',
+      };
+    }
+
+    return runLead();
+  }
+
+  markDownstreamStagesStale(goalId: string, triggerLabel: string): Goal | null {
+    const row = this.db
+      .prepare('SELECT * FROM goals WHERE id = ?')
+      .get(goalId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const goal = mapGoalRow(row);
+
+    const nextStale = new Set<GoalStageKey>(goal.staleStages ?? []);
+    if (goal.status === 'testing' || goal.status === 'awaiting_test') {
+      nextStale.add('test');
+    } else if (goal.status === 'awaiting_acceptance' || goal.status === 'done') {
+      nextStale.add('test');
+      nextStale.add('accept');
+    } else {
+      return goal;
+    }
+
+    const staleArr = Array.from(nextStale);
+    const now = Date.now();
+    this.db
+      .prepare('UPDATE goals SET stale_stages = ?, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify(staleArr), now, goalId);
+    const updated = mapGoalRow(
+      this.db.prepare('SELECT * FROM goals WHERE id = ?').get(goalId) as Record<string, unknown>
+    );
+    this.broadcast?.({
+      type: 'board:updated',
+      payload: { projectId: goal.projectId, goal: updated },
+    });
+
+    const overview = this.ensureTaskOverviewSession(goalId);
+    this.insertMessage({
+      sessionId: overview.id,
+      senderType: 'system',
+      content: `⚠️ ${triggerLabel} 改动了代码，已将下游阶段（${staleArr.map((s) => (s === 'test' ? '测试' : '验收')).join('、')}）标为「已过期需复测」。`,
+      metadata: { kind: 'stale_stages_notice', staleStages: staleArr },
+    });
+    return updated;
+  }
+
+  async launchTaskFromPrompt(
+    projectId: string,
+    input: {
+      content: string;
+      title?: string;
+      track: GoalTrack;
+      parentGoalId?: string | null;
+      roleId?: string;
+      modelOverride?: string;
+      effortOverride?: string;
+      permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
+      attachments?: HandleChatInput['attachments'];
+    }
+  ): Promise<{ goal: Goal; session: Session; chatResult: HandleChatResult }> {
+    this.getProjectOrThrow(projectId);
+    const roles = this.listRoles();
+    const mentioned = parseRoleMentions(input.content, roles);
+    const writableMention = mentioned.find((r) => r.permission !== 'read_only');
+    const selectedRole = roles.find((r) => r.id === input.roleId);
+
+    const devRole =
+      writableMention ||
+      (selectedRole && selectedRole.permission !== 'read_only' ? selectedRole : undefined) ||
+      roles.find((r) => r.id === 'role-backend') ||
+      roles[0];
+
+    const stageAssignments: StageAssignments = {
+      plan: 'role-pmo',
+      develop: devRole.id,
+      test: 'role-qa',
+      accept: 'role-reviewer',
+    };
+
+    const cleanTitle =
+      input.title?.trim() ||
+      input.content
+        .replace(/@([^\s@，。！？,.:;!?]+)/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 36) ||
+      '新任务';
+
+    const goalId = `goal-${randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    const maxSort = (
+      this.db
+        .prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM goals WHERE project_id = ?')
+        .get(projectId) as { m: number }
+    ).m;
+
+    this.db
+      .prepare(
+        `INSERT INTO goals (
+          id, project_id, title, description, horizon, status, track, parent_goal_id,
+          acceptance_mode, assigned_role_id, stage_assignments, stale_stages,
+          runtime_health, priority, sort_order, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'near', 'not_started', ?, ?, 'ai_auto', ?, ?, '[]', 'idle', ?, ?, ?, ?)`
+      )
+      .run(
+        goalId,
+        projectId,
+        cleanTitle,
+        input.content.trim().slice(0, 320),
+        input.track,
+        input.parentGoalId ?? null,
+        devRole.id,
+        JSON.stringify(stageAssignments),
+        input.track === 'side' ? 2 : 1,
+        maxSort + 1,
+        now,
+        now
+      );
+
+    const goal = mapGoalRow(
+      this.db.prepare('SELECT * FROM goals WHERE id = ?').get(goalId) as Record<string, unknown>
+    );
+    this.broadcast?.({ type: 'board:updated', payload: { projectId, goal } });
+
+    if (input.track === 'side') {
+      this.notifyPrimaryPmo(
+        projectId,
+        `🌿 新增支线任务「${goal.title}」（已进入独立协作舱，将在完成合并或冲突时向你短报备）`,
+        { goalId: goal.id, event: 'side_created' }
+      );
+    }
+
+    const session = this.ensureTaskOverviewSession(goal.id);
+    const chatResult = await this.handleChat(session.id, {
+      content: input.content,
+      roleId: input.roleId,
+      modelOverride: input.modelOverride,
+      effortOverride: input.effortOverride,
+      permissionPreset: input.permissionPreset,
+      goalId: goal.id,
+      attachments: input.attachments,
+    });
+
+    return { goal, session, chatResult };
+  }
+
+  async handoffNextStage(goalId: string): Promise<{
+    goal: Goal;
+    session: Session;
+    message?: ChatMessage;
+  }> {
+    const row = this.db
+      .prepare('SELECT * FROM goals WHERE id = ?')
+      .get(goalId) as Record<string, unknown> | undefined;
+    if (!row) throw new Error(`Goal not found: ${goalId}`);
+    const goal = mapGoalRow(row);
+    const project = this.getProjectOrThrow(goal.projectId);
+    const roles = this.listRoles();
+    const overview = this.ensureTaskOverviewSession(goalId);
+    const staleSet = new Set<GoalStageKey>(goal.staleStages ?? []);
+
+    let stage: GoalStageKey = 'develop';
+    let nextStatus: GoalStatus = 'developing';
+    let fallbackRoleId = goal.assignedRoleId || 'role-backend';
+
+    if (staleSet.has('test')) {
+      stage = 'test';
+      nextStatus = 'testing';
+      fallbackRoleId = 'role-qa';
+    } else if (staleSet.has('accept')) {
+      stage = 'accept';
+      nextStatus = 'awaiting_acceptance';
+      fallbackRoleId = 'role-reviewer';
+    } else if (goal.status === 'not_started') {
+      stage = 'develop';
+      nextStatus = 'developing';
+      fallbackRoleId = goal.assignedRoleId || 'role-backend';
+    } else if (goal.status === 'developing' || goal.status === 'needs_decision') {
+      stage = 'test';
+      nextStatus = 'testing';
+      fallbackRoleId = 'role-qa';
+    } else if (goal.status === 'awaiting_test' || goal.status === 'testing') {
+      stage = 'accept';
+      nextStatus = 'awaiting_acceptance';
+      fallbackRoleId = 'role-reviewer';
+    } else if (goal.status === 'awaiting_acceptance') {
+      const now = Date.now();
+      this.db
+        .prepare(`UPDATE goals SET status = 'done', stale_stages = '[]', updated_at = ? WHERE id = ?`)
+        .run(now, goalId);
+      const doneGoal = mapGoalRow(
+        this.db.prepare('SELECT * FROM goals WHERE id = ?').get(goalId) as Record<string, unknown>
+      );
+      this.broadcast?.({
+        type: 'board:updated',
+        payload: { projectId: goal.projectId, goal: doneGoal },
+      });
+      const msg = this.insertMessage({
+        sessionId: overview.id,
+        senderType: 'system',
+        content: `✅ 任务「${goal.title}」已完成验收闭环，状态更新为「已完成」。`,
+        metadata: { kind: 'stage_handoff', stage: 'accept' },
+      });
+      return { goal: doneGoal, session: overview, message: msg };
+    } else {
+      return { goal, session: overview };
+    }
+
+    const stageRoleId = goal.stageAssignments?.[stage] || fallbackRoleId;
+    const stageRole = roles.find((r) => r.id === stageRoleId) || roles[0];
+    staleSet.delete(stage);
+    const nextStale = Array.from(staleSet);
+
+    this.db
+      .prepare(
+        `UPDATE goals SET status = ?, assigned_role_id = ?, stale_stages = ?, updated_at = ? WHERE id = ?`
+      )
+      .run(nextStatus, stageRole.id, JSON.stringify(nextStale), Date.now(), goalId);
+    const updatedGoal = mapGoalRow(
+      this.db.prepare('SELECT * FROM goals WHERE id = ?').get(goalId) as Record<string, unknown>
+    );
+    this.broadcast?.({
+      type: 'board:updated',
+      payload: { projectId: goal.projectId, goal: updatedGoal },
+    });
+
+    const stageName = stage === 'develop' ? '开发' : stage === 'test' ? '测试' : '验收';
+    const prompt = [
+      `【PMO 自动接棒 · ${stageName}阶段】`,
+      `任务：${goal.title}`,
+      `描述：${goal.description || '（无附加描述）'}`,
+      `第一性原理：\n${project.firstPrinciples}`,
+      `请作为「${stageRole.name}」执行当前「${stageName}」阶段检查或实现，并给出简洁明确的结构化回执。`,
+    ].join('\n\n');
+
+    const res = await this.dispatchRoleTask({
+      session: overview,
+      project,
+      role: stageRole,
+      prompt,
+      goalId: goal.id,
+      useWorktree: stageRole.permission !== 'read_only',
+      streamToChat: true,
+    });
+
+    const msg = this.saveRoleReplyMessage({
+      sessionId: overview.id,
+      roleId: stageRole.id,
+      content: res.finalText,
+      collapsedTrace: res.trace,
+      metadata: {
+        kind: 'stage_handoff',
+        stage,
+        degradedNotice: res.degradedNotice,
+      },
+    });
+
+    if (!msg) {
+      throw new Error(`阶段交接未获得 ${stageRole.name} 的有效文本输出`);
+    }
+
+    return { goal: updatedGoal, session: overview, message: msg };
+  }
+
+  async handleChat(sessionId: string, input: HandleChatInput): Promise<HandleChatResult> {
+    const session = this.getSessionOrThrow(sessionId);
+    if (session.pmoRole === 'archived_readonly') {
+      throw new Error('该 PMO 班次已换班归档为只读，请切换到当前「PMO 指挥台」继续对话。');
+    }
+
+    const project = this.getProjectOrThrow(session.projectId);
+    const roles = this.listRoles();
+    const mentionedRoles = parseRoleMentions(input.content, roles);
+    const scannedSkills = scanSkills(project.repoPath);
+    const invokedSkills = parseSkillMentions(input.content, scannedSkills.skills);
+
+    const userMessage = this.insertMessage({
+      sessionId,
+      senderType: 'user',
+      content: input.content,
+      mentions: mentionedRoles.map((r) => r.slug),
+      metadata: input.attachments?.length ? { attachments: input.attachments } : null,
+    });
+
+    const attachmentNote = input.attachments?.length
+      ? `\n\n[用户附件（本地路径，可直接读取/查看）]\n${input.attachments
+          .map((a) => `- ${a.fileName} (${a.mimeType}, ${a.filePath})`)
+          .join('\n')}`
+      : '';
+    const promptInput = attachmentNote ? { ...input, content: `${input.content}${attachmentNote}` } : input;
+
+    // Update session title on first user prompt if still generic
+    if (session.title === '新任务') {
+      const nextTitle = input.content.replace(/\s+/g, ' ').trim().slice(0, 36) || '新任务';
+      this.db
+        .prepare('UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?')
+        .run(nextTitle, Date.now(), sessionId);
+      this.broadcast?.({
+        type: 'session:updated',
+        payload: { session: this.getSessionOrThrow(sessionId) },
+      });
+    }
+
+    const activeGoalId = input.goalId ?? session.goalId ?? null;
+    const targetRole = this.resolveSessionRole(session, roles, input.roleId);
+
+    this.db
+      .prepare(`UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ?`)
+      .run(Date.now(), sessionId);
+    this.broadcast?.({
+      type: 'session:updated',
+      payload: { session: this.getSessionOrThrow(sessionId) },
+    });
+
+    const assistantMessages: ChatMessage[] = [];
+    const runs: TaskRun[] = [];
+
+    try {
+      // Side-ask mode: quick isolated Q&A without altering worktrees or triggering multi-role chains
+      if (session.mode === 'side_ask' || session.pmoRole === 'side_ask') {
+        const prompt = session.externalSessionId
+          ? `用户侧边追问（请简明扼要直接作答，不打断主线任务）：\n${promptInput.content}`
+          : [
+              `项目：${project.name}`,
+              `第一性原理：\n${project.firstPrinciples}`,
+              `用户侧边问（请简明扼要直接作答，不打断主线任务）：\n${promptInput.content}`,
+            ].join('\n\n');
+
+        const res = await this.dispatchRoleTask({
+          session,
+          project,
+          role: targetRole,
+          prompt,
+          modelOverride: input.modelOverride,
+          effortOverride: input.effortOverride,
+          permissionPreset: 'read_only',
+          resumeSessionId: session.externalSessionId,
+          useWorktree: false,
+          invokedSkills,
+        });
+        runs.push(res.run);
+        const saved = this.saveRoleReplyMessage({
+          sessionId,
+          roleId: targetRole.id,
+          content: res.finalText,
+          collapsedTrace: res.trace,
+          metadata: res.degradedNotice ? { degradedNotice: res.degradedNotice } : null,
+        });
+        if (saved) assistantMessages.push(saved);
+        return { userMessage, assistantMessages, runs };
+      }
+
+      // Direct Genie intervention sub-tab inside a Task Cabin
+      if (session.pmoRole === 'task_genie' && activeGoalId) {
+        const goalRow = this.db
+          .prepare('SELECT * FROM goals WHERE id = ?')
+          .get(activeGoalId) as Record<string, unknown> | undefined;
+        const goal = goalRow ? mapGoalRow(goalRow) : null;
+        const genieWritable =
+          targetRole.permission !== 'read_only' && input.permissionPreset !== 'read_only';
+
+        const prompt = [
+          `【任务舱人工直连 · ${targetRole.name}】`,
+          goal ? `所属任务：${goal.title}\n任务说明：${goal.description}` : '',
+          `第一性原理：\n${project.firstPrinciples}`,
+          `用户直连指令：\n${promptInput.content}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        const res = await this.dispatchRoleTask({
+          session,
+          project,
+          role: targetRole,
+          prompt,
+          goalId: activeGoalId,
+          modelOverride: input.modelOverride,
+          effortOverride: input.effortOverride,
+          permissionPreset: input.permissionPreset,
+          resumeSessionId: session.externalSessionId,
+          useWorktree: genieWritable,
+          invokedSkills,
+        });
+        runs.push(res.run);
+        const savedDirect = this.saveRoleReplyMessage({
+          sessionId,
+          roleId: targetRole.id,
+          content: res.finalText,
+          collapsedTrace: res.trace,
+          metadata: {
+            kind: 'direct_genie_reply',
+            degradedNotice: res.degradedNotice,
+          },
+        });
+        if (savedDirect) assistantMessages.push(savedDirect);
+
+        // Append 1-line receipt back into the task's PMO Overview stream so PMO never loses sync
+        const overview = this.ensureTaskOverviewSession(activeGoalId);
+        const brief = res.handoffSummary.replace(/\s+/g, ' ').trim().slice(0, 120);
+        this.insertMessage({
+          sessionId: overview.id,
+          senderType: 'system',
+          roleId: targetRole.id,
+          content: `⚡ 人工直连 **${targetRole.name}** 完成微调：${brief}`,
+          metadata: {
+            kind: 'human_intervention_receipt',
+            genieSessionId: sessionId,
+            roleId: targetRole.id,
+          },
+        });
+
+        if (genieWritable) {
+          this.markDownstreamStagesStale(activeGoalId, `人工直连 ${targetRole.name}`);
+        }
+        return { userMessage, assistantMessages, runs };
+      }
+
+      const externalMentions = mentionedRoles.filter((r) => r.id !== targetRole.id);
+
+      // Pure direct chat (force worktree isolation whenever a writable Genie operates inside a task)
+      if (externalMentions.length === 0) {
+        const prompt = session.externalSessionId
+          ? [
+              `当前看板快照：\n${this.buildCompactBoardSummary(project.id)}`,
+              `用户消息：\n${promptInput.content}`,
+            ].join('\n\n')
+          : [
+              `项目：${project.name} (${project.repoPath})`,
+              `第一性原理：\n${project.firstPrinciples}`,
+              `当前看板快照：\n${this.buildCompactBoardSummary(project.id)}`,
+              `用户消息：\n${promptInput.content}`,
+            ].join('\n\n');
+
+        const forceTaskWorktree =
+          Boolean(activeGoalId) &&
+          targetRole.permission === 'worktree_write' &&
+          input.permissionPreset !== 'read_only';
+
+        const res = await this.dispatchRoleTask({
+          session,
+          project,
+          role: targetRole,
+          prompt,
+          goalId: activeGoalId,
+          modelOverride: input.modelOverride,
+          effortOverride: input.effortOverride,
+          permissionPreset: input.permissionPreset,
+          resumeSessionId: session.externalSessionId,
+          useWorktree: forceTaskWorktree,
+          invokedSkills,
+        });
+        runs.push(res.run);
+        const saved = this.saveRoleReplyMessage({
+          sessionId,
+          roleId: targetRole.id,
+          content: res.finalText,
+          collapsedTrace: res.trace,
+          metadata: res.degradedNotice ? { degradedNotice: res.degradedNotice } : null,
+        });
+        if (saved) assistantMessages.push(saved);
+        return { userMessage, assistantMessages, runs };
+      }
+
+      // Multi-role orchestration:
+      // 1) Blind-review read-only advisors run in parallel WITHOUT seeing any coordinator draft
+      const advisors = externalMentions.filter((r) => r.permission === 'read_only');
+      const specialists = externalMentions.filter((r) => r.permission !== 'read_only');
+
+      const handoffNotes: string[] = [];
+
+      if (advisors.length > 0) {
+        const advisorPromises = advisors.map(async (adv) => {
+          const childSess =
+            activeGoalId && !adv.isCoordinator ? this.summonTaskGenie(activeGoalId, adv.id) : null;
+          if (childSess) {
+            this.insertMessage({
+              sessionId: childSess.id,
+              senderType: 'user',
+              content: promptInput.content,
+              mentions: [adv.slug],
+            });
+          }
+          const blindPrompt = buildBlindAdvisorPrompt(project, promptInput.content);
+          const res = await this.dispatchRoleTask({
+            session,
+            project,
+            role: adv,
+            prompt: blindPrompt,
+            goalId: activeGoalId,
+            resumeSessionId: childSess?.externalSessionId,
+            externalSessionTargetId: childSess?.id,
+            useWorktree: false,
+            streamToChat: false,
+            invokedSkills,
+          });
+          runs.push(res.run);
+          if (childSess) {
+            this.saveRoleReplyMessage({
+              sessionId: childSess.id,
+              roleId: adv.id,
+              content: res.finalText,
+              collapsedTrace: res.trace,
+              metadata: {
+                kind: 'blind_review_handoff',
+                degradedNotice: res.degradedNotice,
+              },
+            });
+          }
+          const savedAdv = this.saveRoleReplyMessage({
+            sessionId,
+            roleId: adv.id,
+            content: res.finalText,
+            collapsedTrace: res.trace,
+            metadata: {
+              kind: 'blind_review_handoff',
+              degradedNotice: res.degradedNotice,
+            },
+          });
+          if (savedAdv) assistantMessages.push(savedAdv);
+          handoffNotes.push(`【${adv.name} 独立意见】\n${res.handoffSummary}`);
+        });
+        await Promise.all(advisorPromises);
+      }
+
+      // 2) Dispatch writable specialists sequentially in isolated Git Worktree
+      for (const specRole of specialists) {
+        const childSess =
+          activeGoalId && !specRole.isCoordinator
+            ? this.summonTaskGenie(activeGoalId, specRole.id)
+            : null;
+        if (childSess) {
+          this.insertMessage({
+            sessionId: childSess.id,
+            senderType: 'user',
+            content: promptInput.content,
+            mentions: [specRole.slug],
+          });
+        }
+        if (activeGoalId) {
+          this.db
+            .prepare(
+              `UPDATE goals SET status = 'developing', assigned_role_id = COALESCE(assigned_role_id, ?), updated_at = ? WHERE id = ? AND status = 'not_started'`
+            )
+            .run(specRole.id, Date.now(), activeGoalId);
+        }
+
+        const specPrompt = [
+          `项目：${project.name}`,
+          `第一性原理：\n${project.firstPrinciples}`,
+          handoffNotes.length > 0 ? `前置独立建议：\n${handoffNotes.join('\n\n')}` : '',
+          `由 ${targetRole.name} 转派的明确任务：\n${promptInput.content}`,
+          '完成后请给出结构化短回执（做了什么、边界或风险、是否需要测试/审查）。',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        const res = await this.dispatchRoleTask({
+          session,
+          project,
+          role: specRole,
+          prompt: specPrompt,
+          goalId: activeGoalId,
+          permissionPreset: input.permissionPreset,
+          resumeSessionId: childSess?.externalSessionId,
+          externalSessionTargetId: childSess?.id,
+          useWorktree: true,
+          streamToChat: false,
+          invokedSkills,
+        });
+        runs.push(res.run);
+        if (childSess) {
+          this.saveRoleReplyMessage({
+            sessionId: childSess.id,
+            roleId: specRole.id,
+            content: res.finalText,
+            collapsedTrace: res.trace,
+            metadata: {
+              kind: 'specialist_handoff',
+              degradedNotice: res.degradedNotice,
+            },
+          });
+        }
+        const savedSpec = this.saveRoleReplyMessage({
+          sessionId,
+          roleId: specRole.id,
+          content: res.finalText,
+          collapsedTrace: res.trace,
+          metadata: {
+            kind: 'specialist_handoff',
+            degradedNotice: res.degradedNotice,
+          },
+        });
+        if (savedSpec) assistantMessages.push(savedSpec);
+        handoffNotes.push(`【${specRole.name} 隔离工作树回执】\n${res.handoffSummary}`);
+      }
+
+      // 3) Coordinator synthesizes blind opinions + specialist handoffs into human-readable summary
+      const coordinator = roles.find((r) => r.isCoordinator) || targetRole;
+      const synthesisPrompt = [
+        `项目：${project.name}`,
+        `第一性原理：\n${project.firstPrinciples}`,
+        `当前看板快照：\n${this.buildCompactBoardSummary(project.id)}`,
+        `用户原始请求：\n${promptInput.content}`,
+        `各专才结构化回执：\n${handoffNotes.join('\n\n')}`,
+        '请你作为 PMO 项目经理做最终整合汇报：标明采纳了谁的意见、没采纳的理由、是否需要用户拍板，用简明自然的人话总结。',
+      ].join('\n\n');
+
+      const synthRes = await this.dispatchRoleTask({
+        session,
+        project,
+        role: coordinator,
+        prompt: synthesisPrompt,
+        goalId: activeGoalId,
+        modelOverride: input.modelOverride,
+        effortOverride: input.effortOverride,
+        resumeSessionId: session.externalSessionId,
+        useWorktree: false,
+        invokedSkills,
+      });
+      runs.push(synthRes.run);
+      const savedSynth = this.saveRoleReplyMessage({
+        sessionId,
+        roleId: coordinator.id,
+        content: synthRes.finalText,
+        collapsedTrace: synthRes.trace,
+        metadata: {
+          kind: 'pmo_synthesis',
+          degradedNotice: synthRes.degradedNotice,
+        },
+      });
+      if (savedSynth) assistantMessages.push(savedSynth);
+
+      return { userMessage, assistantMessages, runs };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (!/aborted/i.test(errMsg)) {
+        this.insertMessage({
+          sessionId,
+          senderType: 'system',
+          content: `⚠️ 本轮执行失败：${errMsg}`,
+          metadata: { kind: 'chat_error', roleId: targetRole.id },
+        });
+      }
+      throw err;
+    } finally {
+      this.db
+        .prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?`)
+        .run(Date.now(), sessionId);
+      this.broadcast?.({
+        type: 'session:updated',
+        payload: { session: this.getSessionOrThrow(sessionId) },
+      });
+    }
+  }
+
+  /**
+   * PMO evaluates inbox ideas against Project First Principles & current Goals:
+   * classifies each idea as scheduled (linked to new/existing goal), merged, or conflict.
+   */
+  async triageIdeasWithPmo(projectId: string): Promise<{
+    updatedIdeas: Idea[];
+    createdGoals: Goal[];
+  }> {
+    const project = this.getProjectOrThrow(projectId);
+    const inboxRows = this.db
+      .prepare(`SELECT * FROM ideas WHERE project_id = ? AND status = 'inbox' ORDER BY created_at ASC`)
+      .all(projectId) as Record<string, unknown>[];
+    const inbox = inboxRows.map(mapIdeaRow);
+    if (inbox.length === 0) {
+      return { updatedIdeas: [], createdGoals: [] };
+    }
+
+    const existingGoals = (
+      this.db
+        .prepare('SELECT * FROM goals WHERE project_id = ? ORDER BY sort_order ASC')
+        .all(projectId) as Record<string, unknown>[]
+    ).map(mapGoalRow);
+
+    const now = Date.now();
+    const updatedIdeas: Idea[] = [];
+    const createdGoals: Goal[] = [];
+
+    for (const idea of inbox) {
+      const lower = idea.content.toLowerCase();
+      // Check potential conflict against First Principles (e.g. building custom LLM runtime vs pure CLI)
+      const conflictsLightweightPrinciple =
+        /(自建.*runtime|重做.*推理引擎|内嵌.*模型权重|替代.*cli)/i.test(lower);
+
+      if (conflictsLightweightPrinciple) {
+        this.db
+          .prepare(
+            `UPDATE ideas SET status = 'conflict', conflict_reason = ?, pmo_note = ?, updated_at = ? WHERE id = ?`
+          )
+          .run(
+            '与第一性原理「绝不自建重型模型运行时，专注本地 CLI 调度」存在冲突，需你确认是否修改原则。',
+            'PMO 建议保持无头 CLI 编排边界，暂不排期。',
+            now,
+            idea.id
+          );
+      } else {
+        // Match existing goal by keyword overlap, otherwise schedule a fresh near/mid goal
+        const matchedGoal = existingGoals.find((g) => {
+          const keywords = g.title
+            .split(/[\s、，。/+]+/)
+            .filter((w) => w.length >= 2);
+          return keywords.some((kw) => idea.content.includes(kw));
+        });
+
+        if (matchedGoal) {
+          this.db
+            .prepare(
+              `UPDATE ideas SET status = 'merged', linked_goal_id = ?, pmo_note = ?, updated_at = ? WHERE id = ?`
+            )
+            .run(
+              matchedGoal.id,
+              `已合并进现有目标「${matchedGoal.title}」，将在该目标迭代中一并落地。`,
+              now,
+              idea.id
+            );
+        } else {
+          const newGoalId = `goal-${randomUUID().slice(0, 8)}`;
+          const title = idea.content.replace(/\s+/g, ' ').trim().slice(0, 32);
+          const horizon = /(远期|以后|远程|团队|飞书|telegram)/i.test(idea.content) ? 'mid' : 'near';
+
+          this.db
+            .prepare(
+              `INSERT INTO goals (
+                id, project_id, title, description, horizon, status, acceptance_mode,
+                runtime_health, priority, sort_order, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, 'not_started', 'ai_auto', 'idle', 2, ?, ?, ?)`
+            )
+            .run(
+              newGoalId,
+              projectId,
+              title,
+              idea.content,
+              horizon,
+              existingGoals.length + createdGoals.length + 1,
+              now,
+              now
+            );
+
+          const goalRow = this.db
+            .prepare('SELECT * FROM goals WHERE id = ?')
+            .get(newGoalId) as Record<string, unknown>;
+          const newGoal = mapGoalRow(goalRow);
+          createdGoals.push(newGoal);
+          existingGoals.push(newGoal);
+
+          this.db
+            .prepare(
+              `UPDATE ideas SET status = 'scheduled', linked_goal_id = ?, pmo_note = ?, updated_at = ? WHERE id = ?`
+            )
+            .run(
+              newGoalId,
+              `结合第一性原理「${project.name}」评估一致，已排入「${horizon === 'near' ? '近期' : '中期'}目标」。`,
+              now,
+              idea.id
+            );
+
+          this.broadcast?.({
+            type: 'board:updated',
+            payload: { projectId, goal: newGoal },
+          });
+        }
+      }
+
+      const updatedRow = this.db
+        .prepare('SELECT * FROM ideas WHERE id = ?')
+        .get(idea.id) as Record<string, unknown>;
+      const updatedIdea = mapIdeaRow(updatedRow);
+      updatedIdeas.push(updatedIdea);
+      this.broadcast?.({
+        type: 'idea:updated',
+        payload: { projectId, idea: updatedIdea },
+      });
+    }
+
+    return { updatedIdeas, createdGoals };
+  }
+}

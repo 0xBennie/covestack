@@ -1,0 +1,997 @@
+import { create } from 'zustand';
+import type {
+  ChatAttachment,
+  ChatMessage,
+  Decision,
+  DeliveryRun,
+  EngineConfig,
+  Goal,
+  GoalTrack,
+  Idea,
+  LoopJob,
+  PlanItem,
+  Project,
+  ProjectRuleFile,
+  QuotaWindowSummary,
+  RemoteChannelConfig,
+  Role,
+  ServerWsEvent,
+  Session,
+  SkillDescriptor,
+  TaskRun,
+  TraceStep,
+  WorkerNodeInfo,
+  WorktreeRecord,
+} from '@coveworker/shared';
+import { api } from '../lib/api';
+
+export type NavTab = 'chat' | 'board' | 'ideas' | 'roles' | 'skills' | 'engines' | 'delivery';
+export type RightPaneTab = 'overview' | 'review' | 'side_ask';
+
+export interface StreamingDraft {
+  runId: string;
+  sessionId: string;
+  roleId: string;
+  text: string;
+  steps: TraceStep[];
+  startedAt: number;
+  tokensPerSec: number;
+}
+
+export interface GoalActivityEntry {
+  roleId: string;
+  label: string;
+  updatedAt: number;
+  previewText?: string;
+}
+
+interface CoveState {
+  theme: 'dark' | 'light';
+  activeNav: NavTab;
+  rightPaneOpen: boolean;
+  rightPaneTab: RightPaneTab;
+  daemonOnline: boolean;
+  loading: boolean;
+  creatingSession: boolean;
+  toast: string | null;
+
+  projects: Project[];
+  activeProjectId: string;
+  roles: Role[];
+  engines: EngineConfig[];
+  quotas: QuotaWindowSummary[];
+  workers: WorkerNodeInfo[];
+  skills: SkillDescriptor[];
+  ruleFiles: ProjectRuleFile[];
+
+  goals: Goal[];
+  ideas: Idea[];
+  decisions: Decision[];
+  worktrees: WorktreeRecord[];
+  activeRuns: TaskRun[];
+  deliveryRuns: DeliveryRun[];
+  channels: RemoteChannelConfig[];
+  loops: LoopJob[];
+  goalActivityByGoalId: Record<string, GoalActivityEntry>;
+
+  sessions: Session[];
+  activeSessionId: string;
+  draftTask: { track: GoalTrack; parentGoalId?: string | null } | null;
+  sideAskSessionId: string | null;
+  messagesBySession: Record<string, ChatMessage[]>;
+  streamingBySession: Record<string, StreamingDraft | null>;
+  planBySession: Record<string, PlanItem[]>;
+  sendingSessionIds: Record<string, boolean>;
+
+  activeDecisionModal: Decision | null;
+  editingRole: Role | null;
+  creatingRole: boolean;
+  setupWizardStep: 1 | 2 | null;
+
+  setTheme: (t: 'dark' | 'light') => void;
+  toggleTheme: () => void;
+  setActiveNav: (tab: NavTab) => void;
+  setRightPaneOpen: (open: boolean) => void;
+  setRightPaneTab: (tab: RightPaneTab) => void;
+  setSetupWizardStep: (step: 1 | 2 | null) => void;
+  clearSessionPlan: (sessionId: string) => void;
+  showToast: (msg: string) => void;
+
+  setActiveDecisionModal: (d: Decision | null) => void;
+  setEditingRole: (r: Role | null) => void;
+  setCreatingRole: (v: boolean) => void;
+
+  bootstrap: () => Promise<void>;
+  selectProject: (projectId: string) => Promise<void>;
+  refreshBoard: (projectId?: string) => Promise<void>;
+  refreshSkills: (projectId?: string) => Promise<void>;
+  refreshEnginesAndQuota: () => Promise<void>;
+  updateProject: (
+    projectId: string,
+    body: { name?: string; repoPath?: string; defaultBranch?: string }
+  ) => Promise<Project>;
+  deleteProject: (projectId: string) => Promise<void>;
+  selectSession: (sessionId: string) => Promise<void>;
+  openPmoConsole: () => Promise<void>;
+  openTaskCabin: (goalId: string) => Promise<void>;
+  startDraftTask: (track?: GoalTrack, parentGoalId?: string | null) => void;
+  setDraftTaskTrack: (track: GoalTrack) => void;
+  cancelDraftTask: () => void;
+  submitDraftTask: (payload: {
+    content: string;
+    title?: string;
+    roleId?: string;
+    modelOverride?: string;
+    effortOverride?: string;
+    permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
+    attachments?: ChatAttachment[];
+  }) => Promise<void>;
+  rotatePrimaryPmo: () => Promise<void>;
+  summonTaskGenie: (goalId: string, roleId: string) => Promise<void>;
+  handoffNextStage: (goalId: string) => Promise<void>;
+  mergeWorktreeLocal: (worktreeId: string) => Promise<void>;
+  createNewTaskSession: (goalId?: string) => Promise<void>;
+  renameSession: (sessionId: string, title: string) => Promise<void>;
+  archiveSession: (sessionId: string, archived: boolean) => Promise<void>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  cleanupEmptySessions: () => Promise<number>;
+  ensureSideAskSession: () => Promise<string>;
+  sendChat: (
+    sessionId: string,
+    payload: {
+      content: string;
+      roleId?: string;
+      modelOverride?: string;
+      effortOverride?: string;
+      permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
+      attachments?: ChatAttachment[];
+    }
+  ) => Promise<void>;
+  compactSession: (sessionId: string) => Promise<void>;
+  cancelSession: (sessionId: string) => Promise<void>;
+  connectWs: () => () => void;
+}
+
+export const useCoveStore = create<CoveState>((set, get) => ({
+  theme: (localStorage.getItem('cove-theme') as 'dark' | 'light') || 'light',
+  activeNav: 'chat',
+  rightPaneOpen: false,
+  rightPaneTab: 'overview',
+  daemonOnline: true,
+  loading: true,
+  creatingSession: false,
+  toast: null,
+
+  projects: [],
+  activeProjectId: 'proj-coveworker',
+  roles: [],
+  engines: [],
+  quotas: [],
+  workers: [],
+  skills: [],
+  ruleFiles: [],
+
+  goals: [],
+  ideas: [],
+  decisions: [],
+  worktrees: [],
+  activeRuns: [],
+  deliveryRuns: [],
+  channels: [],
+  loops: [],
+  goalActivityByGoalId: {},
+
+  sessions: [],
+  activeSessionId: 'sess-welcome',
+  draftTask: null,
+  sideAskSessionId: null,
+  messagesBySession: {},
+  streamingBySession: {},
+  planBySession: {},
+  sendingSessionIds: {},
+
+  activeDecisionModal: null,
+  editingRole: null,
+  creatingRole: false,
+  setupWizardStep: null,
+
+  setSetupWizardStep: (step) => set({ setupWizardStep: step }),
+
+  setTheme: (t) => {
+    localStorage.setItem('cove-theme', t);
+    document.documentElement.setAttribute('data-theme', t);
+    set({ theme: t });
+  },
+  toggleTheme: () => {
+    const next = get().theme === 'dark' ? 'light' : 'dark';
+    get().setTheme(next);
+  },
+  setActiveNav: (tab) => set({ activeNav: tab }),
+  setRightPaneOpen: (open) => set({ rightPaneOpen: open }),
+  setRightPaneTab: (tab) => set({ rightPaneTab: tab, rightPaneOpen: true }),
+  clearSessionPlan: (sessionId) =>
+    set((s) => {
+      const next = { ...s.planBySession };
+      delete next[sessionId];
+      return { planBySession: next };
+    }),
+  showToast: (msg) => {
+    set({ toast: msg });
+    setTimeout(() => {
+      if (get().toast === msg) set({ toast: null });
+    }, 3200);
+  },
+
+  setActiveDecisionModal: (d) => set({ activeDecisionModal: d }),
+  setEditingRole: (r) => set({ editingRole: r }),
+  setCreatingRole: (v) => set({ creatingRole: v }),
+
+  bootstrap: async () => {
+    document.documentElement.setAttribute('data-theme', get().theme);
+    set({ loading: true });
+    try {
+      const [projects, roles, engines, quotas, workers, channels] = await Promise.all([
+        api.getProjects(),
+        api.getRoles(),
+        api.getEngines(),
+        api.getQuota(),
+        api.getWorkers(),
+        api.getChannels(),
+      ]);
+      const activeProjectId = projects[0]?.id || 'proj-coveworker';
+      set({
+        projects,
+        activeProjectId,
+        roles,
+        engines,
+        quotas,
+        workers,
+        channels,
+        daemonOnline: true,
+      });
+      await get().selectProject(activeProjectId);
+    } catch (err) {
+      set({ daemonOnline: false });
+      get().showToast(err instanceof Error ? err.message : '连接 Daemon 失败');
+    } finally {
+      set({ loading: false });
+    }
+  },
+
+  selectProject: async (projectId) => {
+    set({ activeProjectId: projectId });
+    const [board, sessions, deliveryRuns, skillScan, loops] = await Promise.all([
+      api.getBoard(projectId),
+      api.getSessions(projectId),
+      api.getDeliveryRuns(projectId),
+      api.getSkills(projectId).catch(() => ({ skills: [], ruleFiles: [] })),
+      api.getLoops().catch(() => []),
+    ]);
+
+    const primaryPmo = sessions.find((s) => s.pmoRole === 'primary');
+    const mainSessions = sessions.filter((s) => s.mode !== 'side_ask' && !s.archived);
+    const fallbackMain = sessions.filter((s) => s.mode !== 'side_ask');
+    const sideSession = sessions.find((s) => s.mode === 'side_ask' || s.pmoRole === 'side_ask') || null;
+    const firstSessionId = primaryPmo?.id || mainSessions[0]?.id || fallbackMain[0]?.id || '';
+
+    set((s) => ({
+      projects: s.projects.map((p) => (p.id === board.project.id ? board.project : p)),
+      goals: board.goals,
+      ideas: board.ideas,
+      decisions: board.decisions,
+      worktrees: board.worktrees,
+      activeRuns: board.activeRuns,
+      deliveryRuns,
+      sessions,
+      skills: skillScan.skills,
+      ruleFiles: skillScan.ruleFiles,
+      loops,
+      activeSessionId: firstSessionId,
+      draftTask: null,
+      sideAskSessionId: sideSession?.id || null,
+    }));
+
+    if (firstSessionId) {
+      const msgs = await api.getMessages(firstSessionId);
+      set((s) => ({
+        messagesBySession: { ...s.messagesBySession, [firstSessionId]: msgs },
+      }));
+    }
+    if (sideSession) {
+      const sideMsgs = await api.getMessages(sideSession.id);
+      set((s) => ({
+        messagesBySession: { ...s.messagesBySession, [sideSession.id]: sideMsgs },
+      }));
+    }
+  },
+
+  refreshBoard: async (projectId) => {
+    const pid = projectId || get().activeProjectId;
+    if (!pid) return;
+    const board = await api.getBoard(pid);
+    set((s) => ({
+      projects: s.projects.map((p) => (p.id === board.project.id ? board.project : p)),
+      goals: board.goals,
+      ideas: board.ideas,
+      decisions: board.decisions,
+      worktrees: board.worktrees,
+      activeRuns: board.activeRuns,
+    }));
+  },
+
+  refreshEnginesAndQuota: async () => {
+    const [engines, quotas, workers] = await Promise.all([
+      api.getEngines(),
+      api.getQuota(),
+      api.getWorkers(),
+    ]);
+    set({ engines, quotas, workers });
+  },
+
+  refreshSkills: async (projectId) => {
+    const pid = projectId || get().activeProjectId;
+    if (!pid) return;
+    const res = await api.getSkills(pid);
+    set({ skills: res.skills, ruleFiles: res.ruleFiles });
+  },
+
+  updateProject: async (projectId, body) => {
+    const updated = await api.updateProject(projectId, body);
+    set((s) => ({
+      projects: s.projects.map((p) => (p.id === updated.id ? updated : p)),
+    }));
+    await get().refreshSkills(projectId);
+    return updated;
+  },
+
+  deleteProject: async (projectId) => {
+    await api.deleteProject(projectId);
+    const remaining = get().projects.filter((p) => p.id !== projectId);
+    set({ projects: remaining });
+    if (get().activeProjectId === projectId && remaining[0]) {
+      await get().selectProject(remaining[0].id);
+    }
+  },
+
+  selectSession: async (sessionId) => {
+    set({ activeSessionId: sessionId, activeNav: 'chat', draftTask: null });
+    const msgs = await api.getMessages(sessionId);
+    set((s) => ({
+      messagesBySession: { ...s.messagesBySession, [sessionId]: msgs },
+    }));
+  },
+
+  openPmoConsole: async () => {
+    const primary = get().sessions.find((s) => s.pmoRole === 'primary');
+    if (primary) {
+      await get().selectSession(primary.id);
+      return;
+    }
+    const created = await api.createSession({
+      projectId: get().activeProjectId,
+      title: 'PMO 指挥台',
+      mode: 'pmo_chat',
+      pmoRole: 'primary',
+      roleId: 'role-pmo',
+    });
+    set((s) => ({
+      sessions: [created, ...s.sessions],
+      activeSessionId: created.id,
+      activeNav: 'chat',
+      draftTask: null,
+    }));
+  },
+
+  openTaskCabin: async (goalId) => {
+    const existingOverview =
+      get().sessions.find((s) => s.goalId === goalId && s.pmoRole === 'task_overview') ||
+      get().sessions.find((s) => s.goalId === goalId);
+    if (existingOverview) {
+      await get().selectSession(existingOverview.id);
+      return;
+    }
+    const goal = get().goals.find((g) => g.id === goalId);
+    const created = await api.createSession({
+      projectId: get().activeProjectId,
+      title: goal?.title || '任务舱',
+      mode: 'pmo_chat',
+      pmoRole: 'task_overview',
+      roleId: goal?.assignedRoleId || 'role-pmo',
+      goalId,
+    });
+    set((s) => ({
+      sessions: [created, ...s.sessions.filter((x) => x.id !== created.id)],
+      activeSessionId: created.id,
+      activeNav: 'chat',
+      draftTask: null,
+      messagesBySession: {
+        ...s.messagesBySession,
+        [created.id]: s.messagesBySession[created.id] || [],
+      },
+    }));
+  },
+
+  startDraftTask: (track = 'main', parentGoalId = null) => {
+    set({
+      draftTask: { track, parentGoalId },
+      activeNav: 'chat',
+    });
+  },
+
+  setDraftTaskTrack: (track) => {
+    set((s) => ({
+      draftTask: s.draftTask ? { ...s.draftTask, track } : { track, parentGoalId: null },
+    }));
+  },
+
+  cancelDraftTask: () => {
+    set({ draftTask: null });
+  },
+
+  submitDraftTask: async (payload) => {
+    const draft = get().draftTask;
+    if (!draft) return;
+    const pid = get().activeProjectId;
+    const beforeGoalIds = new Set(get().goals.map((g) => g.id));
+    set((s) => ({
+      sendingSessionIds: { ...s.sendingSessionIds, __draft__: true },
+    }));
+    try {
+      const res = await api.launchTask(pid, {
+        ...payload,
+        track: draft.track,
+        parentGoalId: draft.parentGoalId ?? null,
+      });
+      const [msgs, sessions] = await Promise.all([
+        api.getMessages(res.session.id),
+        api.getSessions(pid),
+      ]);
+      set((s) => ({
+        draftTask: null,
+        activeSessionId: res.session.id,
+        activeNav: 'chat',
+        sessions,
+        messagesBySession: { ...s.messagesBySession, [res.session.id]: msgs },
+      }));
+      await Promise.all([get().refreshBoard(pid), get().refreshEnginesAndQuota()]);
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : '启动新任务失败');
+      await get().refreshBoard(pid).catch(() => {});
+      const newestGoal = get().goals.find((g) => !beforeGoalIds.has(g.id));
+      if (newestGoal) {
+        const sessions = await api.getSessions(pid).catch(() => get().sessions);
+        const overview = sessions.find(
+          (s) => s.goalId === newestGoal.id && s.pmoRole === 'task_overview'
+        );
+        if (overview) {
+          const msgs = await api.getMessages(overview.id).catch(() => []);
+          set((s) => ({
+            draftTask: null,
+            activeSessionId: overview.id,
+            activeNav: 'chat',
+            sessions,
+            messagesBySession: { ...s.messagesBySession, [overview.id]: msgs },
+          }));
+        }
+      }
+    } finally {
+      set((s) => {
+        const next = { ...s.sendingSessionIds };
+        delete next.__draft__;
+        return { sendingSessionIds: next };
+      });
+    }
+  },
+
+  rotatePrimaryPmo: async () => {
+    const pid = get().activeProjectId;
+    if (!pid) return;
+    try {
+      const res = await api.rotatePrimaryPmo(pid);
+      const [msgs, sessions] = await Promise.all([
+        api.getMessages(res.current.id),
+        api.getSessions(pid),
+      ]);
+      set((s) => ({
+        sessions,
+        activeSessionId: res.current.id,
+        activeNav: 'chat',
+        draftTask: null,
+        messagesBySession: { ...s.messagesBySession, [res.current.id]: msgs },
+      }));
+      get().showToast('已换班至新 PMO 指挥台，当前看板现状与上一任锚点已自动注入');
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : 'PMO 换班失败');
+    }
+  },
+
+  summonTaskGenie: async (goalId, roleId) => {
+    try {
+      const sess = await api.summonTaskGenie(goalId, roleId);
+      set((s) => ({
+        sessions: [sess, ...s.sessions.filter((x) => x.id !== sess.id)],
+        activeSessionId: sess.id,
+        activeNav: 'chat',
+        draftTask: null,
+      }));
+      const msgs = await api.getMessages(sess.id);
+      set((s) => ({
+        messagesBySession: { ...s.messagesBySession, [sess.id]: msgs },
+      }));
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : '召唤 Genie 失败');
+    }
+  },
+
+  handoffNextStage: async (goalId) => {
+    try {
+      const res = await api.handoffNextStage(goalId);
+      const [msgs, sessions] = await Promise.all([
+        api.getMessages(res.session.id),
+        api.getSessions(get().activeProjectId),
+      ]);
+      set((s) => ({
+        sessions,
+        activeSessionId: res.session.id,
+        messagesBySession: { ...s.messagesBySession, [res.session.id]: msgs },
+      }));
+      await Promise.all([get().refreshBoard(), get().refreshEnginesAndQuota()]);
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : '推进下一阶段失败');
+    }
+  },
+
+  mergeWorktreeLocal: async (worktreeId) => {
+    try {
+      const res = await api.mergeWorktreeLocal(worktreeId);
+      await get().refreshBoard();
+      const pid = get().activeProjectId;
+      const sessions = await api.getSessions(pid);
+      set({ sessions });
+      get().showToast(`已合并 ${res.mergedBranch} → ${res.targetBranch} (${res.commitSha})`);
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : 'Worktree 合并失败');
+    }
+  },
+
+  createNewTaskSession: async (goalId) => {
+    if (get().creatingSession) return;
+    set({ creatingSession: true });
+    try {
+      const created = await api.createSession({
+        projectId: get().activeProjectId,
+        title: '新任务',
+        mode: 'pmo_chat',
+        roleId: 'role-pmo',
+        goalId: goalId ?? null,
+      });
+      set((s) => ({
+        sessions: [created, ...s.sessions.filter((x) => x.id !== created.id)],
+        activeSessionId: created.id,
+        activeNav: 'chat',
+        messagesBySession: {
+          ...s.messagesBySession,
+          [created.id]: s.messagesBySession[created.id] || [],
+        },
+      }));
+    } finally {
+      set({ creatingSession: false });
+    }
+  },
+
+  renameSession: async (sessionId, title) => {
+    const updated = await api.updateSession(sessionId, { title });
+    set((s) => ({
+      sessions: s.sessions.map((x) => (x.id === updated.id ? updated : x)),
+    }));
+  },
+
+  archiveSession: async (sessionId, archived) => {
+    const updated = await api.updateSession(sessionId, { archived });
+    set((s) => {
+      const nextSessions = s.sessions.map((x) => (x.id === updated.id ? updated : x));
+      let nextActiveId = s.activeSessionId;
+      if (archived && s.activeSessionId === sessionId) {
+        const nextCandidate = nextSessions.find((x) => x.mode !== 'side_ask' && !x.archived);
+        nextActiveId = nextCandidate?.id || '';
+      }
+      return {
+        sessions: nextSessions,
+        activeSessionId: nextActiveId,
+      };
+    });
+  },
+
+  deleteSession: async (sessionId) => {
+    await api.deleteSession(sessionId);
+    set((s) => {
+      const nextSessions = s.sessions.filter((x) => x.id !== sessionId);
+      const nextActiveId =
+        s.activeSessionId === sessionId
+          ? nextSessions.find((x) => x.mode !== 'side_ask' && !x.archived)?.id || ''
+          : s.activeSessionId;
+      return {
+        sessions: nextSessions,
+        activeSessionId: nextActiveId,
+      };
+    });
+  },
+
+  cleanupEmptySessions: async () => {
+    const pid = get().activeProjectId;
+    if (!pid) return 0;
+    const res = await api.cleanupEmptySessions(pid);
+    if (res.deletedIds.length > 0) {
+      const delSet = new Set(res.deletedIds);
+      set((s) => {
+        const nextSessions = s.sessions.filter((x) => !delSet.has(x.id));
+        const nextActive = delSet.has(s.activeSessionId)
+          ? nextSessions.find((x) => x.mode !== 'side_ask' && !x.archived)?.id || ''
+          : s.activeSessionId;
+        return {
+          sessions: nextSessions,
+          activeSessionId: nextActive,
+        };
+      });
+    }
+    return res.deletedIds.length;
+  },
+
+  ensureSideAskSession: async () => {
+    const existing = get().sideAskSessionId;
+    if (existing) return existing;
+    const created = await api.createSession({
+      projectId: get().activeProjectId,
+      title: '侧边问',
+      mode: 'side_ask',
+      roleId: 'role-pmo',
+    });
+    set((s) => ({
+      sideAskSessionId: created.id,
+      sessions: [created, ...s.sessions.filter((x) => x.id !== created.id)],
+      messagesBySession: {
+        ...s.messagesBySession,
+        [created.id]: s.messagesBySession[created.id] || [],
+      },
+    }));
+    return created.id;
+  },
+
+  sendChat: async (sessionId, payload) => {
+    const now = Date.now();
+    const optimisticId = `optimistic-${now}`;
+    const optimisticMsg: ChatMessage = {
+      id: optimisticId,
+      sessionId,
+      senderType: 'user',
+      roleId: null,
+      content: payload.content,
+      collapsedTrace: null,
+      mentions: [],
+      metadata: {
+        optimistic: true,
+        ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
+      },
+      createdAt: now,
+    };
+    const pendingRoleId =
+      payload.roleId || get().sessions.find((s) => s.id === sessionId)?.roleId || 'role-pmo';
+
+    set((s) => ({
+      sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: true },
+      messagesBySession: {
+        ...s.messagesBySession,
+        [sessionId]: [...(s.messagesBySession[sessionId] || []), optimisticMsg],
+      },
+      streamingBySession: {
+        ...s.streamingBySession,
+        [sessionId]: {
+          runId: '__pending__',
+          sessionId,
+          roleId: pendingRoleId,
+          text: '',
+          steps: [
+            {
+              id: `init-${now}`,
+              kind: 'thinking',
+              label: '正在分析请求与上下文',
+              timestamp: now,
+            },
+          ],
+          startedAt: now,
+          tokensPerSec: 0,
+        },
+      },
+    }));
+    try {
+      await api.sendChat(sessionId, payload);
+      const [msgs, sessions] = await Promise.all([
+        api.getMessages(sessionId),
+        api.getSessions(get().activeProjectId),
+      ]);
+      set((s) => ({
+        messagesBySession: { ...s.messagesBySession, [sessionId]: msgs },
+        sessions,
+        streamingBySession: { ...s.streamingBySession, [sessionId]: null },
+      }));
+      await Promise.all([get().refreshBoard(), get().refreshEnginesAndQuota()]);
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : '发送失败');
+      const refreshedMsgs = await api.getMessages(sessionId).catch(() => null);
+      set((s) => ({
+        messagesBySession: {
+          ...s.messagesBySession,
+          [sessionId]:
+            refreshedMsgs ??
+            (s.messagesBySession[sessionId] || []).filter((m) => m.id !== optimisticId),
+        },
+        streamingBySession: { ...s.streamingBySession, [sessionId]: null },
+      }));
+    } finally {
+      set((s) => ({
+        sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: false },
+      }));
+    }
+  },
+
+  compactSession: async (sessionId) => {
+    const res = await api.compactSession(sessionId);
+    const msgs = await api.getMessages(sessionId);
+    set((s) => ({
+      sessions: s.sessions.map((sess) => (sess.id === res.session.id ? res.session : sess)),
+      messagesBySession: { ...s.messagesBySession, [sessionId]: msgs },
+    }));
+    get().showToast('已锚点压缩上下文并保留第一性原理');
+  },
+
+  cancelSession: async (sessionId) => {
+    await api.cancelSession(sessionId);
+    set((s) => ({
+      sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: false },
+      streamingBySession: { ...s.streamingBySession, [sessionId]: null },
+    }));
+    get().showToast('已停止当前任务');
+  },
+
+  connectWs: () => {
+    let closed = false;
+    let hasDisconnected = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+
+      ws.onopen = () => {
+        set({ daemonOnline: true });
+        if (hasDisconnected) {
+          hasDisconnected = false;
+          set({ streamingBySession: {}, sendingSessionIds: {} });
+          void get().selectProject(get().activeProjectId);
+        }
+      };
+      ws.onclose = () => {
+        if (!closed) {
+          hasDisconnected = true;
+          set({ daemonOnline: false });
+          reconnectTimer = setTimeout(connect, 2500);
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const event = JSON.parse(String(ev.data)) as ServerWsEvent;
+          switch (event.type) {
+            case 'run:delta': {
+              const { runId, sessionId, goalId, roleId, delta } = event.payload;
+              set((s) => {
+                const prev = s.streamingBySession[sessionId];
+                const isSameOrPending = Boolean(
+                  prev && (prev.runId === runId || prev.runId === '__pending__')
+                );
+                const startedAt = isSameOrPending && prev ? prev.startedAt : Date.now();
+                const text = (prev && prev.runId === runId ? prev.text : '') + delta;
+                const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
+                const tokensPerSec = Math.round((text.length * 0.65) / elapsedSec);
+                const nextGoalActivity = goalId
+                  ? {
+                      ...s.goalActivityByGoalId,
+                      [goalId]: {
+                        roleId,
+                        label: s.goalActivityByGoalId[goalId]?.label || '正在实时输出分析与代码',
+                        updatedAt: Date.now(),
+                        previewText: text.slice(-90).replace(/\s+/g, ' '),
+                      },
+                    }
+                  : s.goalActivityByGoalId;
+                return {
+                  goalActivityByGoalId: nextGoalActivity,
+                  streamingBySession: {
+                    ...s.streamingBySession,
+                    [sessionId]: {
+                      runId,
+                      sessionId,
+                      roleId,
+                      text,
+                      steps: prev && prev.runId === runId ? prev.steps : [],
+                      startedAt,
+                      tokensPerSec,
+                    },
+                  },
+                };
+              });
+              break;
+            }
+            case 'run:trace': {
+              const { runId, sessionId, goalId, roleId, step } = event.payload;
+              set((s) => {
+                const prev = s.streamingBySession[sessionId];
+                const isSameRun = Boolean(prev && prev.runId === runId);
+                const isPending = Boolean(prev && prev.runId === '__pending__');
+                const base: StreamingDraft =
+                  isSameRun && prev
+                    ? prev
+                    : {
+                        runId,
+                        sessionId,
+                        roleId,
+                        text: '',
+                        steps: [],
+                        startedAt: isPending && prev ? prev.startedAt : Date.now(),
+                        tokensPerSec: 0,
+                      };
+                const nextGoalActivity = goalId
+                  ? {
+                      ...s.goalActivityByGoalId,
+                      [goalId]: {
+                        roleId,
+                        label: step.label,
+                        updatedAt: Date.now(),
+                        previewText: step.detail,
+                      },
+                    }
+                  : s.goalActivityByGoalId;
+                return {
+                  goalActivityByGoalId: nextGoalActivity,
+                  streamingBySession: {
+                    ...s.streamingBySession,
+                    [sessionId]: {
+                      ...base,
+                      steps: [...base.steps, step],
+                    },
+                  },
+                };
+              });
+              break;
+            }
+            case 'run:plan': {
+              const { sessionId, items } = event.payload;
+              set((s) => ({
+                planBySession: {
+                  ...s.planBySession,
+                  [sessionId]: items,
+                },
+              }));
+              break;
+            }
+            case 'message:created': {
+              const { sessionId, messageId } = event.payload;
+              if (
+                sessionId === get().activeSessionId ||
+                sessionId === get().sideAskSessionId
+              ) {
+                void api.getMessages(sessionId).then((msgs) => {
+                  const created = msgs.find((m) => m.id === messageId);
+                  const msgKind = String(
+                    (created?.metadata as Record<string, unknown> | null)?.kind || ''
+                  );
+                  const shouldClearStream =
+                    created?.senderType === 'role' ||
+                    msgKind === 'subagent_error' ||
+                    msgKind === 'chat_error' ||
+                    msgKind === 'empty_reply_notice';
+                  set((s) => ({
+                    messagesBySession: { ...s.messagesBySession, [sessionId]: msgs },
+                    ...(shouldClearStream
+                      ? { streamingBySession: { ...s.streamingBySession, [sessionId]: null } }
+                      : {}),
+                  }));
+                });
+              }
+              break;
+            }
+            case 'session:updated': {
+              const updated = event.payload.session;
+              if (updated.projectId !== get().activeProjectId) break;
+              set((s) => ({
+                sessions: s.sessions.some((x) => x.id === updated.id)
+                  ? s.sessions.map((x) => (x.id === updated.id ? updated : x))
+                  : [updated, ...s.sessions],
+                ...(updated.status !== 'running'
+                  ? {
+                      streamingBySession: { ...s.streamingBySession, [updated.id]: null },
+                      sendingSessionIds: { ...s.sendingSessionIds, [updated.id]: false },
+                    }
+                  : {}),
+              }));
+              break;
+            }
+            case 'decision:created': {
+              const dec = event.payload.decision;
+              if (dec.projectId === get().activeProjectId) {
+                set((s) => ({
+                  decisions: [dec, ...s.decisions.filter((x) => x.id !== dec.id)],
+                  activeDecisionModal: dec,
+                }));
+                void get().refreshBoard();
+              }
+              break;
+            }
+            case 'board:updated':
+            case 'idea:updated':
+            case 'decision:resolved':
+              if (
+                !('projectId' in event.payload) ||
+                event.payload.projectId === get().activeProjectId
+              ) {
+                void get().refreshBoard();
+              }
+              break;
+            case 'quota:updated':
+              set({ quotas: event.payload.quotas });
+              break;
+            case 'engine:health':
+              set({ engines: event.payload.engines });
+              break;
+            case 'worker:updated':
+              set({ workers: event.payload.workers });
+              break;
+            case 'delivery:updated':
+              if (event.payload.projectId === get().activeProjectId) {
+                const run = event.payload.deliveryRun;
+                set((s) => ({
+                  deliveryRuns: s.deliveryRuns.some((r) => r.id === run.id)
+                    ? s.deliveryRuns.map((r) => (r.id === run.id ? run : r))
+                    : [run, ...s.deliveryRuns],
+                }));
+              }
+              break;
+            case 'channel:updated':
+              set({ channels: event.payload.channels });
+              break;
+            case 'loop:updated':
+              void api.getLoops().then((loops) => set({ loops })).catch(() => {});
+              break;
+            case 'run:status': {
+              const run = event.payload.run;
+              if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') {
+                set((s) => {
+                  const cur = s.streamingBySession[run.sessionId];
+                  if (!cur || (cur.runId !== run.id && cur.runId !== '__pending__')) {
+                    return {};
+                  }
+                  return {
+                    streamingBySession: { ...s.streamingBySession, [run.sessionId]: null },
+                  };
+                });
+              }
+              void get().refreshBoard();
+              break;
+            }
+          }
+        } catch {
+          // ignore malformed event
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  },
+}));

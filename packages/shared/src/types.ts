@@ -1,0 +1,472 @@
+export type EngineType = 'claude' | 'codex' | 'gemini' | 'generic' | 'mock';
+
+export type EngineHealthStatus =
+  | 'ok'
+  | 'missing'
+  | 'broken'
+  | 'signedout'
+  | 'rate_limited';
+
+export interface EngineConfig {
+  id: string;
+  name: string;
+  type: EngineType;
+  binaryPath: string;
+  defaultModel: string;
+  defaultEffort: string;
+  availableModels: string[];
+  availableEfforts: string[];
+  argsTemplate?: string | null;
+  envVars?: Record<string, string>;
+  healthStatus: EngineHealthStatus;
+  healthMessage: string;
+  fixHint?: string | null;
+  version?: string | null;
+  window3hLimitTokens: number;
+  window7dLimitTokens: number;
+  cooldownUntil?: number | null;
+  lastCheckedAt?: number | null;
+}
+
+export type RolePermission = 'read_only' | 'worktree_write' | 'full_write';
+
+export interface FallbackTarget {
+  engineId: string;
+  model?: string;
+  effort?: string;
+}
+
+export interface Role {
+  id: string;
+  slug: string;
+  name: string;
+  title: string;
+  avatarKey: string;
+  accentColor: string;
+  permission: RolePermission;
+  description: string;
+  systemPrompt: string;
+  primaryEngineId: string;
+  primaryModel: string;
+  primaryEffort: string;
+  fallbackChain: FallbackTarget[];
+  skillNames: string[];
+  isCoordinator: boolean;
+  sortOrder: number;
+}
+
+export type GoalStageKey = 'plan' | 'develop' | 'test' | 'accept';
+
+export type StageAssignments = Partial<Record<GoalStageKey, string | null>>;
+
+export type GoalHorizon = 'near' | 'mid' | 'far';
+
+export type GoalStatus =
+  | 'not_started'
+  | 'developing'
+  | 'awaiting_test'
+  | 'testing'
+  | 'awaiting_acceptance'
+  | 'needs_decision'
+  | 'done';
+
+export type AcceptanceMode = 'ai_auto' | 'human';
+
+export type GoalRuntimeHealth = 'idle' | 'active' | 'stalled';
+
+export type GoalTrack = 'main' | 'side' | 'watcher';
+
+export interface Goal {
+  id: string;
+  projectId: string;
+  title: string;
+  description: string;
+  horizon: GoalHorizon;
+  status: GoalStatus;
+  track: GoalTrack;
+  parentGoalId?: string | null;
+  acceptanceMode: AcceptanceMode;
+  assignedRoleId?: string | null;
+  stageAssignments?: StageAssignments;
+  staleStages?: GoalStageKey[];
+  activeRunId?: string | null;
+  runtimeHealth: GoalRuntimeHealth;
+  lastHeartbeatAt?: number | null;
+  worktreeId?: string | null;
+  prUrl?: string | null;
+  priority: number;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type IdeaStatus = 'inbox' | 'scheduled' | 'merged' | 'conflict' | 'archived';
+
+export interface Idea {
+  id: string;
+  projectId: string;
+  content: string;
+  status: IdeaStatus;
+  linkedGoalId?: string | null;
+  pmoNote?: string | null;
+  conflictReason?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type DecisionStatus = 'pending' | 'approved' | 'rejected' | 'revised';
+
+export type DecisionRisk =
+  | 'normal'
+  | 'frontend_ux'
+  | 'high_risk_guard'
+  | 'review_limit'
+  | 'db_destructive';
+
+export interface DecisionOption {
+  id: string;
+  label: string;
+  consequence: string;
+}
+
+export interface Decision {
+  id: string;
+  projectId: string;
+  goalId?: string | null;
+  title: string;
+  summary: string;
+  recommendation: string;
+  options: DecisionOption[];
+  riskType: DecisionRisk;
+  diffPreview?: string | null;
+  previewUrl?: string | null;
+  status: DecisionStatus;
+  resolutionNote?: string | null;
+  resolvedOptionId?: string | null;
+  createdAt: number;
+  resolvedAt?: number | null;
+}
+
+export interface DeliveryProfile {
+  githubRepo?: string;
+  autoCreatePr: boolean;
+  maxReviewRounds: number;
+  autoMergeLowRisk: boolean;
+  autoCleanupWorktree: boolean;
+  blockDestructiveDb: boolean;
+  deployCommand?: string;
+  previewUrl?: string;
+  healthcheckUrl?: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  repoPath: string;
+  defaultBranch: string;
+  firstPrinciples: string;
+  deliveryProfile: DeliveryProfile;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type WorktreeStatus = 'active' | 'archived' | 'removed';
+
+export interface WorktreeRecord {
+  id: string;
+  projectId: string;
+  goalId?: string | null;
+  branchName: string;
+  path: string;
+  baseBranch: string;
+  status: WorktreeStatus;
+  snapshotPath?: string | null;
+  createdAt: number;
+  cleanedAt?: number | null;
+}
+
+export interface WorktreeDiff {
+  worktreeId: string;
+  branchName: string;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  statusText: string;
+  diffText: string;
+  truncated: boolean;
+}
+
+export type SessionMode = 'pmo_chat' | 'side_ask' | 'worker';
+export type SessionStatus = 'idle' | 'running' | 'stalled' | 'error';
+export type PmoSessionRole =
+  | 'primary'
+  | 'archived_readonly'
+  | 'side_ask'
+  | 'task_overview'
+  | 'task_genie';
+
+export interface Session {
+  id: string;
+  projectId: string;
+  title: string;
+  mode: SessionMode;
+  pmoRole: PmoSessionRole;
+  roleId: string;
+  goalId?: string | null;
+  parentSessionId?: string | null;
+  spawnDepth?: number;
+  externalSessionId?: string | null;
+  worktreeId?: string | null;
+  tokenUsed: number;
+  tokenBudget: number;
+  compactionCount: number;
+  status: SessionStatus;
+  archived: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type WorkspaceSpawnMode = 'inherit' | 'shared_worktree' | 'isolated_worktree';
+export type ContextIsolationMode = 'isolated' | 'facts_only' | 'handoff';
+
+export interface TaskContextCapsule {
+  goalId: string;
+  projectId: string;
+  factsLayer: string;
+  handoffLayer: string;
+  fileMap: string[];
+  verifiedCommands: string[];
+  updatedBySessionId?: string | null;
+  updatedAt: number;
+}
+
+export interface QuestionOptionItem {
+  id: string;
+  label: string;
+  recommended?: boolean;
+}
+
+export interface QuestionPromptItem {
+  id: string;
+  question: string;
+  options: QuestionOptionItem[];
+}
+
+export interface QuestionPromptCard {
+  id: string;
+  sessionId: string;
+  questions: QuestionPromptItem[];
+  status: 'pending' | 'answered';
+  answers?: Record<string, string>;
+  createdAt: number;
+}
+
+export type LoopJobStatus = 'active' | 'paused' | 'completed' | 'cancelled';
+
+export interface LoopJob {
+  id: string;
+  projectId: string;
+  sessionId: string;
+  goalId?: string | null;
+  prompt: string;
+  intervalSec: number;
+  maxRuns: number;
+  runCount: number;
+  status: LoopJobStatus;
+  nextRunAt: number;
+  lastRunAt?: number | null;
+  lastError?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TraceStep {
+  id: string;
+  kind: 'thinking' | 'tool' | 'handoff' | 'info' | 'warning';
+  label: string;
+  detail?: string;
+  artifactId?: string;
+  timestamp: number;
+}
+
+export interface PlanItem {
+  id: string;
+  label: string;
+  status: 'pending' | 'in_progress' | 'completed';
+}
+
+export interface CollapsedTrace {
+  durationMs: number;
+  steps: TraceStep[];
+  artifactIds: string[];
+}
+
+export type MessageSenderType = 'user' | 'role' | 'system';
+
+export interface ChatMessage {
+  id: string;
+  sessionId: string;
+  senderType: MessageSenderType;
+  roleId?: string | null;
+  content: string;
+  collapsedTrace?: CollapsedTrace | null;
+  mentions: string[];
+  metadata?: Record<string, unknown> | null;
+  createdAt: number;
+}
+
+export type TaskRunStatus =
+  | 'queued'
+  | 'running'
+  | 'stalled'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface TaskRun {
+  id: string;
+  sessionId: string;
+  projectId: string;
+  goalId?: string | null;
+  roleId: string;
+  workerNodeId: string;
+  engineId: string;
+  model?: string | null;
+  worktreeId?: string | null;
+  status: TaskRunStatus;
+  startedAt: number;
+  lastHeartbeatAt: number;
+  finishedAt?: number | null;
+  tokenInput: number;
+  tokenOutput: number;
+  handoffSummary?: string | null;
+  error?: string | null;
+}
+
+export interface QuotaWindowSummary {
+  engineId: string;
+  engineName: string;
+  engineType: EngineType;
+  status: EngineHealthStatus;
+  window3hUsedTokens: number;
+  window3hLimitTokens: number;
+  window3hPercent: number;
+  window7dUsedTokens: number;
+  window7dLimitTokens: number;
+  window7dPercent: number;
+  cooldownUntil?: number | null;
+}
+
+export interface WorkerNodeInfo {
+  id: string;
+  name: string;
+  kind: 'local' | 'remote';
+  status: 'online' | 'busy' | 'offline';
+  capabilities: EngineType[];
+  activeRunCount: number;
+  lastSeenAt: number;
+}
+
+export interface ProjectBoardSnapshot {
+  project: Project;
+  goals: Goal[];
+  ideas: Idea[];
+  decisions: Decision[];
+  worktrees: WorktreeRecord[];
+  activeRuns: TaskRun[];
+}
+
+export interface DbGuardFinding {
+  file?: string;
+  line?: number;
+  rule: string;
+  snippet: string;
+  severity: 'blocker' | 'warning';
+}
+
+export type DeliveryStage =
+  | 'db_guard'
+  | 'review_gate'
+  | 'pr_create'
+  | 'merge'
+  | 'deploy'
+  | 'smoke_verify'
+  | 'done'
+  | 'blocked'
+  | 'failed';
+
+export interface DeliveryRun {
+  id: string;
+  projectId: string;
+  goalId?: string | null;
+  worktreeId?: string | null;
+  stage: DeliveryStage;
+  reviewRound: number;
+  maxReviewRounds: number;
+  prUrl?: string | null;
+  findings: DbGuardFinding[];
+  reviewSummary?: string | null;
+  smokeStatus?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type RemoteChannelId = 'telegram' | 'feishu';
+
+export interface RemoteChannelConfig {
+  id: RemoteChannelId;
+  enabled: boolean;
+  status: 'disconnected' | 'connected' | 'error';
+  statusMessage: string;
+  config: {
+    botToken?: string;
+    chatId?: string;
+    webhookUrl?: string;
+    appId?: string;
+    appSecret?: string;
+    verificationToken?: string;
+  };
+  updatedAt: number;
+}
+
+export type SkillScope = 'global' | 'project';
+
+export interface SkillDescriptor {
+  name: string;
+  description: string;
+  scope: SkillScope;
+  source: string;
+  filePath: string;
+  dirPath: string;
+}
+
+export interface ProjectRuleFile {
+  name: string;
+  filePath: string;
+  sizeBytes: number;
+  preview: string;
+}
+
+export interface CliInjectionPreview {
+  roleId: string;
+  engineId: string;
+  permission: RolePermission;
+  cliCommandPreview: string;
+  permissionFlags: string[];
+  worktreePolicy: string;
+  effectiveSystemPrompt: string;
+  boundSkills: SkillDescriptor[];
+  projectRules: ProjectRuleFile[];
+}
+
+
+export interface ChatAttachment {
+  id: string;
+  fileName: string;
+  storedName: string;
+  filePath: string;
+  url: string;
+  mimeType: string;
+  size: number;
+  isImage: boolean;
+}

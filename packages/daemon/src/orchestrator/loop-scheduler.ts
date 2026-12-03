@@ -1,0 +1,170 @@
+import { randomUUID } from 'node:crypto';
+import type { LoopJob, LoopJobStatus, ServerWsEvent } from '@coveworker/shared';
+import { mapLoopJobRow, type DbHandle } from '../db/database.js';
+import type { PmoOrchestrator } from './pmo.js';
+
+export class LoopScheduler {
+  private timer: NodeJS.Timeout | null = null;
+  private readonly runningJobIds = new Set<string>();
+
+  constructor(
+    private readonly db: DbHandle,
+    private readonly pmo: PmoOrchestrator,
+    private readonly broadcast?: (event: ServerWsEvent) => void,
+    private readonly pollIntervalMs = 5_000
+  ) {}
+
+  start(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, this.pollIntervalMs);
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  listLoops(sessionId?: string): LoopJob[] {
+    const rows = sessionId
+      ? (this.db
+          .prepare('SELECT * FROM loop_jobs WHERE session_id = ? ORDER BY created_at DESC')
+          .all(sessionId) as Record<string, unknown>[])
+      : (this.db
+          .prepare('SELECT * FROM loop_jobs ORDER BY created_at DESC')
+          .all() as Record<string, unknown>[]);
+    return rows.map(mapLoopJobRow);
+  }
+
+  createLoop(input: {
+    projectId: string;
+    sessionId: string;
+    goalId?: string | null;
+    prompt: string;
+    intervalSec: number;
+    maxRuns?: number;
+  }): LoopJob {
+    const id = `loop-${randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    const nextRunAt = now + input.intervalSec * 1000;
+    const maxRuns = input.maxRuns ?? 10;
+
+    this.db
+      .prepare(
+        `INSERT INTO loop_jobs (
+          id, project_id, session_id, goal_id, prompt, interval_sec, max_runs,
+          run_count, status, next_run_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.projectId,
+        input.sessionId,
+        input.goalId ?? null,
+        input.prompt,
+        input.intervalSec,
+        maxRuns,
+        nextRunAt,
+        now,
+        now
+      );
+
+    const job = mapLoopJobRow(
+      this.db.prepare('SELECT * FROM loop_jobs WHERE id = ?').get(id) as Record<string, unknown>
+    );
+    this.broadcast?.({
+      type: 'loop:updated',
+      payload: { projectId: job.projectId, sessionId: job.sessionId, loopJob: job },
+    });
+    return job;
+  }
+
+  setLoopStatus(id: string, status: LoopJobStatus): LoopJob | null {
+    const row = this.db
+      .prepare('SELECT * FROM loop_jobs WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const prev = mapLoopJobRow(row);
+    const now = Date.now();
+    const nextRunAt = status === 'active' ? now + prev.intervalSec * 1000 : prev.nextRunAt;
+
+    this.db
+      .prepare('UPDATE loop_jobs SET status = ?, next_run_at = ?, updated_at = ? WHERE id = ?')
+      .run(status, nextRunAt, now, id);
+    const updated = mapLoopJobRow(
+      this.db.prepare('SELECT * FROM loop_jobs WHERE id = ?').get(id) as Record<string, unknown>
+    );
+    this.broadcast?.({
+      type: 'loop:updated',
+      payload: { projectId: updated.projectId, sessionId: updated.sessionId, loopJob: updated },
+    });
+    return updated;
+  }
+
+  deleteLoop(id: string): boolean {
+    const row = this.db
+      .prepare('SELECT project_id, session_id FROM loop_jobs WHERE id = ?')
+      .get(id) as { project_id: string; session_id: string } | undefined;
+    if (!row) return false;
+    this.db.prepare('DELETE FROM loop_jobs WHERE id = ?').run(id);
+    this.broadcast?.({
+      type: 'loop:updated',
+      payload: { projectId: row.project_id, sessionId: row.session_id },
+    });
+    return true;
+  }
+
+  async tick(now = Date.now()): Promise<void> {
+    const dueRows = this.db
+      .prepare(`SELECT * FROM loop_jobs WHERE status = 'active' AND next_run_at <= ?`)
+      .all(now) as Record<string, unknown>[];
+
+    for (const row of dueRows) {
+      const job = mapLoopJobRow(row);
+      if (this.runningJobIds.has(job.id)) continue;
+
+      const sessRow = this.db
+        .prepare('SELECT status FROM sessions WHERE id = ?')
+        .get(job.sessionId) as { status: string } | undefined;
+      if (!sessRow || sessRow.status === 'running') continue;
+
+      this.runningJobIds.add(job.id);
+      const nextCount = job.runCount + 1;
+      const nextStatus: LoopJobStatus = nextCount >= job.maxRuns ? 'completed' : 'active';
+      const nextRunAt = Date.now() + job.intervalSec * 1000;
+
+      try {
+        await this.pmo.handleChat(job.sessionId, {
+          content: `[定时巡检 #${nextCount}/${job.maxRuns}] ${job.prompt}`,
+        });
+        this.db
+          .prepare(
+            `UPDATE loop_jobs SET run_count = ?, status = ?, next_run_at = ?, last_run_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
+          )
+          .run(nextCount, nextStatus, nextRunAt, Date.now(), Date.now(), job.id);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.db
+          .prepare(
+            `UPDATE loop_jobs SET run_count = ?, status = ?, next_run_at = ?, last_run_at = ?, last_error = ?, updated_at = ? WHERE id = ?`
+          )
+          .run(nextCount, nextStatus, nextRunAt, Date.now(), errMsg, Date.now(), job.id);
+      } finally {
+        this.runningJobIds.delete(job.id);
+        const updatedRow = this.db
+          .prepare('SELECT * FROM loop_jobs WHERE id = ?')
+          .get(job.id) as Record<string, unknown> | undefined;
+        if (updatedRow) {
+          const updated = mapLoopJobRow(updatedRow);
+          this.broadcast?.({
+            type: 'loop:updated',
+            payload: { projectId: updated.projectId, sessionId: updated.sessionId, loopJob: updated },
+          });
+        }
+      }
+    }
+  }
+}

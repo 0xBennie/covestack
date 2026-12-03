@@ -1,0 +1,1155 @@
+import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Activity,
+  Archive,
+  ArchiveRestore,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  FolderGit2,
+  KanbanSquare,
+  Lightbulb,
+  Pencil,
+  Plus,
+  RotateCw,
+  Settings2,
+  ShieldAlert,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react';
+import type { Goal } from '@coveworker/shared';
+import { api } from '../lib/api';
+import { useCoveStore, type NavTab } from '../store/useCoveStore';
+import { MascotAvatar } from './MascotAvatar';
+import { GlassSelect } from './ui/GlassSelect';
+
+export const Sidebar: React.FC = () => {
+  const {
+    activeNav,
+    setActiveNav,
+    daemonOnline,
+    quotas,
+    workers,
+    projects,
+    activeProjectId,
+    selectProject,
+    updateProject,
+    deleteProject,
+    bootstrap,
+    refreshBoard,
+    sessions,
+    activeSessionId,
+    draftTask,
+    selectSession,
+    openPmoConsole,
+    openTaskCabin,
+    startDraftTask,
+    rotatePrimaryPmo,
+    summonTaskGenie,
+    renameSession,
+    archiveSession,
+    deleteSession,
+    cleanupEmptySessions,
+    roles,
+    goals,
+    ideas,
+    decisions,
+    showToast,
+  } = useCoveStore();
+
+  const [addingProject, setAddingProject] = useState(false);
+  const [projName, setProjName] = useState('');
+  const [projPath, setProjPath] = useState('');
+  const [projPrinciples, setProjPrinciples] = useState('');
+
+  const [managingProject, setManagingProject] = useState(false);
+  const [editProjName, setEditProjName] = useState('');
+  const [editProjPath, setEditProjPath] = useState('');
+  const [editProjBranch, setEditProjBranch] = useState('main');
+  const [confirmDeleteProj, setConfirmDeleteProj] = useState(false);
+
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingSessionTitle, setEditingSessionTitle] = useState('');
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [collapsedGoalTrees, setCollapsedGoalTrees] = useState<Record<string, boolean>>({});
+  const [summonGoalId, setSummonGoalId] = useState<string | null>(null);
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0];
+  const activeSession = sessions.find((s) => s.id === activeSessionId);
+
+  const pendingDecisions = decisions.filter((d) => d.status === 'pending').length;
+  const stalledGoals = goals.filter((g) => g.runtimeHealth === 'stalled').length;
+  const boardBadge = pendingDecisions + stalledGoals;
+  const inboxIdeas = ideas.filter((i) => i.status === 'inbox').length;
+
+  const primaryPmoSession = sessions.find((s) => s.pmoRole === 'primary');
+  const pmoArchivedShifts = sessions.filter((s) => s.pmoRole === 'archived_readonly');
+
+  const activeMainGoals = goals.filter(
+    (g) => g.track !== 'side' && g.track !== 'watcher' && g.status !== 'done'
+  );
+  const activeSideGoals = goals.filter(
+    (g) => (g.track === 'side' || g.track === 'watcher') && g.status !== 'done'
+  );
+  const doneGoals = goals.filter((g) => g.status === 'done');
+  const doneGoalIds = new Set(doneGoals.map((g) => g.id));
+
+  const standaloneActiveSessions = sessions.filter(
+    (s) =>
+      s.mode !== 'side_ask' &&
+      !s.archived &&
+      !s.goalId &&
+      s.pmoRole !== 'primary' &&
+      s.pmoRole !== 'archived_readonly'
+  );
+  const archivedNonPmoSessions = sessions.filter(
+    (s) =>
+      s.mode !== 'side_ask' &&
+      s.archived &&
+      s.pmoRole !== 'archived_readonly' &&
+      !(s.goalId && doneGoalIds.has(s.goalId))
+  );
+  const emptyDraftCount = standaloneActiveSessions.filter(
+    (s) => s.title === '新任务' || s.title === '项目启动对话'
+  ).length;
+  const completedAndArchivedCount =
+    doneGoals.length + pmoArchivedShifts.length + archivedNonPmoSessions.length;
+
+  const activeWorkerCount = workers.reduce((sum, w) => sum + w.activeRunCount, 0);
+  const visibleQuotas = quotas.filter((q) => q.engineType !== 'mock').slice(0, 3);
+
+  const navItems: {
+    id: NavTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+    badgeTone?: 'amber' | 'neutral';
+  }[] = [
+    {
+      id: 'board',
+      label: '项目看板',
+      icon: <KanbanSquare className="h-3.5 w-3.5" />,
+      badge: boardBadge || undefined,
+      badgeTone: stalledGoals > 0 || pendingDecisions > 0 ? 'amber' : 'neutral',
+    },
+    {
+      id: 'ideas',
+      label: '灵感表',
+      icon: <Lightbulb className="h-3.5 w-3.5" />,
+      badge: inboxIdeas || undefined,
+      badgeTone: 'neutral',
+    },
+  ];
+
+  const handleAddProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!projName.trim() || !projPath.trim()) return;
+    try {
+      const created = await api.createProject({
+        name: projName.trim(),
+        repoPath: projPath.trim(),
+        firstPrinciples: projPrinciples.trim(),
+      });
+      setAddingProject(false);
+      setProjName('');
+      setProjPath('');
+      setProjPrinciples('');
+      await bootstrap();
+      await selectProject(created.id);
+      showToast(`已接入仓库「${created.name}」`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '添加项目失败');
+    }
+  };
+
+  const openManageProject = () => {
+    if (!activeProject) return;
+    setEditProjName(activeProject.name);
+    setEditProjPath(activeProject.repoPath);
+    setEditProjBranch(activeProject.defaultBranch || 'main');
+    setConfirmDeleteProj(false);
+    setManagingProject(true);
+  };
+
+  const handleSaveProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProject || !editProjName.trim() || !editProjPath.trim()) return;
+    try {
+      await updateProject(activeProject.id, {
+        name: editProjName.trim(),
+        repoPath: editProjPath.trim(),
+        defaultBranch: editProjBranch.trim() || 'main',
+      });
+      setManagingProject(false);
+      showToast('项目组配置已更新');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '更新项目组失败');
+    }
+  };
+
+  const handleDeleteProject = async () => {
+    if (!activeProject) return;
+    try {
+      await deleteProject(activeProject.id);
+      setManagingProject(false);
+      showToast(`已删除项目组「${activeProject.name}」`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '删除项目组失败');
+    }
+  };
+
+  const handleCommitRename = async (sessionId: string) => {
+    const trimmed = editingSessionTitle.trim();
+    setEditingSessionId(null);
+    if (!trimmed) return;
+    try {
+      await renameSession(sessionId, trimmed);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '重命名失败');
+    }
+  };
+
+  const handleCleanupEmpty = async () => {
+    try {
+      const removed = await cleanupEmptySessions();
+      showToast(removed > 0 ? `已清理 ${removed} 个空任务草稿` : '暂无可清理的重复空任务');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '清理空任务失败');
+    }
+  };
+
+  const renderGoalTreeItem = (goal: Goal, isSide = false) => {
+    const genieSubs = sessions.filter(
+      (s) => s.goalId === goal.id && s.pmoRole === 'task_genie' && !s.archived
+    );
+    const hasSubs = genieSubs.length > 0;
+    const isCollapsed = Boolean(collapsedGoalTrees[goal.id]);
+    const isMainSelected =
+      activeNav === 'chat' &&
+      !draftTask &&
+      activeSession?.goalId === goal.id &&
+      activeSession?.pmoRole !== 'task_genie';
+    const hasStale = (goal.staleStages?.length ?? 0) > 0;
+
+    const stageGenieId =
+      goal.assignedRoleId || goal.stageAssignments?.develop || 'role-pmo';
+    const goalGenie = roles.find((r) => r.id === stageGenieId) || roles[0];
+
+    return (
+      <div key={goal.id} className="relative">
+        <div
+          onClick={() => void openTaskCabin(goal.id)}
+          className={`group flex w-full cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1.5 text-left text-[12.5px] transition ${
+            isMainSelected
+              ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)]'
+              : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+          }`}
+        >
+          {hasSubs && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setCollapsedGoalTrees((prev) => ({ ...prev, [goal.id]: !prev[goal.id] }));
+              }}
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+            >
+              {isCollapsed ? (
+                <ChevronRight className="h-3 w-3" />
+              ) : (
+                <ChevronDown className="h-3 w-3" />
+              )}
+            </button>
+          )}
+
+          {goalGenie ? (
+            <MascotAvatar
+              avatarKey={goalGenie.avatarKey}
+              accentColor={goalGenie.accentColor}
+              size={19}
+              working={goal.runtimeHealth === 'active'}
+            />
+          ) : (
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                isSide ? 'bg-emerald-400/70' : 'bg-blue-400/70'
+              }`}
+            />
+          )}
+
+          <span className="min-w-0 flex-1 truncate">{goal.title}</span>
+
+          {(goal.runtimeHealth === 'stalled' || goal.status === 'needs_decision') && (
+            <span
+              title="需要拍板或已停滞"
+              className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-amber-400"
+            />
+          )}
+          {hasStale && (
+            <span title="存在需复测阶段" className="shrink-0 text-amber-400">
+              <ShieldAlert className="h-3 w-3" />
+            </span>
+          )}
+
+          {/* Hover '+' to summon a Genie, '✓' to complete/archive, and '🗑' to delete */}
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`shrink-0 items-center gap-0.5 ${
+              summonGoalId === goal.id ? 'flex' : 'hidden group-hover:flex'
+            }`}
+          >
+            <button
+              type="button"
+              title="召唤 Genie 子会话"
+              onClick={() => {
+                setSummonGoalId((prev) => (prev === goal.id ? null : goal.id));
+              }}
+              className={`flex h-5 w-5 items-center justify-center rounded-full text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-strong)] hover:text-[var(--cw-text)] ${
+                summonGoalId === goal.id ? 'bg-[var(--cw-surface-strong)] text-[var(--cw-text)]' : ''
+              }`}
+            >
+              <Plus className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              title="完成并归档"
+              onClick={async () => {
+                try {
+                  await api.updateGoal(goal.id, { status: 'done' });
+                  await Promise.all([refreshBoard(), selectProject(activeProjectId)]);
+                  showToast(`已完成并归档「${goal.title}」`);
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : '完成任务失败');
+                }
+              }}
+              className="flex h-5 w-5 items-center justify-center rounded-full text-[var(--cw-text-faint)] transition hover:bg-emerald-500/15 hover:text-emerald-400"
+            >
+              <Check className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              title="删除任务"
+              onClick={async () => {
+                try {
+                  await api.deleteGoal(goal.id);
+                  await Promise.all([refreshBoard(), selectProject(activeProjectId)]);
+                  showToast(`已删除「${goal.title}」`);
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : '删除任务失败');
+                }
+              }}
+              className="flex h-5 w-5 items-center justify-center rounded-full text-[var(--cw-text-faint)] transition hover:bg-rose-500/15 hover:text-rose-400"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+
+        {/* Summon Genie Popover */}
+        {summonGoalId === goal.id && (
+          <div className="cw-popover absolute right-1 top-full z-40 mt-1 w-48 rounded-2xl p-1.5">
+            <div className="mb-1 flex items-center justify-between px-2 py-0.5 text-[10px] font-medium text-[var(--cw-text-faint)]">
+              <span>召唤 Genie 子会话</span>
+              <button
+                type="button"
+                onClick={() => setSummonGoalId(null)}
+                className="rounded-full p-0.5 hover:bg-[var(--cw-surface-hover)]"
+              >
+                <X className="h-2.5 w-2.5" />
+              </button>
+            </div>
+            <div className="max-h-52 space-y-0.5 overflow-y-auto">
+              {roles
+                .filter((r) => !r.isCoordinator)
+                .map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => {
+                      setSummonGoalId(null);
+                      setCollapsedGoalTrees((prev) => ({ ...prev, [goal.id]: false }));
+                      void summonTaskGenie(goal.id, r.id);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-full px-2.5 py-1.5 text-left text-[11.5px] text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
+                  >
+                    <MascotAvatar
+                      avatarKey={r.avatarKey}
+                      accentColor={r.accentColor}
+                      size={17}
+                    />
+                    <span className="truncate">{r.name}</span>
+                  </button>
+                ))}
+            </div>
+          </div>
+        )}
+
+        {/* Indented Genie Sub-Sessions (dynamically grown) */}
+        {hasSubs && !isCollapsed && (
+          <div className="mt-0.5 ml-4.5 space-y-0.5 border-l border-[var(--cw-border-strong)]/70 pl-2.5">
+            {genieSubs.map((gs) => {
+              const matchedRole = roles.find((r) => r.id === gs.roleId);
+              const fallbackBase = roles.find((r) => r.isCoordinator) || roles[0];
+              if (!matchedRole && !fallbackBase) return null;
+              const gRole = matchedRole || {
+                ...fallbackBase,
+                name: gs.title.split(' · ')[0]?.trim() || '临时专家',
+              };
+              const isSubSelected =
+                activeNav === 'chat' && !draftTask && activeSessionId === gs.id;
+              return (
+                <div
+                  key={gs.id}
+                  className={`group flex items-center gap-1 rounded-full pr-1 transition ${
+                    isSubSelected
+                      ? 'bg-[var(--cw-active-pill)] text-[var(--cw-active-pill-text)]'
+                      : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => void selectSession(gs.id)}
+                    className={`flex min-w-0 flex-1 items-center gap-2 rounded-full px-2.5 py-1 text-left text-[12px] ${
+                      isSubSelected ? 'font-medium' : ''
+                    }`}
+                  >
+                    <MascotAvatar
+                      avatarKey={gRole.avatarKey}
+                      accentColor={gRole.accentColor}
+                      size={16}
+                      working={gs.status === 'running'}
+                    />
+                    <span className="min-w-0 flex-1 truncate">{gRole.name}</span>
+                    {!matchedRole && (
+                      <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-medium text-amber-400">
+                        临时
+                      </span>
+                    )}
+                    {gs.status === 'running' && (
+                      <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
+                    )}
+                  </button>
+                  <div className="flex shrink-0 items-center opacity-0 transition group-hover:opacity-100">
+                    <button
+                      type="button"
+                      title="归档该 Genie 对话"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void archiveSession(gs.id, true);
+                      }}
+                      className="rounded-full p-1 text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface-strong)] hover:text-[var(--cw-text)]"
+                    >
+                      <Archive className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      title="删除该 Genie 对话"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void deleteSession(gs.id);
+                      }}
+                      className="rounded-full p-1 text-[var(--cw-text-faint)] hover:bg-rose-500/15 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const isTauriDesktop =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+
+  return (
+    <aside
+      className={`cw-floating-sidebar m-2.5 mr-0 flex w-[256px] shrink-0 flex-col overflow-hidden rounded-[22px] select-none ${
+        isTauriDesktop ? 'mt-8 h-[calc(100%-42px)]' : 'h-[calc(100%-20px)]'
+      }`}
+    >
+      {/* Brand Wordmark + Project Switcher */}
+      <div className="px-3.5 pt-3.5 pb-2.5">
+        <div className="mb-2.5 flex items-center justify-between px-1">
+          <div className="flex items-center" aria-label="CoveStack">
+            <svg
+              viewBox="0 0 164 16"
+              className="h-[12px] w-auto text-[var(--cw-text)] opacity-90"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.65"
+              strokeLinecap="butt"
+              strokeLinejoin="miter"
+              role="img"
+              aria-label="COVESTACK"
+            >
+              {/* C */}
+              <path d="M12.5 2.5H4.5L1.5 5.5V10.5L4.5 13.5H12.5" />
+              {/* O */}
+              <path d="M22.5 2.5H30.5L33.5 5.5V10.5L30.5 13.5H22.5L19.5 10.5V5.5L22.5 2.5Z" />
+              {/* V */}
+              <path d="M40.5 2L46.5 14L52.5 2" />
+              {/* E */}
+              <path d="M69.5 2.5H59.5V13.5H69.5M59.5 8H67.5" />
+              {/* S */}
+              <path d="M88.5 2.5H79.5L77.5 4.5V6.5L79.5 8H86.5L88.5 9.5V11.5L86.5 13.5H77.5" />
+              {/* T */}
+              <path d="M95 2.5H107M101 2.5V14" />
+              {/* A (minimal crossbar-less sci-fi chevron) */}
+              <path d="M112.5 14L118.5 2L124.5 14" />
+              {/* C */}
+              <path d="M142.5 2.5H134.5L131.5 5.5V10.5L134.5 13.5H142.5" />
+              {/* K */}
+              <path d="M150 2V14M161 2L151.5 8L161.5 14" />
+            </svg>
+          </div>
+          <div className="flex items-center gap-0.5">
+            <button
+              onClick={openManageProject}
+              title="管理当前项目组"
+              className="rounded-full p-1.5 text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              onClick={() => setAddingProject(true)}
+              title="新建项目组"
+              className="rounded-full p-1.5 text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <GlassSelect
+          className="w-full"
+          size="sm"
+          value={activeProjectId}
+          onChange={(val) => void selectProject(val)}
+          options={projects.map((p) => ({
+            value: p.id,
+            label: p.name,
+            subLabel: p.repoPath,
+            icon: <FolderGit2 className="h-3.5 w-3.5 text-blue-400" />,
+          }))}
+        />
+      </div>
+
+      {/* Primary Actions + Nav (Borderless Full-Pill Active States) */}
+      <div className="space-y-0.5 px-2.5">
+        <div className="mb-1.5 flex items-center gap-1.5">
+          <button
+            onClick={() => startDraftTask('main')}
+            className={`flex flex-1 items-center gap-2 rounded-full px-3 py-1.5 text-[12.5px] font-medium transition ${
+              activeNav === 'chat' && draftTask?.track === 'main'
+                ? 'bg-[var(--cw-active-pill)] text-[var(--cw-active-pill-text)]'
+                : 'text-[var(--cw-text)] hover:bg-[var(--cw-surface-hover)]'
+            }`}
+          >
+            <Plus className="h-3.5 w-3.5 text-[var(--cw-accent)]" />
+            <span>新任务</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => startDraftTask('side')}
+            title="新建支线快任务"
+            className={`rounded-full px-2.5 py-1.5 text-[11px] font-medium transition ${
+              activeNav === 'chat' && draftTask?.track === 'side'
+                ? 'bg-emerald-500/15 text-emerald-500'
+                : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+            }`}
+          >
+            + 支线
+          </button>
+        </div>
+
+        {/* Genies Team Wall */}
+        <button
+          type="button"
+          onClick={() => setActiveNav('roles')}
+          className={`flex w-full items-center justify-between rounded-full px-3 py-1.5 text-[12.5px] transition ${
+            activeNav === 'roles'
+              ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)]'
+              : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Users className="h-3.5 w-3.5" />
+            <span>Genies</span>
+          </span>
+          {roles.length > 0 && (
+            <span className="rounded-full bg-[var(--cw-surface-hover)] px-1.5 py-0.5 text-[10px] text-[var(--cw-text-faint)]">
+              {roles.length}
+            </span>
+          )}
+        </button>
+
+        {/* Fixed Primary PMO Command Console */}
+        <div
+          onClick={() => void openPmoConsole()}
+          className={`group flex w-full cursor-pointer items-center justify-between rounded-full px-3 py-1.5 text-[12.5px] transition ${
+            activeNav === 'chat' && !draftTask && activeSession?.id === primaryPmoSession?.id
+              ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)]'
+              : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <MascotAvatar avatarKey="pmo" size={19} interactive />
+            <span>PMO 指挥台</span>
+          </span>
+          <button
+            type="button"
+            title="换班"
+            onClick={(e) => {
+              e.stopPropagation();
+              void rotatePrimaryPmo();
+            }}
+            className="hidden items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface)] hover:text-[var(--cw-text)] group-hover:inline-flex"
+          >
+            <RotateCw className="h-2.5 w-2.5" />
+            换班
+          </button>
+        </div>
+
+        {navItems.map((item) => {
+          const active = activeNav === item.id;
+          return (
+            <button
+              key={item.id}
+              onClick={() => setActiveNav(item.id)}
+              className={`flex w-full items-center justify-between rounded-full px-3 py-1.5 text-[12.5px] transition ${
+                active
+                  ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)]'
+                  : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                {item.icon}
+                <span>{item.label}</span>
+              </span>
+              {item.badge !== undefined && (
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                    item.badgeTone === 'amber'
+                      ? 'bg-amber-500/20 text-amber-500'
+                      : 'bg-[var(--cw-surface-hover)] text-[var(--cw-text-muted)]'
+                  }`}
+                >
+                  {item.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Scrollable Main/Sub Session Task Tree */}
+      <div className="mt-3 flex-1 space-y-3 overflow-y-auto px-2.5 pt-2 pb-2">
+        {/* Main Quests */}
+        <div>
+          <div className="mb-1 flex items-center justify-between px-2.5">
+            <span className="text-[10.5px] font-medium text-[var(--cw-text-faint)]">
+              主线任务 ({activeMainGoals.length})
+            </span>
+          </div>
+          <div className="space-y-0.5">
+            {activeMainGoals.map((goal) => renderGoalTreeItem(goal, false))}
+          </div>
+        </div>
+
+        {/* Side Quests / Watchers */}
+        {activeSideGoals.length > 0 && (
+          <div>
+            <div className="mb-1 flex items-center justify-between px-2.5">
+              <span className="text-[10.5px] font-medium text-[var(--cw-text-faint)]">
+                支线 ({activeSideGoals.length})
+              </span>
+            </div>
+            <div className="space-y-0.5">
+              {activeSideGoals.map((goal) => renderGoalTreeItem(goal, true))}
+            </div>
+          </div>
+        )}
+
+        {/* Standalone legacy chats */}
+        {standaloneActiveSessions.length > 0 && (
+          <div>
+            <div className="mb-1 flex items-center justify-between px-2.5">
+              <span className="text-[10.5px] font-medium text-[var(--cw-text-faint)]">
+                其他对话 ({standaloneActiveSessions.length})
+              </span>
+              {emptyDraftCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleCleanupEmpty()}
+                  className="rounded-full px-1.5 py-0.5 text-[10px] text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+                >
+                  清理
+                </button>
+              )}
+            </div>
+            <div className="space-y-0.5">
+              {standaloneActiveSessions.map((sess) => {
+                const isSelected =
+                  activeNav === 'chat' && !draftTask && activeSessionId === sess.id;
+                const isRenaming = editingSessionId === sess.id;
+                return (
+                  <div
+                    key={sess.id}
+                    onClick={() => {
+                      if (!isRenaming) void selectSession(sess.id);
+                    }}
+                    className={`group flex w-full cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-left text-[12px] transition ${
+                      isSelected
+                        ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)]'
+                        : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+                    }`}
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cw-text-faint)]/40" />
+                    {isRenaming ? (
+                      <input
+                        autoFocus
+                        value={editingSessionTitle}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setEditingSessionTitle(e.target.value)}
+                        onBlur={() => void handleCommitRename(sess.id)}
+                        onKeyDown={(e) => {
+                          const nativeEv = e.nativeEvent as KeyboardEvent;
+                          if (nativeEv.isComposing || nativeEv.keyCode === 229) {
+                            return;
+                          }
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleCommitRename(sess.id);
+                          } else if (e.key === 'Escape') {
+                            setEditingSessionId(null);
+                          }
+                        }}
+                        className="min-w-0 flex-1 rounded-full bg-[var(--cw-bg)]/80 px-2 py-0.5 text-[12px] outline-none ring-1 ring-[var(--cw-accent)]"
+                      />
+                    ) : (
+                      <span className="min-w-0 flex-1 truncate">{sess.title}</span>
+                    )}
+                    {!isRenaming && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="hidden shrink-0 items-center gap-0.5 group-hover:flex"
+                      >
+                        <button
+                          type="button"
+                          title="重命名"
+                          onClick={() => {
+                            setEditingSessionId(sess.id);
+                            setEditingSessionTitle(sess.title);
+                          }}
+                          className="rounded-full p-1 text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface-strong)] hover:text-[var(--cw-text)]"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          title="归档"
+                          onClick={() => void archiveSession(sess.id, true)}
+                          className="rounded-full p-1 text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface-strong)] hover:text-[var(--cw-text)]"
+                        >
+                          <Archive className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          title="删除"
+                          onClick={() => void deleteSession(sess.id)}
+                          className="rounded-full p-1 text-[var(--cw-text-faint)] hover:bg-rose-500/15 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Done Goals + Archived */}
+        {completedAndArchivedCount > 0 && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setArchivedOpen((v) => !v)}
+              className="flex w-full items-center gap-1 px-2.5 py-1 text-[10.5px] font-medium text-[var(--cw-text-faint)] hover:text-[var(--cw-text-muted)]"
+            >
+              {archivedOpen ? (
+                <ChevronDown className="h-3 w-3" />
+              ) : (
+                <ChevronRight className="h-3 w-3" />
+              )}
+              <span>已完成 / 归档 ({completedAndArchivedCount})</span>
+            </button>
+            {archivedOpen && (
+              <div className="mt-0.5 space-y-0.5">
+                {doneGoals.map((g) => (
+                  <div
+                    key={g.id}
+                    onClick={() => void openTaskCabin(g.id)}
+                    className="group flex w-full cursor-pointer items-center gap-2 rounded-full px-3 py-1 text-left text-[11.5px] text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text-muted)]"
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400/70" />
+                    <span className="min-w-0 flex-1 truncate">{g.title}</span>
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="hidden shrink-0 items-center gap-0.5 group-hover:flex"
+                    >
+                      <button
+                        type="button"
+                        title="恢复到进行中"
+                        onClick={async () => {
+                          try {
+                            await api.updateGoal(g.id, { status: 'developing' });
+                            const goalSess = sessions.find(
+                              (s) => s.goalId === g.id && s.pmoRole === 'task_overview'
+                            );
+                            if (goalSess?.archived) {
+                              await archiveSession(goalSess.id, false);
+                            }
+                            await refreshBoard();
+                            showToast(`已恢复「${g.title}」`);
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : '恢复任务失败');
+                          }
+                        }}
+                        className="rounded-full p-1 hover:bg-[var(--cw-surface-strong)] hover:text-[var(--cw-text)]"
+                      >
+                        <ArchiveRestore className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        title="删除任务"
+                        onClick={async () => {
+                          try {
+                            await api.deleteGoal(g.id);
+                            await refreshBoard();
+                            showToast(`已删除「${g.title}」`);
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : '删除任务失败');
+                          }
+                        }}
+                        className="rounded-full p-1 hover:bg-rose-500/15 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {pmoArchivedShifts.map((sess) => (
+                  <button
+                    key={sess.id}
+                    type="button"
+                    onClick={() => void selectSession(sess.id)}
+                    className="flex w-full items-center gap-2 rounded-full px-3 py-1 text-left text-[11.5px] text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text-muted)]"
+                  >
+                    <span className="rounded-full bg-[var(--cw-surface-hover)] px-1.5 text-[9.5px]">
+                      旧班
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">{sess.title}</span>
+                  </button>
+                ))}
+                {archivedNonPmoSessions.map((sess) => (
+                  <div
+                    key={sess.id}
+                    onClick={() => void selectSession(sess.id)}
+                    className="group flex w-full cursor-pointer items-center gap-2 rounded-full px-3 py-1 text-left text-[11.5px] text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text-muted)]"
+                  >
+                    <span className="min-w-0 flex-1 truncate">{sess.title}</span>
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="hidden shrink-0 items-center gap-0.5 group-hover:flex"
+                    >
+                      <button
+                        type="button"
+                        title="恢复"
+                        onClick={() => void archiveSession(sess.id, false)}
+                        className="rounded-full p-1 hover:bg-[var(--cw-surface-strong)] hover:text-[var(--cw-text)]"
+                      >
+                        <ArchiveRestore className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        title="删除"
+                        onClick={() => void deleteSession(sess.id)}
+                        className="rounded-full p-1 hover:bg-rose-500/15 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom-Left Compact Daemon & Engine Status Card */}
+      <div
+        onClick={() => setActiveNav('engines')}
+        title="查看本机 CLI 引擎状态"
+        className="cw-soft-card mx-2.5 mb-2.5 mt-1 cursor-pointer px-3 py-2 text-[11px] text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)]"
+      >
+        <div className="flex items-center justify-between">
+          <span className="flex items-center gap-1.5 font-medium text-[var(--cw-text)]">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                daemonOnline
+                  ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
+                  : 'bg-rose-400'
+              }`}
+            />
+            <span>{daemonOnline ? 'Daemon 在线' : '重连中'}</span>
+          </span>
+          <span className="flex items-center gap-1 text-[10.5px] text-[var(--cw-text-faint)]">
+            <Activity className="h-3 w-3 text-emerald-400" />
+            <span>{activeWorkerCount > 0 ? `协同 ${activeWorkerCount}` : '待命'}</span>
+          </span>
+        </div>
+
+        {visibleQuotas.length > 0 && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px]">
+            {visibleQuotas.map((q) => {
+              const dot =
+                q.status === 'ok'
+                  ? 'bg-emerald-400'
+                  : q.status === 'rate_limited'
+                    ? 'bg-amber-400'
+                    : q.status === 'broken'
+                      ? 'bg-rose-400'
+                      : 'bg-slate-400/50';
+              return (
+                <span
+                  key={q.engineId}
+                  className={`inline-flex items-center gap-1 ${
+                    q.status === 'rate_limited' ? 'text-amber-500' : ''
+                  }`}
+                >
+                  <span className={`h-1.5 w-1.5 rounded-full ${dot}`} />
+                  <span>{q.engineName.split(' ')[0]}</span>
+                </span>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom-Left Settings Trigger */}
+      <div className="mx-2.5 mb-2.5">
+        <button
+          type="button"
+          onClick={() =>
+            setActiveNav(
+              activeNav === 'skills' || activeNav === 'engines' || activeNav === 'delivery'
+                ? 'chat'
+                : 'engines'
+            )
+          }
+          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs transition ${
+            activeNav === 'skills' || activeNav === 'engines' || activeNav === 'delivery'
+              ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)] shadow-sm'
+              : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Settings2 className="h-3.5 w-3.5" />
+            <span>设置</span>
+          </span>
+          <span className="text-[10px] opacity-65">引擎 · 技能 · 交付</span>
+        </button>
+      </div>
+
+      {/* Manage Current Project Modal */}
+      {managingProject &&
+        activeProject &&
+        createPortal(
+          <div
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setManagingProject(false);
+            }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+          >
+            <form
+              onSubmit={handleSaveProject}
+              className="cw-popover cw-modal-pop w-full max-w-md rounded-2xl p-5"
+            >
+              <div className="mb-4 flex items-center justify-between">
+                <h3 className="text-sm font-semibold">项目组配置</h3>
+                <button
+                  type="button"
+                  onClick={() => setManagingProject(false)}
+                  className="rounded-full p-1 text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="space-y-3 text-xs">
+                <div>
+                  <label className="mb-1 block text-[var(--cw-text-muted)]">项目组名称</label>
+                  <input
+                    required
+                    value={editProjName}
+                    onChange={(e) => setEditProjName(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 outline-none focus:border-[var(--cw-accent)]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[var(--cw-text-muted)]">本地文件夹路径</label>
+                  <input
+                    required
+                    value={editProjPath}
+                    onChange={(e) => setEditProjPath(e.target.value)}
+                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 font-mono outline-none focus:border-[var(--cw-accent)]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[var(--cw-text-muted)]">默认分支</label>
+                  <input
+                    value={editProjBranch}
+                    onChange={(e) => setEditProjBranch(e.target.value)}
+                    placeholder="main"
+                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 font-mono outline-none focus:border-[var(--cw-accent)]"
+                  />
+                </div>
+              </div>
+              <div className="mt-5 flex items-center justify-between gap-2">
+                {projects.length > 1 ? (
+                  confirmDeleteProj ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteProject()}
+                        className="rounded-full bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500"
+                      >
+                        确认删除
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteProj(false)}
+                        className="rounded-full px-2.5 py-1.5 text-xs text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteProj(true)}
+                      className="rounded-full px-2.5 py-1.5 text-xs text-rose-400 hover:bg-rose-500/10"
+                    >
+                      删除项目组
+                    </button>
+                  )
+                ) : (
+                  <span className="text-[11px] text-[var(--cw-text-faint)]">至少保留 1 个项目组</span>
+                )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setManagingProject(false)}
+                    className="rounded-full px-3 py-1.5 text-xs text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-full bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-500"
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>,
+          document.body
+        )}
+
+      {/* Add Project Modal */}
+      {addingProject &&
+        createPortal(
+          <div
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setAddingProject(false);
+            }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+          >
+            <form
+              onSubmit={handleAddProject}
+              className="cw-popover cw-modal-pop w-full max-w-md rounded-2xl p-5"
+            >
+              <div className="mb-4 flex items-center justify-between">
+                <h3 className="text-sm font-semibold">新建项目组</h3>
+                <button
+                  type="button"
+                  onClick={() => setAddingProject(false)}
+                  className="rounded-full p-1 text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="space-y-3 text-xs">
+                <div>
+                  <label className="mb-1 block text-[var(--cw-text-muted)]">项目名称</label>
+                  <input
+                    required
+                    value={projName}
+                    onChange={(e) => setProjName(e.target.value)}
+                    placeholder="例如：My SaaS App"
+                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 outline-none focus:border-[var(--cw-accent)]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[var(--cw-text-muted)]">本地仓库路径</label>
+                  <input
+                    required
+                    value={projPath}
+                    onChange={(e) => setProjPath(e.target.value)}
+                    placeholder="/Users/charles/Desktop/my-project"
+                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 font-mono outline-none focus:border-[var(--cw-accent)]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[var(--cw-text-muted)]">第一性原理（可选）</label>
+                  <textarea
+                    rows={3}
+                    value={projPrinciples}
+                    onChange={(e) => setProjPrinciples(e.target.value)}
+                    placeholder="例如：首屏加载 < 1s；写库必须带迁移脚本"
+                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 outline-none focus:border-[var(--cw-accent)]"
+                  />
+                </div>
+              </div>
+              <div className="mt-5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAddingProject(false)}
+                  className="rounded-full px-3 py-1.5 text-xs text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-full bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-500"
+                >
+                  绑定
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body
+        )}
+    </aside>
+  );
+};
