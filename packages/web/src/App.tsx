@@ -100,7 +100,7 @@ export const App: React.FC = () => {
       {isTauriDesktop && (
         <div
           data-tauri-drag-region
-          className="fixed top-0 right-28 left-20 z-30 h-11 select-none"
+          className="fixed top-0 right-28 left-20 z-30 h-7 select-none"
         />
       )}
 
@@ -131,34 +131,14 @@ export const App: React.FC = () => {
           )}
           {isSettingsTab && (
             <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-              <div className="flex shrink-0 items-center justify-between border-b border-[var(--cw-border)] px-6 py-3">
-                <div className="flex items-center gap-3">
-                  <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--cw-text)]">
-                    <Settings2 className="h-4 w-4 text-[var(--cw-text-muted)]" />
-                    <span>设置</span>
-                  </span>
-                  <div className="cw-soft-card flex items-center gap-1 rounded-full p-1 text-xs">
-                    {[
-                      { id: 'engines' as const, label: 'CLI 引擎', icon: <Cpu className="h-3.5 w-3.5" /> },
-                      { id: 'skills' as const, label: '技能库', icon: <Sparkles className="h-3.5 w-3.5" /> },
-                      { id: 'delivery' as const, label: '交付配置', icon: <Rocket className="h-3.5 w-3.5" /> },
-                    ].map((tab) => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setActiveNav(tab.id)}
-                        className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 transition ${
-                          activeNav === tab.id
-                            ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)] shadow-sm'
-                            : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
-                        }`}
-                      >
-                        {tab.icon}
-                        <span>{tab.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
+              <div
+                data-tauri-drag-region
+                className="flex shrink-0 items-center justify-between border-b border-[var(--cw-border)] px-6 py-3"
+              >
+                <span className="inline-flex items-center gap-2 text-sm font-semibold text-[var(--cw-text)]">
+                  <Settings2 className="h-4 w-4 text-[var(--cw-text-muted)]" />
+                  <span>设置</span>
+                </span>
                 <button
                   type="button"
                   onClick={() => setActiveNav('chat')}
@@ -169,10 +149,37 @@ export const App: React.FC = () => {
                 </button>
               </div>
 
-              <div className="min-h-0 flex-1 overflow-hidden">
-                {activeNav === 'engines' && <EngineQuotaView />}
-                {activeNav === 'skills' && <SkillsView />}
-                {activeNav === 'delivery' && <DeliveryProfileView />}
+              <div className="flex min-h-0 flex-1 overflow-hidden">
+                <aside className="w-48 shrink-0 space-y-1 border-r border-[var(--cw-border)] p-3">
+                  {[
+                    { id: 'engines' as const, label: 'CLI 引擎', desc: '本机与算力节点', icon: <Cpu className="h-3.5 w-3.5" /> },
+                    { id: 'skills' as const, label: '技能库', desc: 'SKILL.md 与规则', icon: <Sparkles className="h-3.5 w-3.5" /> },
+                    { id: 'delivery' as const, label: '交付配置', desc: 'PR 与门禁参数', icon: <Rocket className="h-3.5 w-3.5" /> },
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setActiveNav(tab.id)}
+                      className={`flex w-full items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition ${
+                        activeNav === tab.id
+                          ? 'bg-[var(--cw-active-pill)] text-[var(--cw-active-pill-text)] shadow-sm'
+                          : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+                      }`}
+                    >
+                      <span className="mt-0.5 shrink-0">{tab.icon}</span>
+                      <span className="min-w-0">
+                        <div className="text-xs font-medium">{tab.label}</div>
+                        <div className="mt-0.5 text-[10px] opacity-65">{tab.desc}</div>
+                      </span>
+                    </button>
+                  ))}
+                </aside>
+
+                <div className="min-w-0 flex-1 overflow-hidden">
+                  {activeNav === 'engines' && <EngineQuotaView />}
+                  {activeNav === 'skills' && <SkillsView />}
+                  {activeNav === 'delivery' && <DeliveryProfileView />}
+                </div>
               </div>
             </div>
           )}
