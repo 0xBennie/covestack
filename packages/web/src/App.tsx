@@ -100,19 +100,7 @@ export const App: React.FC = () => {
       {isTauriDesktop && (
         <div
           data-tauri-drag-region
-          onMouseDown={(e) => {
-            if (e.button === 0 && e.detail === 1) {
-              const tauriInvoke = (
-                window as unknown as {
-                  __TAURI_INTERNALS__?: {
-                    invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
-                  };
-                }
-              ).__TAURI_INTERNALS__?.invoke;
-              void tauriInvoke?.('start_window_drag').catch(() => {});
-            }
-          }}
-          className="fixed top-0 right-28 left-20 z-40 h-8 select-none"
+          className="fixed top-0 right-28 left-20 z-30 h-11 select-none"
         />
       )}
 
