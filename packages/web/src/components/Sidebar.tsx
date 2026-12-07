@@ -60,6 +60,7 @@ export const Sidebar: React.FC = () => {
   } = useCoveStore();
 
   const [addingProject, setAddingProject] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
   const [projName, setProjName] = useState('');
   const [projPath, setProjPath] = useState('');
   const [projPrinciples, setProjPrinciples] = useState('');
@@ -142,6 +143,49 @@ export const Sidebar: React.FC = () => {
       badgeTone: 'neutral',
     },
   ];
+
+  const handleQuickOpenFolder = async () => {
+    if (pickingFolder) return;
+    setPickingFolder(true);
+    try {
+      const picked = await api.pickFolder();
+      if (picked.cancelled || !picked.path) return;
+      const existing = projects.find((p) => p.repoPath === picked.path);
+      if (existing) {
+        await selectProject(existing.id);
+        showToast(`已切换到「${existing.name}」`);
+        return;
+      }
+      const created = await api.createProject({
+        name: picked.name || picked.path.split('/').pop() || '未命名项目',
+        repoPath: picked.path,
+        defaultBranch: picked.defaultBranch || 'main',
+        firstPrinciples: '',
+      });
+      await bootstrap();
+      await selectProject(created.id);
+      showToast(`已打开项目文件夹「${created.name}」`);
+    } catch {
+      setAddingProject(true);
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
+  const handlePickFolderForEdit = async () => {
+    if (pickingFolder) return;
+    setPickingFolder(true);
+    try {
+      const picked = await api.pickFolder();
+      if (picked.cancelled || !picked.path) return;
+      setEditProjPath(picked.path);
+      if (picked.defaultBranch) setEditProjBranch(picked.defaultBranch);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '无法打开文件夹选择器');
+    } finally {
+      setPickingFolder(false);
+    }
+  };
 
   const handleAddProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -518,9 +562,10 @@ export const Sidebar: React.FC = () => {
               <Settings2 className="h-3.5 w-3.5" />
             </button>
             <button
-              onClick={() => setAddingProject(true)}
-              title="新建项目组"
-              className="rounded-full p-1.5 text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+              onClick={() => void handleQuickOpenFolder()}
+              disabled={pickingFolder}
+              title="打开项目文件夹"
+              className="rounded-full p-1.5 text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)] disabled:opacity-40"
             >
               <Plus className="h-3.5 w-3.5" />
             </button>
@@ -1007,12 +1052,22 @@ export const Sidebar: React.FC = () => {
                 </div>
                 <div>
                   <label className="mb-1 block text-[var(--cw-text-muted)]">本地文件夹路径</label>
-                  <input
-                    required
-                    value={editProjPath}
-                    onChange={(e) => setEditProjPath(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 font-mono outline-none focus:border-[var(--cw-accent)]"
-                  />
+                  <div className="flex items-center gap-2">
+                    <input
+                      required
+                      value={editProjPath}
+                      onChange={(e) => setEditProjPath(e.target.value)}
+                      className="min-w-0 flex-1 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 font-mono outline-none focus:border-[var(--cw-accent)]"
+                    />
+                    <button
+                      type="button"
+                      disabled={pickingFolder}
+                      onClick={() => void handlePickFolderForEdit()}
+                      className="shrink-0 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 text-[11px] text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)] disabled:opacity-40"
+                    >
+                      选择…
+                    </button>
+                  </div>
                 </div>
                 <div>
                   <label className="mb-1 block text-[var(--cw-text-muted)]">默认分支</label>

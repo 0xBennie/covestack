@@ -244,6 +244,49 @@ export function createDaemonRuntime(options: {
     });
   });
 
+  // Native OS Folder Picker (macOS Finder)
+  app.post('/api/system/pick-folder', async (_req, res) => {
+    if (process.platform !== 'darwin') {
+      return res.status(501).json({
+        error: '当前系统暂不支持原生文件夹选择器，请手动输入路径',
+      });
+    }
+    try {
+      const { stdout } = await execFileAsync(
+        'osascript',
+        ['-e', 'POSIX path of (choose folder with prompt "选择项目文件夹")'],
+        { timeout: 120_000 }
+      );
+      let folderPath = stdout.trim();
+      if (folderPath.length > 1 && folderPath.endsWith('/')) {
+        folderPath = folderPath.slice(0, -1);
+      }
+      if (!folderPath) {
+        return res.json({ cancelled: true, path: null });
+      }
+      const name = path.basename(folderPath) || folderPath;
+      const gitOk = await isGitRepo(folderPath);
+      const branch = gitOk ? await getCurrentBranch(folderPath) : null;
+      return res.json({
+        cancelled: false,
+        path: folderPath,
+        name,
+        defaultBranch: branch || 'main',
+      });
+    } catch (err) {
+      const errText =
+        err instanceof Error
+          ? `${err.message} ${String((err as { stderr?: string }).stderr || '')}`
+          : String(err);
+      if (errText.includes('-128') || /User cancel/i.test(errText)) {
+        return res.json({ cancelled: true, path: null });
+      }
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : '打开系统文件夹选择器失败',
+      });
+    }
+  });
+
   // Projects
   app.get('/api/projects', (_req, res) => {
     const rows = db

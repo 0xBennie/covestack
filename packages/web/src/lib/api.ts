@@ -48,6 +48,13 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  pickFolder: () =>
+    request<{
+      cancelled: boolean;
+      path: string | null;
+      name?: string;
+      defaultBranch?: string;
+    }>('/api/system/pick-folder', { method: 'POST' }),
   getProjects: () => request<Project[]>('/api/projects'),
   createProject: (body: {
     name: string;
