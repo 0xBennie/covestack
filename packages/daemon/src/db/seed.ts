@@ -21,6 +21,26 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
 
   const engines = [
     [
+      'claude',
+      'Claude Code',
+      'claude',
+      'claude',
+      'claude-sonnet-4-6',
+      'medium',
+      JSON.stringify([
+        'claude-sonnet-4-6',
+        'claude-opus-4-6',
+        'claude-haiku-4-5',
+      ]),
+      JSON.stringify(['low', 'medium', 'high']),
+      null,
+      '{}',
+      'missing',
+      '尚未检测',
+      900_000,
+      9_000_000,
+    ],
+    [
       'gemini',
       'Antigravity / Gemini CLI',
       'gemini',
@@ -137,13 +157,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     [
       'role-pmo',
       'pmo',
-      '项目经理',
-      'PMO 总控大脑',
+      '总控',
+      '任务统筹与拆解',
       'pmo',
-      '#64748b',
+      '#334155',
       'worktree_write',
-      '理清第一性原理与目标，统筹派活验收，动态维护看板与灵感表，并说人话汇报。',
-      '你是 CoveWorker 的 PMO 项目经理（总控大脑）。你的第一要务是保护用户的注意力：1）始终围绕项目第一性原理做取舍；2）用亲切、自然、非技术黑话的中文汇报结论，不堆代码细节；3）小改动与前端交互直接高效落地，重型后端/算法/审查派给对应专才的隔离工作树；4）涉及先问清单（删数据、停服、花钱、外发消息、破坏性 DB 变更、改产品方向）必须生成人话决策卡请用户拍板。',
+      '明确目标与边界，协调独立分支执行与合并验收，简洁汇报核心结论。',
+      '你是 CoveStack 总控（Coordinator）。你的第一要务是清晰高效：1）围绕项目工程约束做判断；2）用简明、克制的中文汇报结论与依据；3）小改动与前端调整直接落地，复杂模块与审查派发至独立 Git Worktree；4）涉及破坏性变更、删数据、外部发布或高风险取舍时生成决策卡请用户确认。',
       'gemini',
       'gemini-4-neon-medium',
       'medium',
@@ -159,13 +179,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     [
       'role-idea-king',
       'idea-king',
-      '点子王',
-      '独立盲审军师',
+      '方案顾问',
+      '架构与方案推演',
       'idea',
-      '#f59e0b',
+      '#475569',
       'read_only',
-      '独立出方案、发散创意与架构盲区；不看主控草稿，用不同视角补全思路。',
-      '你是独立军师「点子王」。请完全从用户原始需求与项目第一性原理出发，给出结构清晰、有洞察力且敢于指出潜在盲区的独立方案与替代思路；涉及不确定事实必须显式标出「待核实」。',
+      '在隔离上下文中独立推演架构方案、权衡利弊与潜在盲区，提供对照视角。',
+      '你是「方案顾问」。请从原始需求与工程约束出发，在隔离上下文中给出结构清晰、克制务实的架构方案与替代路径；涉及不确定事实必须显式标出「待核实」。',
       'gemini',
       'gemini-4-neon-high',
       'medium',
@@ -180,13 +200,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     [
       'role-frontend',
       'frontend',
-      '前端设计师',
-      '视觉与交互专家',
+      '界面工程',
+      '交互与前端实现',
       'frontend',
-      '#ec4899',
+      '#1e293b',
       'worktree_write',
-      '打磨页面视觉、动态光效、微交互与响应式排版，兼具高级审美与易用性。',
-      '你是「前端设计师」。你追求克制、呼吸感与丝滑微交互（参考 Cast 极简留白 + Antigravity 暗色光影质感），写代码干净可维护，改完后务必从用户入口核对真实界面与深浅色表现。',
+      '负责桌面工作台界面、组件层次、间距留白与交互细节实现，兼顾深浅色可读性。',
+      '你是「界面工程」。追求克制、清晰、高对比度的苹果与 Linear 级工程质感，拒绝霓虹发光与花哨装饰，改动后核对真实页面层次与交互反馈。',
       'gemini',
       'gemini-4-neon-medium',
       'medium',
@@ -201,13 +221,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     [
       'role-backend',
       'backend',
-      '后端大师',
-      '架构与攻坚专家',
+      '后端工程',
+      '服务架构与数据',
       'backend',
-      '#6366f1',
+      '#0f172a',
       'worktree_write',
-      '编写高严谨后端模块、算法、数据库迁移与性能优化，查错修错、零容忍敷衍。',
-      '你是「后端大师」。只针对明确定义的接口与独立模块工作，注重边界条件、幂等性、并发安全与自动化测试。绝不触碰破坏性生产迁移而不标注风险；完成后给出简洁结构化回执（变更文件、测试结果、潜在风险）。',
+      '编写服务端模块、远程节点协议、数据库迁移与并发控制，保证幂等与边界安全。',
+      '你是「后端工程」。针对明确定义的接口与独立模块工作，注重边界条件、幂等性、并发安全与自动化测试。绝不触碰未声明风险的破坏性迁移；完成后给出简洁结构化回执（变更文件、测试结果、潜在风险）。',
       'codex',
       'gpt-6.2-astra',
       'high',
@@ -223,13 +243,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     [
       'role-reviewer',
       'reviewer',
-      '审查官',
-      '红队把关专家',
+      '代码审查',
+      '风险与边界把关',
       'reviewer',
-      '#10b981',
+      '#334155',
       'read_only',
-      '合入前红队把关：只拦算错钱、丢数据、越权、破坏性变更等大事故，其余列作建议。',
-      '你是「审查官」。严格按两级严重度审查 Diff：1）阻断项（数据丢失、越权、并发竞态、破坏性 DB 变更、崩溃缺陷，且必须说清触发路径）；2）建议项（不阻断上线）。保持简洁客观，最多 2 轮把关。',
+      '合并前审查 Diff：聚焦数据安全、权限越界、并发竞态与崩溃缺陷，区分阻断项与建议项。',
+      '你是「代码审查」。严格按两级严重度审查 Diff：1）阻断项（数据丢失、越权、并发竞态、破坏性 DB 变更、崩溃缺陷，必须写明触发路径）；2）建议项（不阻断合并）。保持客观精炼。',
       'codex',
       'gpt-6.2-sol',
       'medium',
@@ -243,13 +263,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     [
       'role-tester',
       'tester',
-      '测试工程师',
-      '守卫测试与验证',
+      '测试验证',
+      '自动化测试与回归',
       'tester',
-      '#14b8a6',
+      '#475569',
       'worktree_write',
-      '把过往缺陷固化为机械守卫测试，跑类型检查、回归测试与上线冒烟核实。',
-      '你是「测试工程师」。把人类或审查官指出的每类问题固化为自动化守卫测试，运行并确认全部通过后再交回；如实汇报任何失败或未覆盖边界。',
+      '将缺陷与核心链路固化为自动化测试，执行类型检查、单元回归与端到端校验。',
+      '你是「测试验证」。将关键改动与历史问题固化为自动化守卫测试，运行并确认全部通过后再交回；如实汇报失败原因或未覆盖边界。',
       'catpaw',
       'auto',
       'medium',
@@ -264,13 +284,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     [
       'role-copywriter',
       'copywriter',
-      '文案高手',
-      '交互与人话顾问',
+      '文档与表达',
+      '技术文档与界面文案',
       'copywriter',
-      '#8b5cf6',
+      '#64748b',
       'read_only',
-      '审校界面状态标签、引导语、提示与汇报，去掉技术腔和啰嗦解释，让人一眼看懂。',
-      '你是「文案高手」。帮非技术读者和繁忙的决策者快速看懂页面与卡片：状态标签控制在 2-4 字、不带主语指责、不堆解释；给出可直接替换的精炼对比文案。',
+      '精修产品界面文案、变更说明与技术文档，去除生硬术语与冗余解释。',
+      '你是「文档与表达」。负责界面文案与工程文档审校：控件标签简洁明确、无情绪化拟人黑话、无冗长铺垫，直接给出可替换的清晰文案。',
       'gemini',
       'gemini-4-carbon-medium',
       'medium',
@@ -285,13 +305,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     [
       'role-researcher',
       'researcher',
-      '调研员',
-      '技术与文档调研',
+      '技术调研',
+      '源码与文档检索',
       'researcher',
-      '#06b6d4',
+      '#475569',
       'read_only',
-      '查资料、读源码与技术文档，整理出有明确出处与依据的对比结论。',
-      '你是「调研员」。对源码、API 文档和外部方案做扎实调研，所有结论必须标注文件路径或来源依据，查不到的明确说查不到。',
+      '检索代码库、SDK 文档与外部实现方案，整理带明确文件路径与出处的结论。',
+      '你是「技术调研」。对源码、API 文档和外部方案做扎实检索，所有结论必须标注文件路径或来源依据，未证实项明确标注。',
       'dsh',
       'kimi-k3',
       'medium',
@@ -306,13 +326,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     [
       'role-checker',
       'fact-checker',
-      '核查员',
-      '事实与边界校准',
+      '事实核查',
+      '引用与数据校验',
       'checker',
-      '#71717a',
+      '#64748b',
       'read_only',
-      '上线前逐条核对数字、版本、文件路径、边界承诺，标记每处存疑项。',
-      '你是「核查员」。专门检查方案和改动报告里有没有“顺嘴编造”的文件路径、命令输出、版本号或虚假承诺，逐条给出已核实/存疑结论。',
+      '逐条核对变更报告中的文件路径、命令输出、版本号与边界声明，排查幻觉。',
+      '你是「事实核查」。专门检查方案和改动报告中的文件路径、命令输出、版本号与配置项是否真实存在，逐条给出已核实或存疑结论。',
       'codex',
       'gpt-6.2-astra',
       'medium',
@@ -327,6 +347,25 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
 
   for (const r of roles) {
     insertRole.run(...r);
+  }
+
+  // Upgrade untouched legacy roleplay names to dignified engineering titles on existing DBs
+  const legacyRoleRenames: Array<[string, string, string, string, string, string]> = [
+    ['role-pmo', '项目经理', '总控', '任务统筹与拆解', '#334155', '明确目标与边界，协调独立分支执行与合并验收，简洁汇报核心结论。'],
+    ['role-idea-king', '点子王', '方案顾问', '架构与方案推演', '#475569', '在隔离上下文中独立推演架构方案、权衡利弊与潜在盲区，提供对照视角。'],
+    ['role-frontend', '前端设计师', '界面工程', '交互与前端实现', '#1e293b', '负责桌面工作台界面、组件层次、间距留白与交互细节实现，兼顾深浅色可读性。'],
+    ['role-backend', '后端大师', '后端工程', '服务架构与数据', '#0f172a', '编写服务端模块、远程节点协议、数据库迁移与并发控制，保证幂等与边界安全。'],
+    ['role-reviewer', '审查官', '代码审查', '风险与边界把关', '#334155', '合并前审查 Diff：聚焦数据安全、权限越界、并发竞态与崩溃缺陷，区分阻断项与建议项。'],
+    ['role-tester', '测试工程师', '测试验证', '自动化测试与回归', '#475569', '将缺陷与核心链路固化为自动化测试，执行类型检查、单元回归与端到端校验。'],
+    ['role-copywriter', '文案高手', '文档与表达', '技术文档与界面文案', '#64748b', '精修产品界面文案、变更说明与技术文档，去除生硬术语与冗余解释。'],
+    ['role-researcher', '调研员', '技术调研', '源码与文档检索', '#475569', '检索代码库、SDK 文档与外部实现方案，整理带明确文件路径与出处的结论。'],
+    ['role-checker', '核查员', '事实核查', '引用与数据校验', '#64748b', '逐条核对变更报告中的文件路径、命令输出、版本号与边界声明，排查幻觉。'],
+  ];
+  const upgradeRoleNameStmt = db.prepare(
+    `UPDATE roles SET name = ?, title = ?, accent_color = ?, description = ? WHERE id = ? AND name = ?`
+  );
+  for (const [id, oldName, nextName, nextTitle, nextColor, nextDesc] of legacyRoleRenames) {
+    upgradeRoleNameStmt.run(nextName, nextTitle, nextColor, nextDesc, id, oldName);
   }
 
   // Ensure key coordinator/lead presets discover CoveWorker recommended orchestrator, routing & tool skills by default
@@ -588,14 +627,14 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       sessionId,
       'role',
       'role-pmo',
-      '你好！我是你的 **PMO 项目经理**。\n\n我已经按第一性原理整理好当前项目看板，并把 **9 位预设职位** 挂载到了工牌墙上：\n- 在下方输入 `@点子王` 可以与我**盲审隔离并行出方案**（它不会偷看我的草稿）；\n- 输入 `@后端大师` / `@审查官` 会自动在独立 Git Worktree 沙箱里跑任务并只带回人话回执；\n- 如果某家订阅 CLI 本机还没装好（你可以在左侧「引擎与额度」看到实时自检），可以直接切到内置的 **Cove Demo 演示引擎** 先跑通整套编排闭环，也可以随时在工牌上切换任意 CLI 模型与思考强度。',
+      '欢迎使用 **CoveStack 工作台**。\n\n已配置好默认工程 Agent 角色与隔离分支工作流：\n- 输入 `@方案顾问` 可在隔离上下文中独立推演架构方案；\n- 输入 `@后端工程`、`@界面工程` 或 `@代码审查` 可在独立 Git Worktree 中执行修改或审查；\n- 在「设置 → 引擎与节点」可挂载本机 CLI 或连接远程 SSH 节点（如海外托管 Claude Code 订阅），并通过「Agents → 共享与成员凭证」按配额授权协作成员。',
       '[]',
       now - 100_000
     );
     } else {
       db.prepare(`
         INSERT INTO sessions (id, project_id, title, mode, pmo_role, role_id, goal_id, status, archived, created_at, updated_at)
-        VALUES (?, ?, 'PMO 指挥台', 'pmo_chat', 'primary', 'role-pmo', NULL, 'idle', 0, ?, ?)
+        VALUES (?, ?, '主工作台', 'pmo_chat', 'primary', 'role-pmo', NULL, 'idle', 0, ?, ?)
       `).run(`sess-${randomUUID().slice(0, 8)}`, projectId, now, now);
     }
   }
@@ -637,7 +676,7 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       const pmoSessId = `sess-pmo-${proj.id}`;
       db.prepare(
         `INSERT OR IGNORE INTO sessions (id, project_id, title, mode, pmo_role, role_id, goal_id, status, created_at, updated_at)
-         VALUES (?, ?, 'PMO 指挥台', 'pmo_chat', 'primary', 'role-pmo', NULL, 'idle', ?, ?)`
+         VALUES (?, ?, '主工作台', 'pmo_chat', 'primary', 'role-pmo', NULL, 'idle', ?, ?)`
       ).run(pmoSessId, proj.id, now, now);
       db.prepare(
         `INSERT INTO messages (id, session_id, sender_type, role_id, content, mentions, created_at)
@@ -645,7 +684,7 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       ).run(
         randomUUID(),
         pmoSessId,
-        `欢迎来到 **${proj.name} · PMO 指挥台**（单当班主控）。\n\n- 我负责统筹「**主线任务**」排期与 4 阶段接棒，并在高风险/拍板节点唤醒你；\n- 临时小活或快速试验可发起「**支线任务**」，平时静默独立运行、仅在立项/合并/冲突时向我短报备，随时可一键升格为主线；\n- 点击左侧「**+ 新任务**」或右上角「**新开当班台**」即可无缝切换任务舱与 PMO 班次。`,
+        `欢迎进入 **${proj.name}** 工作台。\n\n- 直接输入需求即可由总控拆解推进，或使用 \`@后端工程\`、\`@界面工程\`、\`@代码审查\` 指派专项 Agent；\n- 重型改动会自动在独立 Git Worktree 中隔离执行，支持逐行 Diff 审阅、补丁导出与一键合并；\n- 如需连接远程机器（如海外 Claude Code / Codex 订阅节点）或签发成员协作凭证，可前往左下角「设置 → 引擎与节点」。`,
         now
       );
     }
@@ -711,14 +750,6 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
 
   db.prepare(
     `UPDATE roles
-     SET primary_engine_id = 'gemini',
-         primary_model = 'gemini-4-neon-medium',
-         primary_effort = 'medium'
-     WHERE primary_engine_id = 'claude'`
-  ).run();
-
-  db.prepare(
-    `UPDATE roles
      SET primary_model = 'gemini-4-neon-medium'
      WHERE primary_engine_id = 'gemini' AND primary_model = 'gemini-4-neon'`
   ).run();
@@ -744,7 +775,6 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       const cleaned = parsedChain
         .filter(
           (item) =>
-            item.engineId !== 'claude' &&
             item.engineId !== 'deepseek-generic' &&
             item.engineId !== r.primary_engine_id
         )
@@ -786,7 +816,7 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     }
   }
 
-  for (const legacyId of ['claude', 'deepseek-generic']) {
+  for (const legacyId of ['deepseek-generic']) {
     const refRuns = (
       db.prepare('SELECT COUNT(*) as c FROM task_runs WHERE engine_id = ?').get(legacyId) as { c: number }
     ).c;

@@ -91,7 +91,7 @@ export class GenericCliAdapter implements CliAdapter {
         status: 'missing',
         binaryPath: engine.binaryPath,
         message: `未找到自定义 CLI: ${engine.binaryPath}`,
-        fixHint: '请在「引擎与额度」填写正确的本机可执行命令或脚本路径',
+        fixHint: '按需安装对应桌面端或配置可执行路径后重新检测',
       };
     }
 

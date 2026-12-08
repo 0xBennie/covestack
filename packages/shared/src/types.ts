@@ -211,6 +211,9 @@ export interface Project {
 export type WorktreeStatus = 'active' | 'archived' | 'removed';
 
 export interface WorktreeRecord {
+  headCommitSha?: string | null;
+  baseCommitSha?: string | null;
+  execNodeId?: string | null;
   id: string;
   projectId: string;
   goalId?: string | null;
@@ -244,6 +247,15 @@ export type PmoSessionRole =
   | 'task_genie';
 
 export interface Session {
+  displayAgentName?: string;
+  displayNodeName?: string;
+  headCommitSha?: string | null;
+  baseCommitSha?: string | null;
+  execNodeId?: string | null;
+  publishedAgentId?: string | null;
+  visibility?: 'private' | 'shared';
+  initiatorName?: string | null;
+  initiatorMemberId?: string | null;
   id: string;
   projectId: string;
   title: string;
@@ -371,6 +383,12 @@ export type TaskRunStatus =
   | 'cancelled';
 
 export interface TaskRun {
+  parentRunId?: string | null;
+  headCommitSha?: string | null;
+  baseCommitSha?: string | null;
+  clientRequestId?: string | null;
+  publishedAgentId?: string | null;
+  initiatorMemberId?: string | null;
   id: string;
   sessionId: string;
   projectId: string;
@@ -517,4 +535,136 @@ export interface ChatAttachment {
   mimeType: string;
   size: number;
   isImage: boolean;
+}
+
+export interface ActorIdentity {
+  kind: 'owner' | 'member';
+  id: string;
+  name: string;
+  projectIds: string[];
+}
+
+export type NodeProbeFailureCategory = 'ok' | 'ssh_unreachable' | 'auth_failed' |
+  'repo_missing' | 'not_git_repo' | 'python_missing' | 'engine_unavailable';
+
+export interface NodeEngineProbe {
+  engineType: EngineType;
+  available: boolean;
+  signedIn: boolean;
+  binaryPath?: string | null;
+  version?: string | null;
+  detail?: string | null;
+}
+
+export interface NodeProbeResult {
+  ok: boolean;
+  status: 'online' | 'offline' | 'degraded';
+  category: NodeProbeFailureCategory;
+  message: string;
+  repoRoot?: string | null;
+  branch?: string | null;
+  headSha?: string | null;
+  engines: NodeEngineProbe[];
+  checkedAt: number;
+}
+
+export interface ExecNode {
+  id: string;
+  projectId: string;
+  name: string;
+  kind: 'local' | 'ssh';
+  sshHost?: string;
+  repoPath?: string;
+  maxConcurrency: number;
+  status: NodeProbeResult['status'];
+  capabilities: EngineType[];
+  activeRunCount: number;
+  branch?: string | null;
+  headSha?: string | null;
+  lastProbe?: NodeProbeResult | null;
+  lastSeenAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkspaceMember {
+  id: string;
+  projectId: string;
+  name: string;
+  active: boolean;
+  createdAt: number;
+  revokedAt?: number | null;
+}
+
+export interface PublishedAgent {
+  id: string;
+  projectId: string;
+  roleId: string;
+  name: string;
+  description: string;
+  engineId: string;
+  engineType: EngineType;
+  permission: 'read_only' | 'worktree_write';
+  allowHandoff: boolean;
+  dailyRunLimit: number;
+  dailyTokenLimit: number;
+  nodeIds: string[];
+  memberIds?: string[];
+  enabled: boolean;
+  remainingRuns24h?: number;
+  remainingTokens24h?: number;
+  defaultBranch?: string | null;
+  headSha?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorktreeChangedFile {
+  path: string;
+  oldPath?: string | null;
+  status: 'M' | 'A' | 'D' | 'R' | 'U';
+  insertions: number;
+  deletions: number;
+}
+export interface WorktreeFileManifest {
+  worktreeId: string;
+  branchName: string;
+  baseCommitSha?: string | null;
+  headCommitSha?: string | null;
+  totalFiles: number;
+  totalInsertions: number;
+  totalDeletions: number;
+  files: WorktreeChangedFile[];
+}
+export interface DiffLine {
+  type: 'context' | 'add' | 'del';
+  oldLine?: number | null;
+  newLine?: number | null;
+  content: string;
+}
+export interface DiffHunk {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+}
+export interface WorktreeFileDiff {
+  worktreeId: string;
+  path: string;
+  status: WorktreeChangedFile['status'];
+  insertions: number;
+  deletions: number;
+  isBinary: boolean;
+  hunks: DiffHunk[];
+  rawPatch: string;
+}
+export interface DiffLineAnnotation {
+  filePath: string;
+  startLine: number;
+  endLine?: number;
+  side?: 'new' | 'old';
+  snippet?: string;
+  comment: string;
 }

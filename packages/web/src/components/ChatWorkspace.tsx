@@ -1,18 +1,24 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Circle,
+  FileCode2,
   FileText,
   GitBranch,
+  GitCompare,
+  GitFork,
   GitMerge,
   HelpCircle,
+  Laptop,
   Lightbulb,
   Moon,
   MoreHorizontal,
+  MousePointerClick,
   PanelRight,
   Pause,
   Play,
@@ -20,6 +26,8 @@ import {
   Repeat,
   Rocket,
   RotateCw,
+  Server,
+  Share2,
   SlidersHorizontal,
   Sparkles,
   Split,
@@ -30,8 +38,15 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { ChatAttachment, ChatMessage, QuestionPromptCard, Role } from '@coveworker/shared';
+import type {
+  ChatAttachment,
+  ChatMessage,
+  PublishedAgent,
+  QuestionPromptCard,
+  Role,
+} from '@coveworker/shared';
 import { api } from '../lib/api';
+import { resolveRoleVisual } from '../lib/roleVisuals';
 import { useCoveStore } from '../store/useCoveStore';
 import { MarkdownContent } from './MarkdownContent';
 import { MascotAvatar } from './MascotAvatar';
@@ -75,6 +90,17 @@ export const ChatWorkspace: React.FC = () => {
   const {
     theme,
     toggleTheme,
+    actor,
+    nodes,
+    publishedAgents,
+    pickedUiElements,
+    removePickedUiElement,
+    clearPickedUiElements,
+    openWorktreeReview,
+    openShareModal,
+    handoffSession,
+    toggleShareSession,
+    requestSessionMerge,
     sessions,
     activeSessionId,
     activeProjectId,
@@ -92,7 +118,6 @@ export const ChatWorkspace: React.FC = () => {
     engines,
     rightPaneOpen,
     setRightPaneOpen,
-    setRightPaneTab,
     clearSessionPlan,
     setActiveDecisionModal,
     selectSession,
@@ -109,6 +134,8 @@ export const ChatWorkspace: React.FC = () => {
     showToast,
   } = useCoveStore();
 
+  const isMember = actor?.kind === 'member';
+
   const [input, setInput] = useState('');
   const [selectedRoleId, setSelectedRoleId] = useState('role-pmo');
   const [modelOverride, setModelOverride] = useState<string>('');
@@ -116,6 +143,24 @@ export const ChatWorkspace: React.FC = () => {
   const [permissionPreset, setPermissionPreset] = useState<'auto' | 'skip_confirm' | 'read_only'>(
     'auto'
   );
+
+  // Published Genie / SSH Node / Parallel Fan-out State
+  const [selectedPublishedAgentId, setSelectedPublishedAgentId] = useState<string>('');
+  const [selectedExecNodeId, setSelectedExecNodeId] = useState<string>('');
+  const [parallelEnabled, setParallelEnabled] = useState(false);
+  const [parallelAgentId, setParallelAgentId] = useState<string>('');
+  const [parallelNodeId, setParallelNodeId] = useState<string>('');
+
+  // Handoff Popover State
+  const [handoffPopoverOpen, setHandoffPopoverOpen] = useState(false);
+  const [handoffTargetAgentId, setHandoffTargetAgentId] = useState<string>('');
+  const [handoffTargetNodeId, setHandoffTargetNodeId] = useState<string>('');
+  const [handoffNote, setHandoffNote] = useState('');
+  const [handoffCriteria, setHandoffCriteria] = useState('');
+  const [submittingHandoff, setSubmittingHandoff] = useState(false);
+  const [requestingMerge, setRequestingMerge] = useState(false);
+  const [syncLocalChanges, setSyncLocalChanges] = useState(false);
+
   const [composerOptsOpen, setComposerOptsOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -148,6 +193,11 @@ export const ChatWorkspace: React.FC = () => {
   const isComposingRef = useRef(false);
   const compositionEndAtRef = useRef(0);
 
+  const enabledAgents = useMemo(
+    () => publishedAgents.filter((a) => a.enabled),
+    [publishedAgents]
+  );
+
   useEffect(() => {
     const onMouseDown = (e: MouseEvent) => {
       if (composerRef.current && !composerRef.current.contains(e.target as Node)) {
@@ -167,23 +217,39 @@ export const ChatWorkspace: React.FC = () => {
     ? sessions.find((s) => s.goalId === activeGoal.id && s.pmoRole === 'task_overview') ||
       sessions.find((s) => s.goalId === activeGoal.id)
     : undefined;
-  const activeTaskWorktree = activeGoal
-    ? worktrees.find(
-        (w) =>
-          w.status === 'active' &&
-          (w.id === activeGoal.worktreeId ||
-            w.goalId === activeGoal.id ||
-            w.id === session?.worktreeId)
-      )
-    : undefined;
+
+  // Sibling branches under the same Goal (e.g., from Fan-out or multi-Genie dispatch)
+  const siblingBranchSessions = useMemo(() => {
+    if (!activeGoal) return [];
+    const list = sessions.filter((s) => s.goalId === activeGoal.id && !s.archived);
+    return list.length >= 2 ? list : [];
+  }, [activeGoal, sessions]);
+
+  const activeTaskWorktree = useMemo(() => {
+    if (session?.worktreeId) {
+      const exact = worktrees.find((w) => w.status === 'active' && w.id === session.worktreeId);
+      if (exact) return exact;
+    }
+    if (!activeGoal) return undefined;
+    return worktrees.find(
+      (w) =>
+        w.status === 'active' &&
+        (w.id === activeGoal.worktreeId || w.goalId === activeGoal.id)
+    );
+  }, [session?.worktreeId, activeGoal, worktrees]);
 
   const isPmoConsole =
     !draftTask &&
+    !isMember &&
     (session?.pmoRole === 'primary' || session?.pmoRole === 'archived_readonly');
-  const isReadOnlyShift = !draftTask && session?.pmoRole === 'archived_readonly';
+  const isTeammateSharedReadOnly =
+    !draftTask && isMember && Boolean(session) && session?.initiatorMemberId !== actor?.id;
+  const isReadOnlyShift =
+    (!draftTask && session?.pmoRole === 'archived_readonly') || isTeammateSharedReadOnly;
   const isTaskGenieSub = !draftTask && session?.pmoRole === 'task_genie';
   const isTaskOverviewLead = !draftTask && session?.pmoRole === 'task_overview';
-  const isRoleLocked = isTaskGenieSub || isTaskOverviewLead;
+  const isWorkerCabin = !draftTask && Boolean(session?.publishedAgentId || session?.execNodeId);
+  const isRoleLocked = isTaskGenieSub || isTaskOverviewLead || isWorkerCabin;
 
   const messages: ChatMessage[] = draftTask
     ? []
@@ -208,6 +274,42 @@ export const ChatWorkspace: React.FC = () => {
         Boolean(streaming)
       : false;
 
+  const currentPickedElements = useMemo(() => {
+    const key = draftTask ? '__draft__' : activeSessionId;
+    return pickedUiElements.filter((el) => el.sessionId === key || el.sessionId === activeSessionId);
+  }, [pickedUiElements, draftTask, activeSessionId]);
+
+  // Keep selectedPublishedAgentId & selectedExecNodeId synchronized
+  useEffect(() => {
+    if (isMember) {
+      if (session?.publishedAgentId) {
+        setSelectedPublishedAgentId(session.publishedAgentId);
+        setSelectedExecNodeId(session.execNodeId || '');
+      } else if (
+        !selectedPublishedAgentId ||
+        !enabledAgents.some((a) => a.id === selectedPublishedAgentId)
+      ) {
+        const first = enabledAgents[0];
+        setSelectedPublishedAgentId(first?.id || '');
+        setSelectedExecNodeId(first?.nodeIds[0] || '');
+      }
+    } else {
+      if (session?.publishedAgentId) {
+        setSelectedPublishedAgentId(session.publishedAgentId);
+      } else if (draftTask) {
+        setSelectedPublishedAgentId('');
+      }
+      if (session?.execNodeId) {
+        setSelectedExecNodeId(session.execNodeId);
+      } else if (draftTask) {
+        setSelectedExecNodeId('');
+      }
+    }
+    setParallelEnabled(false);
+    setSyncLocalChanges(false);
+    setHandoffPopoverOpen(false);
+  }, [isMember, draftTask, session?.id, session?.publishedAgentId, session?.execNodeId, enabledAgents]);
+
   useEffect(() => {
     if (draftTask) {
       setSelectedRoleId('role-pmo');
@@ -222,8 +324,34 @@ export const ChatWorkspace: React.FC = () => {
 
   const roleMap = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
   const engineMap = useMemo(() => new Map(engines.map((e) => [e.id, e])), [engines]);
+  const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+
+  const activePublishedAgent: PublishedAgent | undefined = useMemo(
+    () => enabledAgents.find((a) => a.id === selectedPublishedAgentId),
+    [enabledAgents, selectedPublishedAgentId]
+  );
+
+  const allowedNodesForSelectedAgent = useMemo(() => {
+    if (!activePublishedAgent) return nodes;
+    return nodes.filter((n) => activePublishedAgent.nodeIds.includes(n.id));
+  }, [activePublishedAgent, nodes]);
+
+  useEffect(() => {
+    if (activePublishedAgent) {
+      if (
+        !selectedExecNodeId ||
+        !activePublishedAgent.nodeIds.includes(selectedExecNodeId)
+      ) {
+        setSelectedExecNodeId(activePublishedAgent.nodeIds[0] || '');
+      }
+    }
+  }, [activePublishedAgent, selectedExecNodeId]);
 
   const activeRole = roleMap.get(selectedRoleId) || roles[0];
+  const activeVisual = resolveRoleVisual(
+    activePublishedAgent?.roleId || session?.roleId || selectedRoleId,
+    roles
+  );
   const activeEngine = activeRole ? engineMap.get(activeRole.primaryEngineId) : undefined;
   const subSessionRole = isTaskGenieSub && session?.roleId ? roleMap.get(session.roleId) : undefined;
 
@@ -239,6 +367,38 @@ export const ChatWorkspace: React.FC = () => {
     () => decisions.filter((d) => d.status === 'pending'),
     [decisions]
   );
+
+  // Determine member submission block reason (quota / empty grant)
+  const memberSubmitBlockedReason = useMemo(() => {
+    if (!isMember) return null;
+    if (isTeammateSharedReadOnly) return '团队共享只读会话';
+    if (enabledAgents.length === 0) return '管理员暂未发布可用 Genie';
+    const target = activePublishedAgent;
+    if (!target) return '请先选择要调用的 Genie';
+    if (target.remainingRuns24h !== undefined && target.remainingRuns24h <= 0) {
+      return '该 Genie 今日调用次数已用完';
+    }
+    if (target.remainingTokens24h !== undefined && target.remainingTokens24h <= 0) {
+      return '该 Genie 今日 Token 额度已用完';
+    }
+    return null;
+  }, [isMember, isTeammateSharedReadOnly, enabledAgents.length, activePublishedAgent]);
+
+  // Handoff candidates
+  const handoffCandidates = useMemo(() => {
+    return enabledAgents.filter((a) => a.id !== session?.publishedAgentId);
+  }, [enabledAgents, session?.publishedAgentId]);
+
+  const canHandoffCurrentSession = useMemo(() => {
+    if (!session || isReadOnlyShift || isSending || handoffCandidates.length === 0) return false;
+    const hasCompletedRoleTurn = messages.some((m) => m.senderType === 'role');
+    if (!hasCompletedRoleTurn) return false;
+    if (isMember && session.publishedAgentId) {
+      const currentAg = publishedAgents.find((a) => a.id === session.publishedAgentId);
+      if (currentAg && !currentAg.allowHandoff) return false;
+    }
+    return true;
+  }, [session, isReadOnlyShift, isSending, handoffCandidates.length, messages, isMember, publishedAgents]);
 
   useEffect(() => {
     if (!streaming) {
@@ -261,7 +421,7 @@ export const ChatWorkspace: React.FC = () => {
   }, [messages.length, streaming?.text, streaming?.steps.length, isCenteredHero]);
 
   const filteredMentionRoles = useMemo(() => {
-    if (mentionQuery === null) return [];
+    if (mentionQuery === null || isMember) return [];
     const q = mentionQuery.toLowerCase();
     return roles.filter(
       (r) =>
@@ -269,10 +429,10 @@ export const ChatWorkspace: React.FC = () => {
         r.slug.toLowerCase().includes(q) ||
         r.title.toLowerCase().includes(q)
     );
-  }, [mentionQuery, roles]);
+  }, [mentionQuery, roles, isMember]);
 
   const filteredSkills = useMemo<SlashMenuItem[]>(() => {
-    if (skillQuery === null) return [];
+    if (skillQuery === null || isMember) return [];
     const q = skillQuery.toLowerCase();
     const merged: SlashMenuItem[] = [
       ...BUILTIN_SLASH_COMMANDS,
@@ -288,9 +448,10 @@ export const ChatWorkspace: React.FC = () => {
       seen.add(item.name);
       return item.name.toLowerCase().includes(q) || item.description.toLowerCase().includes(q);
     });
-  }, [skillQuery, skills]);
+  }, [skillQuery, skills, isMember]);
 
   const detectMentionTrigger = (text: string, cursorPos: number) => {
+    if (isMember) return;
     const before = text.slice(0, cursorPos);
     const roleMatch = before.match(/@([^\s@]*)$/);
     if (roleMatch) {
@@ -343,7 +504,7 @@ export const ChatWorkspace: React.FC = () => {
 
   const handleUploadFiles = async (fileList: FileList | File[]) => {
     const picked = Array.from(fileList);
-    if (!picked.length || isReadOnlyShift) return;
+    if (!picked.length || isReadOnlyShift || isMember) return;
     if (attachments.length + picked.length > 10) {
       showToast('单次最多附加 10 个文件或图片');
       return;
@@ -360,17 +521,45 @@ export const ChatWorkspace: React.FC = () => {
   };
 
   const handleSend = async () => {
-    if ((!input.trim() && attachments.length === 0) || isSending || uploadingFiles || isReadOnlyShift) {
+    if (
+      (!input.trim() && attachments.length === 0 && currentPickedElements.length === 0) ||
+      isSending ||
+      uploadingFiles ||
+      isReadOnlyShift ||
+      Boolean(memberSubmitBlockedReason)
+    ) {
       return;
     }
-    const content = input.trim() || '请查看附件';
+
+    let content = input.trim() || '请根据选中的内容处理';
+    if (currentPickedElements.length > 0) {
+      const pickedContext = currentPickedElements
+        .map((el) => {
+          const styleEntries = Object.entries(el.computedStyles || {})
+            .slice(0, 6)
+            .map(([k, v]) => `${k}: ${v}`)
+            .join('; ');
+          return [
+            `[点选界面元素 <${el.tagName}> \`${el.selector}\`]`,
+            el.textPreview ? `文本: ${el.textPreview}` : '',
+            styleEntries ? `样式: ${styleEntries}` : '',
+            el.htmlSnippet ? `HTML: ${el.htmlSnippet.slice(0, 260)}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+        })
+        .join('\n\n');
+      content = `${pickedContext}\n\n${content}`;
+    }
+
     const currentAttachments = attachments;
     setInput('');
     setAttachments([]);
+    clearPickedUiElements(draftTask ? '__draft__' : activeSessionId);
     setMentionQuery(null);
     setSkillQuery(null);
 
-    if (!draftTask && activeSessionId && /^\/compact$/i.test(content)) {
+    if (!isMember && !draftTask && activeSessionId && /^\/compact$/i.test(content)) {
       try {
         await api.compactSession(activeSessionId);
         await selectSession(activeSessionId);
@@ -381,11 +570,12 @@ export const ChatWorkspace: React.FC = () => {
       return;
     }
 
-    if (!draftTask && activeSessionId && /^\/loop(?:\s+|$)/i.test(content)) {
+    if (!isMember && !draftTask && activeSessionId && /^\/loop(?:\s+|$)/i.test(content)) {
       const rest = content.replace(/^\/loop\s*/i, '').trim();
       if (/^(stop|cancel|停止)$/i.test(rest)) {
         const activeInSession = loops.filter(
-          (l) => l.sessionId === activeSessionId && (l.status === 'active' || l.status === 'paused')
+          (l) =>
+            l.sessionId === activeSessionId && (l.status === 'active' || l.status === 'paused')
         );
         await Promise.all(activeInSession.map((l) => api.deleteLoop(l.id)));
         showToast(activeInSession.length > 0 ? '已停止本会话定时巡检' : '当前没有运行中的巡检');
@@ -416,27 +606,78 @@ export const ChatWorkspace: React.FC = () => {
       return;
     }
 
-    if (draftTask) {
+    // Launch a new task when in draftTask OR when Member has no active session yet
+    if (draftTask || (isMember && !activeSessionId)) {
+      const pubId = isMember
+        ? selectedPublishedAgentId
+        : selectedPublishedAgentId || undefined;
+      const nodeId = selectedExecNodeId || undefined;
+      const chosenNode = nodeId ? nodes.find((n) => n.id === nodeId) : undefined;
+
       await submitDraftTask({
         content,
-        roleId: selectedRoleId,
-        modelOverride: modelOverride || undefined,
-        effortOverride: effortOverride || undefined,
+        publishedAgentId: pubId,
+        execNodeId: nodeId,
+        syncLocalChanges:
+          !isMember && chosenNode?.kind === 'ssh' && syncLocalChanges ? true : undefined,
+        ...(parallelEnabled && pubId && parallelAgentId
+          ? {
+              parallelTarget: {
+                publishedAgentId: parallelAgentId,
+                execNodeId: parallelNodeId || undefined,
+              },
+            }
+          : {}),
+        roleId: !pubId ? selectedRoleId : undefined,
+        modelOverride: !pubId ? modelOverride || undefined : undefined,
+        effortOverride: !pubId ? effortOverride || undefined : undefined,
         permissionPreset,
         attachments: currentAttachments.length ? currentAttachments : undefined,
       });
+      setParallelEnabled(false);
       return;
     }
 
     if (!activeSessionId) return;
     await sendChat(activeSessionId, {
       content,
+      ...(session?.publishedAgentId
+        ? { publishedAgentId: session.publishedAgentId }
+        : selectedPublishedAgentId
+          ? { publishedAgentId: selectedPublishedAgentId }
+          : {}),
+      ...(session?.execNodeId
+        ? { execNodeId: session.execNodeId }
+        : selectedExecNodeId
+          ? { execNodeId: selectedExecNodeId }
+          : {}),
       roleId: selectedRoleId,
       modelOverride: modelOverride || undefined,
       effortOverride: effortOverride || undefined,
       permissionPreset,
       attachments: currentAttachments.length ? currentAttachments : undefined,
     });
+  };
+
+  const handleConfirmHandoff = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!session || !handoffTargetAgentId || submittingHandoff) return;
+    setSubmittingHandoff(true);
+    try {
+      await handoffSession(session.id, {
+        targetPublishedAgentId: handoffTargetAgentId,
+        targetExecNodeId: handoffTargetNodeId || undefined,
+        handoffNote: handoffNote.trim() || undefined,
+        acceptanceCriteria: handoffCriteria.trim() || undefined,
+      });
+      setHandoffPopoverOpen(false);
+      setHandoffNote('');
+      setHandoffCriteria('');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '跨 Genie 接力失败');
+    } finally {
+      setSubmittingHandoff(false);
+    }
   };
 
   const handleToggleGoalTrack = async () => {
@@ -507,6 +748,77 @@ export const ChatWorkspace: React.FC = () => {
   };
 
   const renderSystemChip = (msg: ChatMessage) => {
+    // 1. Apple Handoff Timeline Card (cross-Genie / cross-node relay)
+    if (msg.metadata?.kind === 'agent_handoff') {
+      let parsed: {
+        fromAgentId?: string;
+        toAgentId?: string;
+        baseCommitSha?: string;
+        sourceHeadSha?: string;
+        filesChanged?: string[];
+        handoffNote?: string;
+        acceptanceCriteria?: string;
+      } = {};
+      try {
+        parsed = JSON.parse(msg.content) as typeof parsed;
+      } catch {
+        parsed = (msg.metadata as typeof parsed) || {};
+      }
+      const fromAg = publishedAgents.find((a) => a.id === parsed.fromAgentId);
+      const toAg = publishedAgents.find((a) => a.id === parsed.toAgentId);
+      const fromVis = resolveRoleVisual(fromAg?.roleId || parsed.fromAgentId, roles);
+      const toVis = resolveRoleVisual(toAg?.roleId || parsed.toAgentId, roles);
+      const fromName = fromAg?.name || fromVis.fallbackName;
+      const toName = toAg?.name || toVis.fallbackName;
+      const fileCount = Array.isArray(parsed.filesChanged) ? parsed.filesChanged.length : 0;
+
+      return (
+        <div key={msg.id} className="mx-auto w-full max-w-2xl">
+          <div className="cw-glass rounded-2xl border border-[var(--cw-border)] px-4 py-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-medium text-[var(--cw-text)]">
+                <MascotAvatar
+                  avatarKey={fromVis.avatarKey}
+                  accentColor={fromVis.accentColor}
+                  size={20}
+                />
+                <span>{fromName}</span>
+                <ArrowRight className="h-3.5 w-3.5 text-[var(--cw-text-faint)]" />
+                <MascotAvatar
+                  avatarKey={toVis.avatarKey}
+                  accentColor={toVis.accentColor}
+                  size={20}
+                />
+                <span>{toName}</span>
+              </div>
+
+              <div className="flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--cw-text-muted)]">
+                {parsed.baseCommitSha && (
+                  <span className="rounded-full bg-[var(--cw-card-soft)] px-2 py-0.5">
+                    快照 {(parsed.sourceHeadSha || parsed.baseCommitSha).slice(0, 7)}
+                  </span>
+                )}
+                {fileCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/12 px-2 py-0.5 font-sans text-blue-500">
+                    <FileCode2 className="h-3 w-3" />
+                    <span>{fileCount} 个变更文件</span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {(parsed.handoffNote || parsed.acceptanceCriteria) && (
+              <div className="mt-2 space-y-1 border-t border-[var(--cw-border)] pt-2 text-[11.5px] text-[var(--cw-text-muted)]">
+                {parsed.handoffNote && <div>交接说明：{parsed.handoffNote}</div>}
+                {parsed.acceptanceCriteria && <div>验收标准：{parsed.acceptanceCriteria}</div>}
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    // 2. Interactive Clarification Question Card
     const qCard =
       msg.metadata?.kind === 'ask_question'
         ? (msg.metadata.questionCard as QuestionPromptCard | undefined)
@@ -519,15 +831,15 @@ export const ChatWorkspace: React.FC = () => {
         <div key={msg.id} className="mx-auto w-full max-w-2xl">
           <div className="cw-glass rounded-2xl border border-sky-500/25 p-4 text-xs shadow-sm">
             <div className="mb-3 flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-sky-400">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-sky-500">
                 <HelpCircle className="h-3.5 w-3.5" />
-                渐进澄清提问
+                <span>渐进澄清提问</span>
               </span>
               <span
                 className={`rounded-full px-2 py-0.5 text-[10px] ${
                   isAnswered
-                    ? 'bg-emerald-500/15 text-emerald-400'
-                    : 'bg-sky-500/15 text-sky-400'
+                    ? 'bg-emerald-500/15 text-emerald-500'
+                    : 'bg-sky-500/15 text-sky-500'
                 }`}
               >
                 {isAnswered ? '已回答' : '待你选择'}
@@ -546,7 +858,7 @@ export const ChatWorkspace: React.FC = () => {
                           <button
                             key={opt.id}
                             type="button"
-                            disabled={isAnswered}
+                            disabled={isAnswered || isReadOnlyShift}
                             onClick={() =>
                               setQuestionDrafts((prev) => ({
                                 ...prev,
@@ -555,7 +867,7 @@ export const ChatWorkspace: React.FC = () => {
                             }
                             className={`rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition ${
                               selected
-                                ? 'border-sky-400 bg-sky-500/15 text-sky-300'
+                                ? 'border-sky-400 bg-sky-500/15 font-medium text-sky-500'
                                 : 'border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)] hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]'
                             } disabled:cursor-default`}
                           >
@@ -569,7 +881,7 @@ export const ChatWorkspace: React.FC = () => {
                 );
               })}
             </div>
-            {!isAnswered && (
+            {!isAnswered && !isReadOnlyShift && (
               <div className="mt-3 flex justify-end">
                 <button
                   type="button"
@@ -593,7 +905,7 @@ export const ChatWorkspace: React.FC = () => {
                       showToast(err instanceof Error ? err.message : '提交澄清回答失败');
                     }
                   }}
-                  className="rounded-xl bg-sky-600 px-3 py-1.5 text-[11px] font-medium text-white transition hover:bg-sky-500 disabled:opacity-40"
+                  className="rounded-full bg-sky-600 px-3.5 py-1.5 text-[11px] font-medium text-white transition hover:bg-sky-500 disabled:opacity-40"
                 >
                   确认并继续
                 </button>
@@ -604,6 +916,7 @@ export const ChatWorkspace: React.FC = () => {
       );
     }
 
+    // 3. PMO Shift Rotation Anchor
     const isHandoffAnchor =
       msg.metadata?.kind === 'pmo_rotation_anchor' ||
       msg.content.trim().startsWith('【PMO 换班锚点交接');
@@ -639,12 +952,20 @@ export const ChatWorkspace: React.FC = () => {
     );
   };
 
+  // Latest completed role message ID for displaying turn collaboration action strip
+  const latestRoleMessageId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].senderType === 'role') return messages[i].id;
+    }
+    return null;
+  }, [messages]);
+
   const composerElement = (
     <div
       ref={composerRef}
       className={`relative mx-auto w-full max-w-3xl ${isCenteredHero ? 'cw-composer-halo' : ''}`}
     >
-      {/* Live Multi-Step Task Checklist Card (auto-shown only when plan exists) */}
+      {/* Live Multi-Step Task Checklist Card */}
       {activePlanItems.length > 0 && (() => {
         const doneCount = activePlanItems.filter((i) => i.status === 'completed').length;
         return (
@@ -725,11 +1046,13 @@ export const ChatWorkspace: React.FC = () => {
       })()}
 
       {/* Above-Composer Active /loop Scheduler Capsule */}
-      {!draftTask &&
+      {!isMember &&
+        !draftTask &&
         activeSessionId &&
         (() => {
           const sessionLoops = loops.filter(
-            (l) => l.sessionId === activeSessionId && (l.status === 'active' || l.status === 'paused')
+            (l) =>
+              l.sessionId === activeSessionId && (l.status === 'active' || l.status === 'paused')
           );
           if (sessionLoops.length === 0) return null;
           return (
@@ -742,8 +1065,8 @@ export const ChatWorkspace: React.FC = () => {
                   <Repeat
                     className={`h-3 w-3 ${
                       loop.status === 'active'
-                        ? 'animate-spin text-emerald-400'
-                        : 'text-amber-400'
+                        ? 'animate-spin text-emerald-500'
+                        : 'text-amber-500'
                     }`}
                   />
                   <span className="font-medium text-[var(--cw-text)]">
@@ -789,7 +1112,7 @@ export const ChatWorkspace: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveDecisionModal(pendingDecisions[0])}
-            className="cw-floating-pill inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[11.5px] font-medium text-amber-400 transition hover:brightness-110"
+            className="cw-floating-pill inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[11.5px] font-medium text-amber-500 transition hover:brightness-105"
           >
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span className="max-w-[260px] truncate">待拍板：{pendingDecisions[0].title}</span>
@@ -800,8 +1123,8 @@ export const ChatWorkspace: React.FC = () => {
         </div>
       )}
 
-      {/* Above-Composer Lightweight Worktree / Stale Pill (Zero Top Banners) */}
-      {activeGoal && (activeTaskWorktree || hasStaleStages) && (
+      {/* Above-Composer Lightweight Worktree / Stale Pill */}
+      {!draftTask && (activeTaskWorktree || hasStaleStages) && (
         <div className="relative z-10 mb-2.5 flex justify-center">
           <div className="cw-floating-pill inline-flex flex-wrap items-center gap-2 rounded-full px-3 py-1 text-[11px]">
             {activeTaskWorktree && (
@@ -814,34 +1137,60 @@ export const ChatWorkspace: React.FC = () => {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setRightPaneTab('review')}
+                  onClick={() => openWorktreeReview(activeTaskWorktree.id, 'diff')}
                   className="rounded-full px-2 py-0.5 text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
                 >
                   查看 Diff
                 </button>
-                <button
-                  type="button"
-                  disabled={mergingWt}
-                  onClick={() => void handleMergeWorktree()}
-                  className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
-                >
-                  <GitMerge className="h-3 w-3" />
-                  {mergingWt ? '合并中' : '合并'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDiscardWorktree()}
-                  title="丢弃工作树变更"
-                  className="rounded-full p-1 text-[var(--cw-text-faint)] transition hover:bg-rose-500/15 hover:text-rose-400"
-                >
-                  <Trash2 className="h-3 w-3" />
-                </button>
+                {!isMember ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={mergingWt}
+                      onClick={() => void handleMergeWorktree()}
+                      className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      <GitMerge className="h-3 w-3" />
+                      <span>{mergingWt ? '合并中' : '合并'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDiscardWorktree()}
+                      title="丢弃工作树变更"
+                      className="rounded-full p-1 text-[var(--cw-text-faint)] transition hover:bg-rose-500/15 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </>
+                ) : (
+                  !isReadOnlyShift &&
+                  session && (
+                    <button
+                      type="button"
+                      disabled={requestingMerge}
+                      onClick={async () => {
+                        setRequestingMerge(true);
+                        try {
+                          await requestSessionMerge(session.id);
+                        } catch (err) {
+                          showToast(err instanceof Error ? err.message : '提交合入申请失败');
+                        } finally {
+                          setRequestingMerge(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-2.5 py-0.5 font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
+                    >
+                      <GitMerge className="h-3 w-3" />
+                      <span>{requestingMerge ? '提交中' : '申请合入'}</span>
+                    </button>
+                  )
+                )}
               </>
             )}
-            {activeTaskWorktree && hasStaleStages && (
+            {activeTaskWorktree && hasStaleStages && !isMember && (
               <span className="h-3 w-px bg-[var(--cw-border-strong)]" />
             )}
-            {hasStaleStages && (
+            {hasStaleStages && !isMember && (
               <>
                 <span className="inline-flex items-center gap-1 text-amber-500">
                   <AlertTriangle className="h-3 w-3" />
@@ -956,8 +1305,98 @@ export const ChatWorkspace: React.FC = () => {
           }}
         />
 
-        {(attachments.length > 0 || uploadingFiles) && (
-          <div className="mb-2.5 flex flex-wrap items-center gap-2">
+        {/* Parallel Fan-out Second Branch Selector Strip (when toggled on new task) */}
+        {parallelEnabled && (draftTask || (isMember && !activeSessionId)) && (
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--cw-card-soft)] px-3 py-2 text-[11px]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--cw-text)]">
+              <GitFork className="h-3.5 w-3.5 text-blue-500" />
+              <span>并行对比分支 B</span>
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <GlassSelect
+                size="sm"
+                placement="top"
+                menuMinWidth={200}
+                value={parallelAgentId}
+                onChange={(val) => {
+                  setParallelAgentId(val);
+                  const ag = enabledAgents.find((a) => a.id === val);
+                  setParallelNodeId(ag?.nodeIds[0] || '');
+                }}
+                options={enabledAgents.map((ag) => {
+                  const vis = resolveRoleVisual(ag.roleId, roles);
+                  return {
+                    value: ag.id,
+                    label: ag.name,
+                    subLabel:
+                      ag.permission === 'read_only' ? '只读审阅' : '独立工作树分支可写',
+                    icon: (
+                      <MascotAvatar
+                        avatarKey={vis.avatarKey}
+                        accentColor={vis.accentColor}
+                        size={16}
+                      />
+                    ),
+                  };
+                })}
+              />
+              {(() => {
+                const agB = enabledAgents.find((a) => a.id === parallelAgentId);
+                const nodesB = agB
+                  ? nodes.filter((n) => agB.nodeIds.includes(n.id))
+                  : [];
+                if (nodesB.length <= 1) return null;
+                return (
+                  <GlassSelect
+                    size="sm"
+                    placement="top"
+                    menuMinWidth={160}
+                    value={parallelNodeId || nodesB[0]?.id || ''}
+                    onChange={(val) => setParallelNodeId(val)}
+                    options={nodesB.map((n) => ({
+                      value: n.id,
+                      label: n.name,
+                      subLabel: n.branch || 'main',
+                    }))}
+                  />
+                );
+              })()}
+              <button
+                type="button"
+                onClick={() => setParallelEnabled(false)}
+                className="rounded-full p-1 text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+                title="关闭并行对比"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Uploaded Attachments + Picked UI Elements Chips */}
+        {(attachments.length > 0 || uploadingFiles || currentPickedElements.length > 0) && (
+          <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
+            {currentPickedElements.map((el) => (
+              <div
+                key={el.id}
+                className="inline-flex items-center gap-1.5 rounded-full border border-blue-500/35 bg-blue-500/10 px-2.5 py-1 text-[11px] text-blue-500"
+              >
+                <MousePointerClick className="h-3 w-3 shrink-0" />
+                <span className="font-mono font-medium">&lt;{el.tagName}&gt;</span>
+                <span className="max-w-[140px] truncate font-mono opacity-85">
+                  {el.selector}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => removePickedUiElement(el.id)}
+                  className="rounded-full p-0.5 hover:bg-blue-500/15"
+                  title="移除拾取元素"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+
             {attachments.map((att) => (
               <div
                 key={att.id}
@@ -992,196 +1431,427 @@ export const ChatWorkspace: React.FC = () => {
         )}
 
         <textarea
-            ref={textareaRef}
-            rows={2}
-            disabled={isReadOnlyShift}
-            value={input}
-            onCompositionStart={() => {
-              isComposingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              isComposingRef.current = false;
-              compositionEndAtRef.current = Date.now();
-            }}
-            onChange={(e) => {
-              setInput(e.target.value);
-              detectMentionTrigger(e.target.value, e.target.selectionStart ?? 0);
-            }}
-            onPaste={(e) => {
-              const files = Array.from(e.clipboardData?.files || []);
-              if (files.length > 0) {
+          ref={textareaRef}
+          rows={2}
+          disabled={isReadOnlyShift}
+          value={input}
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            isComposingRef.current = false;
+            compositionEndAtRef.current = Date.now();
+          }}
+          onChange={(e) => {
+            setInput(e.target.value);
+            detectMentionTrigger(e.target.value, e.target.selectionStart ?? 0);
+          }}
+          onPaste={(e) => {
+            const files = Array.from(e.clipboardData?.files || []);
+            if (files.length > 0 && !isMember) {
+              e.preventDefault();
+              void handleUploadFiles(files);
+            }
+          }}
+          onKeyDown={(e) => {
+            const nativeEv = e.nativeEvent as KeyboardEvent;
+            if (
+              nativeEv.isComposing ||
+              nativeEv.keyCode === 229 ||
+              isComposingRef.current ||
+              Date.now() - compositionEndAtRef.current < 80
+            ) {
+              return;
+            }
+            if (mentionQuery !== null && filteredMentionRoles.length > 0) {
+              if (e.key === 'ArrowDown') {
                 e.preventDefault();
-                void handleUploadFiles(files);
-              }
-            }}
-            onKeyDown={(e) => {
-              const nativeEv = e.nativeEvent as KeyboardEvent;
-              if (
-                nativeEv.isComposing ||
-                nativeEv.keyCode === 229 ||
-                isComposingRef.current ||
-                Date.now() - compositionEndAtRef.current < 80
-              ) {
+                setMentionIndex((i) => (i + 1) % filteredMentionRoles.length);
                 return;
               }
-              if (mentionQuery !== null && filteredMentionRoles.length > 0) {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  setMentionIndex((i) => (i + 1) % filteredMentionRoles.length);
-                  return;
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  setMentionIndex(
-                    (i) => (i - 1 + filteredMentionRoles.length) % filteredMentionRoles.length
-                  );
-                  return;
-                }
-                if (e.key === 'Enter' || e.key === 'Tab') {
-                  e.preventDefault();
-                  insertMention(filteredMentionRoles[mentionIndex]);
-                  return;
-                }
-                if (e.key === 'Escape') {
-                  setMentionQuery(null);
-                  return;
-                }
-              }
-              if (skillQuery !== null && filteredSkills.length > 0) {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  setSkillIndex((i) => (i + 1) % filteredSkills.length);
-                  return;
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  setSkillIndex(
-                    (i) => (i - 1 + filteredSkills.length) % filteredSkills.length
-                  );
-                  return;
-                }
-                if (e.key === 'Enter' || e.key === 'Tab') {
-                  e.preventDefault();
-                  insertSkill(filteredSkills[skillIndex]);
-                  return;
-                }
-                if (e.key === 'Escape') {
-                  setSkillQuery(null);
-                  return;
-                }
-              }
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.key === 'ArrowUp') {
                 e.preventDefault();
-                void handleSend();
+                setMentionIndex(
+                  (i) => (i - 1 + filteredMentionRoles.length) % filteredMentionRoles.length
+                );
+                return;
               }
-            }}
-            placeholder={
-              isReadOnlyShift
-                ? '已归档只读班次，请切换到当班 PMO 继续…'
-                : draftTask
-                  ? '描述任务目标，@后端大师 / @点子王 协同…'
-                  : '输入需求，@Genie 协同或 /skill 调用…'
+              if (e.key === 'Enter' || e.key === 'Tab') {
+                e.preventDefault();
+                insertMention(filteredMentionRoles[mentionIndex]);
+                return;
+              }
+              if (e.key === 'Escape') {
+                setMentionQuery(null);
+                return;
+              }
             }
-            className="max-h-40 min-h-[42px] w-full resize-none bg-transparent text-[13.5px] leading-relaxed outline-none placeholder:text-[var(--cw-text-faint)] disabled:opacity-50"
-          />
+            if (skillQuery !== null && filteredSkills.length > 0) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setSkillIndex((i) => (i + 1) % filteredSkills.length);
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setSkillIndex((i) => (i - 1 + filteredSkills.length) % filteredSkills.length);
+                return;
+              }
+              if (e.key === 'Enter' || e.key === 'Tab') {
+                e.preventDefault();
+                insertSkill(filteredSkills[skillIndex]);
+                return;
+              }
+              if (e.key === 'Escape') {
+                setSkillQuery(null);
+                return;
+              }
+            }
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              void handleSend();
+            }
+          }}
+          placeholder={
+            isTeammateSharedReadOnly
+              ? '当前为团队共享会话（只读浏览），点击左侧「新建任务」可启动独立分支…'
+              : isReadOnlyShift
+                ? '已归档会话（只读），请切换到当前主工作台继续…'
+                : isMember
+                  ? activePublishedAgent
+                    ? `向「${activePublishedAgent.name}」描述修改需求…`
+                    : '请先选择已授权的共享 Agent…'
+                  : draftTask
+                    ? '描述修改需求，支持 @后端工程 / @方案顾问 协同，或选择远程 SSH 节点执行…'
+                    : '输入需求，使用 @Agent 指派角色或 /skill 调用技能…'
+          }
+          className="max-h-40 min-h-[42px] w-full resize-none bg-transparent text-[13.5px] leading-relaxed outline-none placeholder:text-[var(--cw-text-faint)] disabled:opacity-50"
+        />
 
         {/* Clean Micro-Toolbar */}
-        <div className="mt-2 flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[var(--cw-text-muted)]">
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={isReadOnlyShift || uploadingFiles}
-              onClick={() => fileInputRef.current?.click()}
-              title="添加图片或文件（支持粘贴 / 拖拽）"
-              className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)] disabled:opacity-40"
-            >
-              <Plus className="h-4 w-4" />
-            </button>
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-[var(--cw-text-muted)]">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {isMember ? (
+              /* MEMBER TOOLBAR: Published Genie Picker + Optional Node Picker + Quota Summary */
+              <>
+                {isWorkerCabin && session ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cw-surface-hover)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)]">
+                    <MascotAvatar
+                      avatarKey={activeVisual.avatarKey}
+                      accentColor={activeVisual.accentColor}
+                      size={16}
+                    />
+                    <span>{session.displayAgentName || activePublishedAgent?.name || 'Genie'}</span>
+                    {session.displayNodeName && (
+                      <span className="text-[10.5px] text-[var(--cw-text-muted)]">
+                        · {session.displayNodeName}
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <>
+                    <GlassSelect
+                      size="sm"
+                      variant="glass"
+                      placement="top"
+                      menuMinWidth={220}
+                      value={selectedPublishedAgentId}
+                      onChange={(val) => {
+                        setSelectedPublishedAgentId(val);
+                        const ag = enabledAgents.find((a) => a.id === val);
+                        setSelectedExecNodeId(ag?.nodeIds[0] || '');
+                      }}
+                      placeholder="选择可用 Genie"
+                      options={enabledAgents.map((ag) => {
+                        const vis = resolveRoleVisual(ag.roleId, roles);
+                        return {
+                          value: ag.id,
+                          label: ag.name,
+                          subLabel:
+                            ag.description ||
+                            (ag.permission === 'read_only'
+                              ? '只读代码审阅'
+                              : '独立分支隔离可写'),
+                          icon: (
+                            <MascotAvatar
+                              avatarKey={vis.avatarKey}
+                              accentColor={vis.accentColor}
+                              size={16}
+                            />
+                          ),
+                          badge:
+                            ag.remainingRuns24h !== undefined
+                              ? `余 ${ag.remainingRuns24h} 次`
+                              : ag.permission === 'read_only'
+                                ? '只读'
+                                : '独立分支',
+                        };
+                      })}
+                    />
 
-            <button
-              type="button"
-              disabled={isReadOnlyShift}
-              onClick={() => {
-                setInput((prev) => prev + (prev.endsWith(' ') || !prev ? '@' : ' @'));
-                setMentionQuery('');
-                setSkillQuery(null);
-                textareaRef.current?.focus();
-              }}
-              title="召唤 @Genie 协同"
-              className="inline-flex items-center gap-1 rounded-full border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--cw-text-muted)] transition hover:border-amber-400/40 hover:bg-amber-500/10 hover:text-amber-300 disabled:opacity-40"
-            >
-              <Sparkles className="h-3 w-3 text-amber-400" />
-              <span>@Genie</span>
-            </button>
-            {isRoleLocked && activeRole ? (
-              <span
-                title={
-                  isTaskOverviewLead
-                    ? '当前为任务 Lead 对话，角色与看板负责人同步；如需其他 Genie 请 @提及或派生 Subagent'
-                    : '当前为专属 Genie / Subagent 子对话，角色已锁定'
-                }
-                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cw-surface-hover)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)]"
-              >
-                <MascotAvatar
-                  avatarKey={activeRole.avatarKey}
-                  accentColor={activeRole.accentColor}
-                  size={15}
-                />
-                <span>
-                  {roleMap.get(selectedRoleId)?.name ||
-                    session?.title.split(' · ')[0]?.trim() ||
-                    activeRole.name}
-                </span>
-                {isTaskOverviewLead && (
-                  <span className="rounded-full bg-violet-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-violet-400">
-                    Lead
+                    {allowedNodesForSelectedAgent.length > 1 && (
+                      <GlassSelect
+                        size="sm"
+                        variant="ghost"
+                        placement="top"
+                        menuMinWidth={170}
+                        value={selectedExecNodeId}
+                        onChange={(val) => setSelectedExecNodeId(val)}
+                        options={allowedNodesForSelectedAgent.map((n) => ({
+                          value: n.id,
+                          label: n.name,
+                          subLabel: `${n.branch || 'main'}${
+                            n.headSha ? ` @ ${n.headSha.slice(0, 7)}` : ''
+                          }`,
+                          icon:
+                            n.kind === 'local' ? (
+                              <Laptop className="h-3.5 w-3.5 text-emerald-500" />
+                            ) : (
+                              <Server className="h-3.5 w-3.5 text-blue-400" />
+                            ),
+                        }))}
+                      />
+                    )}
+                  </>
+                )}
+
+                {activePublishedAgent && (draftTask || !activeSessionId) && (
+                  <span className="hidden items-center gap-1 rounded-full bg-[var(--cw-card-soft)] px-2.5 py-0.5 text-[10.5px] tabular-nums text-[var(--cw-text-muted)] sm:inline-flex">
+                    <span>
+                      {activePublishedAgent.permission === 'read_only'
+                        ? '只读审阅'
+                        : '独立分支'}
+                    </span>
+                    {activePublishedAgent.remainingRuns24h !== undefined && (
+                      <span>· 今日余 {activePublishedAgent.remainingRuns24h} 次</span>
+                    )}
                   </span>
                 )}
-                {isTaskGenieSub && !roleMap.get(selectedRoleId) && (
-                  <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-400">
-                    临时专才
-                  </span>
+
+                {(draftTask || !activeSessionId) && enabledAgents.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !parallelEnabled;
+                      setParallelEnabled(next);
+                      if (next) {
+                        const alt =
+                          enabledAgents.find((a) => a.id !== selectedPublishedAgentId) ||
+                          enabledAgents[0];
+                        setParallelAgentId(alt?.id || '');
+                        setParallelNodeId(alt?.nodeIds[0] || '');
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                      parallelEnabled
+                        ? 'bg-[var(--cw-active-pill)] text-[var(--cw-active-pill-text)]'
+                        : 'border border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
+                    }`}
+                  >
+                    <GitFork className="h-3 w-3" />
+                    <span>并行对比</span>
+                  </button>
                 )}
-              </span>
+              </>
             ) : (
-              <GlassSelect
-                size="sm"
-                variant="ghost"
-                placement="top"
-                menuMinWidth={190}
-                value={selectedRoleId}
-                onChange={(val) => {
-                  setSelectedRoleId(val);
-                  setModelOverride('');
-                  setEffortOverride('');
-                }}
-                options={roles.map((r) => ({
-                  value: r.id,
-                  label: r.name,
-                  subLabel: r.title,
-                  icon: (
-                    <MascotAvatar avatarKey={r.avatarKey} accentColor={r.accentColor} size={16} />
-                  ),
-                  badge: r.permission === 'read_only' ? '只读' : undefined,
-                }))}
-              />
-            )}
+              /* OWNER TOOLBAR: Original @Genie + Role + Model + Optional SSH Node / Parallel Fan-out */
+              <>
+                <button
+                  type="button"
+                  disabled={isReadOnlyShift || uploadingFiles}
+                  onClick={() => fileInputRef.current?.click()}
+                  title="添加图片或文件（支持粘贴 / 拖拽）"
+                  className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)] disabled:opacity-40"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
 
-            <GlassSelect
-              size="sm"
-              variant="ghost"
-              placement="top"
-              menuMinWidth={160}
-              value={modelOverride || activeRole?.primaryModel || ''}
-              onChange={(val) => setModelOverride(val)}
-              options={(activeEngine?.availableModels.length
-                ? activeEngine.availableModels
-                : [activeRole?.primaryModel || 'default']
-              ).map((m) => ({
-                value: m,
-                label: m,
-              }))}
-            />
+                <button
+                  type="button"
+                  disabled={isReadOnlyShift}
+                  onClick={() => {
+                    setInput((prev) => prev + (prev.endsWith(' ') || !prev ? '@' : ' @'));
+                    setMentionQuery('');
+                    setSkillQuery(null);
+                    textareaRef.current?.focus();
+                  }}
+                  title="指派 @Agent 角色协同"
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)] disabled:opacity-40"
+                >
+                  <span>@Agent</span>
+                </button>
+
+                {isRoleLocked ? (
+                  <span
+                    title={
+                      isWorkerCabin
+                        ? '当前为绑定算力节点的工作舱，可通过消息下方「交给其他 Genie 接力」切换'
+                        : isTaskOverviewLead
+                          ? '当前为任务 Lead 对话，角色与看板负责人同步'
+                          : '当前为专属 Genie 子对话，角色已锁定'
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cw-surface-hover)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)]"
+                  >
+                    <MascotAvatar
+                      avatarKey={activeVisual.avatarKey}
+                      accentColor={activeVisual.accentColor}
+                      size={15}
+                    />
+                    <span>
+                      {session?.displayAgentName ||
+                        roleMap.get(selectedRoleId)?.name ||
+                        session?.title.split(' · ')[0]?.trim() ||
+                        activeVisual.fallbackName}
+                    </span>
+                    {session?.displayNodeName && (
+                      <span className="text-[10px] text-[var(--cw-text-muted)]">
+                        · {session.displayNodeName}
+                      </span>
+                    )}
+                    {isTaskOverviewLead && (
+                      <span className="rounded-full bg-violet-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-violet-400">
+                        Lead
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <GlassSelect
+                    size="sm"
+                    variant="ghost"
+                    placement="top"
+                    menuMinWidth={190}
+                    value={selectedRoleId}
+                    onChange={(val) => {
+                      setSelectedRoleId(val);
+                      setModelOverride('');
+                      setEffortOverride('');
+                    }}
+                    options={roles.map((r) => ({
+                      value: r.id,
+                      label: r.name,
+                      subLabel: r.title,
+                      icon: (
+                        <MascotAvatar
+                          avatarKey={r.avatarKey}
+                          accentColor={r.accentColor}
+                          size={16}
+                        />
+                      ),
+                      badge: r.permission === 'read_only' ? '只读' : undefined,
+                    }))}
+                  />
+                )}
+
+                {!isWorkerCabin && (
+                  <GlassSelect
+                    size="sm"
+                    variant="ghost"
+                    placement="top"
+                    menuMinWidth={160}
+                    value={modelOverride || activeRole?.primaryModel || ''}
+                    onChange={(val) => setModelOverride(val)}
+                    options={(activeEngine?.availableModels.length
+                      ? activeEngine.availableModels
+                      : [activeRole?.primaryModel || 'default']
+                    ).map((m) => ({
+                      value: m,
+                      label: m,
+                    }))}
+                  />
+                )}
+
+                {/* Owner Execution Node Picker (when launching a task or choosing SSH target) */}
+                {!isWorkerCabin && (nodes.length > 1 || draftTask) && (
+                  <>
+                    <GlassSelect
+                      size="sm"
+                      variant="ghost"
+                      placement="top"
+                      menuMinWidth={185}
+                      value={selectedExecNodeId}
+                      onChange={(val) => {
+                        setSelectedExecNodeId(val);
+                        const nextNode = nodes.find((n) => n.id === val);
+                        if (nextNode?.kind !== 'ssh') {
+                          setSyncLocalChanges(false);
+                        }
+                      }}
+                      placeholder="本机默认"
+                      options={[
+                        {
+                          value: '',
+                          label: '本机默认',
+                          subLabel: '主调度器自动编排',
+                          icon: <Laptop className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />,
+                        },
+                        ...nodes.map((n) => ({
+                          value: n.id,
+                          label: n.name,
+                          subLabel:
+                            n.kind === 'ssh'
+                              ? `${n.sshHost} · ${n.branch || 'main'}`
+                              : `独立工作树 · ${n.branch || 'main'}`,
+                          icon:
+                            n.kind === 'local' ? (
+                              <Laptop className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
+                            ) : (
+                              <Server className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
+                            ),
+                        })),
+                      ]}
+                    />
+                    {draftTask &&
+                      selectedExecNodeId &&
+                      nodes.find((n) => n.id === selectedExecNodeId)?.kind === 'ssh' && (
+                        <button
+                          type="button"
+                          onClick={() => setSyncLocalChanges((v) => !v)}
+                          title="将本机当前未提交的改动与新文件作为补丁带入远端 SSH 隔离分支"
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                            syncLocalChanges
+                              ? 'bg-[var(--cw-text)] text-[var(--cw-bg)]'
+                              : 'border border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
+                          }`}
+                        >
+                          <GitBranch className="h-3 w-3" />
+                          <span>同步本机改动</span>
+                        </button>
+                      )}
+                  </>
+                )}
+
+                {/* Owner Parallel Fan-out Toggle on Draft Tasks */}
+                {draftTask && enabledAgents.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !parallelEnabled;
+                      setParallelEnabled(next);
+                      if (next) {
+                        const a1 = enabledAgents[0];
+                        const a2 = enabledAgents[1] || enabledAgents[0];
+                        setSelectedPublishedAgentId(a1.id);
+                        setSelectedExecNodeId(a1.nodeIds[0] || '');
+                        setParallelAgentId(a2.id);
+                        setParallelNodeId(a2.nodeIds[0] || '');
+                      } else {
+                        setSelectedPublishedAgentId('');
+                        setSelectedExecNodeId('');
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition ${
+                      parallelEnabled
+                        ? 'bg-[var(--cw-active-pill)] text-[var(--cw-active-pill-text)]'
+                        : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+                    }`}
+                    title="让两个共享 Genie 在同一基线 Commit 各自开独立分支并行实现"
+                  >
+                    <GitFork className="h-3 w-3" />
+                    <span>并行对比</span>
+                  </button>
+                )}
+              </>
+            )}
 
             {streaming && (
               <span className="ml-1 tabular-nums text-[10.5px] text-blue-400">
@@ -1190,64 +1860,76 @@ export const ChatWorkspace: React.FC = () => {
             )}
           </div>
 
-          <div className="relative flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => void handleCaptureIdea()}
-              title="记入灵感表"
-              className="rounded-full p-1.5 text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-amber-400"
-            >
-              <Lightbulb className="h-3.5 w-3.5" />
-            </button>
+          <div className="relative flex items-center gap-1.5">
+            {memberSubmitBlockedReason && (
+              <span className="text-[11px] text-amber-500">{memberSubmitBlockedReason}</span>
+            )}
 
-            <button
-              type="button"
-              onClick={() => setComposerOptsOpen((v) => !v)}
-              title="推理强度与权限"
-              className={`rounded-full p-1.5 transition ${
-                composerOptsOpen || effortOverride || permissionPreset !== 'auto'
-                  ? 'bg-[var(--cw-active-pill)] text-[var(--cw-active-pill-text)]'
-                  : 'text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
-              }`}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-            </button>
+            {!isMember && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleCaptureIdea()}
+                  title="记入灵感表"
+                  className="rounded-full p-1.5 text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-amber-400"
+                >
+                  <Lightbulb className="h-3.5 w-3.5" />
+                </button>
 
-            {composerOptsOpen && (
-              <div className="cw-popover absolute right-9 bottom-full z-30 mb-2 w-56 space-y-2.5 rounded-2xl p-3 text-xs">
-                <div>
-                  <div className="mb-1 text-[10.5px] text-[var(--cw-text-faint)]">推理强度</div>
-                  <GlassSelect
-                    size="sm"
-                    placement="top"
-                    value={effortOverride || activeRole?.primaryEffort || 'high'}
-                    onChange={(val) => setEffortOverride(val)}
-                    options={(activeEngine?.availableEfforts.length
-                      ? activeEngine.availableEfforts
-                      : ['low', 'medium', 'high', 'xhigh']
-                    ).map((ef) => ({
-                      value: ef,
-                      label: ef,
-                    }))}
-                  />
-                </div>
-                <div>
-                  <div className="mb-1 text-[10.5px] text-[var(--cw-text-faint)]">执行权限</div>
-                  <GlassSelect
-                    size="sm"
-                    placement="top"
-                    value={permissionPreset}
-                    onChange={(val) =>
-                      setPermissionPreset(val as 'auto' | 'skip_confirm' | 'read_only')
-                    }
-                    options={[
-                      { value: 'auto', label: '按工牌权限', dotColor: '#3b82f6' },
-                      { value: 'skip_confirm', label: '跳过权限确认', dotColor: '#f59e0b' },
-                      { value: 'read_only', label: '强制只读', dotColor: '#10b981' },
-                    ]}
-                  />
-                </div>
-              </div>
+                <button
+                  type="button"
+                  onClick={() => setComposerOptsOpen((v) => !v)}
+                  title="推理强度与权限"
+                  className={`rounded-full p-1.5 transition ${
+                    composerOptsOpen || effortOverride || permissionPreset !== 'auto'
+                      ? 'bg-[var(--cw-active-pill)] text-[var(--cw-active-pill-text)]'
+                      : 'text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                </button>
+
+                {composerOptsOpen && (
+                  <div className="cw-popover absolute right-9 bottom-full z-30 mb-2 w-56 space-y-2.5 rounded-2xl p-3 text-xs">
+                    <div>
+                      <div className="mb-1 text-[10.5px] text-[var(--cw-text-faint)]">
+                        推理强度
+                      </div>
+                      <GlassSelect
+                        size="sm"
+                        placement="top"
+                        value={effortOverride || activeRole?.primaryEffort || 'high'}
+                        onChange={(val) => setEffortOverride(val)}
+                        options={(activeEngine?.availableEfforts.length
+                          ? activeEngine.availableEfforts
+                          : ['low', 'medium', 'high', 'xhigh']
+                        ).map((ef) => ({
+                          value: ef,
+                          label: ef,
+                        }))}
+                      />
+                    </div>
+                    <div>
+                      <div className="mb-1 text-[10.5px] text-[var(--cw-text-faint)]">
+                        执行权限
+                      </div>
+                      <GlassSelect
+                        size="sm"
+                        placement="top"
+                        value={permissionPreset}
+                        onChange={(val) =>
+                          setPermissionPreset(val as 'auto' | 'skip_confirm' | 'read_only')
+                        }
+                        options={[
+                          { value: 'auto', label: '按工牌权限', dotColor: '#3b82f6' },
+                          { value: 'skip_confirm', label: '跳过权限确认', dotColor: '#f59e0b' },
+                          { value: 'read_only', label: '强制只读', dotColor: '#10b981' },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                )}
+              </>
             )}
 
             {isSending ? (
@@ -1262,7 +1944,14 @@ export const ChatWorkspace: React.FC = () => {
             ) : (
               <button
                 type="button"
-                disabled={(!input.trim() && attachments.length === 0) || uploadingFiles || isReadOnlyShift}
+                disabled={
+                  (!input.trim() &&
+                    attachments.length === 0 &&
+                    currentPickedElements.length === 0) ||
+                  uploadingFiles ||
+                  isReadOnlyShift ||
+                  Boolean(memberSubmitBlockedReason)
+                }
                 onClick={() => void handleSend()}
                 className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--cw-text)] text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-25"
                 title="发送"
@@ -1278,8 +1967,8 @@ export const ChatWorkspace: React.FC = () => {
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col">
-      {/* Borderless Floating Top Bar: Minimal Breadcrumb + Floating Dual Pills */}
-      <header className="flex h-14 shrink-0 items-center justify-between px-6">
+      {/* Borderless Floating Top Bar */}
+      <header className="flex h-14 shrink-0 items-center justify-between gap-2 px-6">
         <div className="flex min-w-0 items-center gap-2 text-[13px]">
           {activeGoal ? (
             <div className="flex min-w-0 items-center gap-1.5">
@@ -1307,22 +1996,26 @@ export const ChatWorkspace: React.FC = () => {
                   </span>
                 </>
               )}
-              {isSending && (
-                <span className="ml-1 h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-blue-400" />
+              {session?.displayNodeName && (
+                <span className="hidden shrink-0 rounded-full bg-[var(--cw-card-soft)] px-2 py-0.5 text-[10.5px] text-[var(--cw-text-muted)] sm:inline-flex">
+                  {session.displayNodeName}
+                </span>
               )}
             </div>
           ) : !isCenteredHero ? (
             <div className="flex min-w-0 items-center gap-2">
               <span className="truncate font-semibold text-[var(--cw-text)]">
-                {session?.title || 'PMO 指挥台'}
+                {session?.title === 'PMO 指挥台' ? '主工作台' : session?.title || '主工作台'}
               </span>
-              {isReadOnlyShift && (
-                <span className="rounded-full bg-[var(--cw-card-soft)] px-2 py-0.5 text-[10.5px] text-[var(--cw-text-muted)]">
-                  只读
+              {session?.displayNodeName && (
+                <span className="hidden shrink-0 rounded-full bg-[var(--cw-card-soft)] px-2 py-0.5 text-[10.5px] text-[var(--cw-text-muted)] sm:inline-flex">
+                  {session.displayNodeName}
                 </span>
               )}
-              {isSending && (
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-400" />
+              {isReadOnlyShift && (
+                <span className="shrink-0 rounded-full bg-[var(--cw-card-soft)] px-2 py-0.5 text-[10.5px] text-[var(--cw-text-muted)]">
+                  只读
+                </span>
               )}
             </div>
           ) : (
@@ -1332,8 +2025,46 @@ export const ChatWorkspace: React.FC = () => {
 
         {/* Top-Right Minimalist Floating Dual Pills */}
         <div className="flex shrink-0 items-center gap-2">
-          {/* Left Floating Pill: Shift / Task Menu + Theme */}
           <div className="cw-floating-pill relative inline-flex items-center gap-0.5 rounded-full p-1">
+            {!isMember && !isCenteredHero && (
+              <button
+                type="button"
+                onClick={() => openShareModal({ tab: 'publish' })}
+                title="共享 Genie 与成员凭证"
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+              >
+                <Users className="h-3.5 w-3.5" />
+                <span>共享</span>
+              </button>
+            )}
+
+            {session &&
+              !draftTask &&
+              (actor?.kind === 'owner' || session.initiatorMemberId === actor?.id) &&
+              session.pmoRole !== 'primary' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void toggleShareSession(session.id, session.visibility !== 'shared')
+                  }
+                  title={
+                    session.visibility === 'shared'
+                      ? '已共享至团队工作区，点击设为私有'
+                      : '将此会话结果共享给同工作区成员'
+                  }
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] transition ${
+                    session.visibility === 'shared'
+                      ? 'bg-blue-500/15 font-medium text-blue-500'
+                      : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+                  }`}
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  <span>
+                    {session.visibility === 'shared' ? '已共享' : '分享'}
+                  </span>
+                </button>
+              )}
+
             {isPmoConsole && !isReadOnlyShift && (
               <button
                 type="button"
@@ -1346,7 +2077,7 @@ export const ChatWorkspace: React.FC = () => {
               </button>
             )}
 
-            {isReadOnlyShift && (
+            {!isMember && isReadOnlyShift && (
               <button
                 type="button"
                 onClick={() => void openPmoConsole()}
@@ -1356,7 +2087,7 @@ export const ChatWorkspace: React.FC = () => {
               </button>
             )}
 
-            {activeGoal && (
+            {!isMember && activeGoal && (
               <button
                 type="button"
                 title="更多任务操作"
@@ -1365,10 +2096,6 @@ export const ChatWorkspace: React.FC = () => {
               >
                 <MoreHorizontal className="h-3.5 w-3.5" />
               </button>
-            )}
-
-            {((isPmoConsole && !isReadOnlyShift) || isReadOnlyShift || activeGoal) && (
-              <span className="mx-0.5 h-3.5 w-px bg-[var(--cw-border-strong)]" />
             )}
 
             <button
@@ -1380,8 +2107,8 @@ export const ChatWorkspace: React.FC = () => {
               {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
             </button>
 
-            {moreMenuOpen && activeGoal && (
-              <div className="cw-popover absolute right-0 top-full z-30 mt-2 w-40 rounded-2xl p-1.5 text-[11.5px]">
+            {moreMenuOpen && activeGoal && !isMember && (
+              <div className="cw-popover absolute top-full right-0 z-30 mt-2 w-40 rounded-2xl p-1.5 text-[11.5px]">
                 <button
                   type="button"
                   onClick={() => {
@@ -1408,12 +2135,11 @@ export const ChatWorkspace: React.FC = () => {
             )}
           </div>
 
-          {/* Right Floating Pill: Toggle Right Drawer */}
           <div className="cw-floating-pill inline-flex items-center rounded-full p-1">
             <button
               type="button"
               onClick={() => setRightPaneOpen(!rightPaneOpen)}
-              title={rightPaneOpen ? '收起右侧抽屉' : '打开右侧抽屉'}
+              title={rightPaneOpen ? '收起右侧抽屉' : '打开右侧审阅抽屉'}
               className={`rounded-full p-1.5 transition ${
                 rightPaneOpen
                   ? 'bg-[var(--cw-active-pill)] text-[var(--cw-active-pill-text)]'
@@ -1426,10 +2152,48 @@ export const ChatWorkspace: React.FC = () => {
         </div>
       </header>
 
+      {/* Multi-Branch Segmented Switcher Bar (when Fan-out or multi-Genie branches exist under activeGoal) */}
+      {!draftTask && siblingBranchSessions.length >= 2 && (
+        <div className="flex shrink-0 justify-center px-4 pb-2">
+          <div className="inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-full bg-[var(--cw-card-soft)] p-1 text-xs">
+            {siblingBranchSessions.map((br, idx) => {
+              const bVis = resolveRoleVisual(br.roleId, roles);
+              const bLabel =
+                br.displayAgentName ||
+                roleMap.get(br.roleId)?.name ||
+                (br.pmoRole === 'task_overview' ? '总览' : `分支 ${idx + 1}`);
+              const isSelected = br.id === activeSessionId;
+              return (
+                <button
+                  key={br.id}
+                  type="button"
+                  onClick={() => void selectSession(br.id)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 transition ${
+                    isSelected
+                      ? 'bg-[var(--cw-surface-strong)] font-medium text-[var(--cw-text)] shadow-xs'
+                      : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
+                  }`}
+                >
+                  <MascotAvatar
+                    avatarKey={bVis.avatarKey}
+                    accentColor={bVis.accentColor}
+                    size={15}
+                    working={br.status === 'running'}
+                  />
+                  <span>{bLabel}</span>
+                  {br.displayNodeName && (
+                    <span className="text-[10.5px] opacity-70">· {br.displayNodeName}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Main Content Area: Centered Hero OR Conversation Stream */}
       {isCenteredHero ? (
-        <div className="flex flex-1 flex-col items-center justify-center px-6 pb-12">
-          {/* Collapsible Handoff Anchor Chips on fresh rotated PMO */}
+        <div className="flex flex-1 flex-col items-center justify-center px-4 pb-12 sm:px-6">
           {messages.length > 0 && (
             <div className="mb-6 w-full max-w-2xl space-y-2">
               {messages.map((msg) => renderSystemChip(msg))}
@@ -1439,70 +2203,108 @@ export const ChatWorkspace: React.FC = () => {
           {/* Minimal Greeting */}
           <div className="mb-7 flex flex-col items-center text-center">
             <MascotAvatar
-              avatarKey={activeRole?.avatarKey || 'pmo'}
-              accentColor={activeRole?.accentColor}
+              avatarKey={activeVisual.avatarKey}
+              accentColor={activeVisual.accentColor}
               size={54}
               interactive
             />
-            <h1 className="mt-3.5 text-[24px] font-semibold tracking-tight text-[var(--cw-text)]">
-              {draftTask
-                ? draftTask.track === 'side'
-                  ? '开始一条支线快任务'
-                  : '开始一项主线任务'
-                : activeGoal
-                  ? activeGoal.title
-                  : '有什么我可以帮你的？'}
+            <h1 className="mt-3.5 text-[22px] font-semibold tracking-tight text-[var(--cw-text)]">
+              {isMember
+                ? activePublishedAgent
+                  ? `调用 ${activePublishedAgent.name}`
+                  : '选择共享 Agent 开始协作'
+                : draftTask
+                  ? draftTask.track === 'side'
+                    ? '新建轻量快任务'
+                    : '新建独立分支任务'
+                  : activeGoal
+                    ? activeGoal.title
+                    : '准备推进哪项工作'}
             </h1>
+            {isMember && activePublishedAgent?.description && (
+              <p className="mt-1.5 max-w-md text-xs text-[var(--cw-text-muted)]">
+                {activePublishedAgent.description}
+              </p>
+            )}
           </div>
 
           {/* Centered Sky-Blue Glow Composer */}
           {composerElement}
 
-          {/* Centered Mode Switcher Pills */}
-          <div className="relative z-10 mt-5 inline-flex items-center gap-1 rounded-full bg-[var(--cw-card-soft)] p-1 text-[12px]">
-            <button
-              type="button"
-              onClick={() => void openPmoConsole()}
-              className={`rounded-full px-3.5 py-1.5 transition ${
-                !draftTask && !activeGoal
-                  ? 'bg-[var(--cw-surface-strong)] font-medium text-[var(--cw-text)] shadow-xs'
-                  : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
-              }`}
-            >
-              对话 (PMO)
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                draftTask ? setDraftTaskTrack('main') : startDraftTask('main')
-              }
-              className={`rounded-full px-3.5 py-1.5 transition ${
-                draftTask?.track === 'main'
-                  ? 'bg-[var(--cw-surface-strong)] font-medium text-[var(--cw-text)] shadow-xs'
-                  : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
-              }`}
-            >
-              主线任务
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                draftTask ? setDraftTaskTrack('side') : startDraftTask('side')
-              }
-              className={`rounded-full px-3.5 py-1.5 transition ${
-                draftTask?.track === 'side'
-                  ? 'bg-[var(--cw-surface-strong)] font-medium text-[var(--cw-text)] shadow-xs'
-                  : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
-              }`}
-            >
-              支线任务
-            </button>
-          </div>
+          {/* Centered Mode Switcher Pills (Owner) OR Available Genies Quick Chips (Member) */}
+          {isMember ? (
+            enabledAgents.length > 1 && (
+              <div className="relative z-10 mt-5 flex flex-wrap justify-center gap-1.5">
+                {enabledAgents.map((ag) => {
+                  const vis = resolveRoleVisual(ag.roleId, roles);
+                  const active = ag.id === selectedPublishedAgentId;
+                  return (
+                    <button
+                      key={ag.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedPublishedAgentId(ag.id);
+                        setSelectedExecNodeId(ag.nodeIds[0] || '');
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs transition ${
+                        active
+                          ? 'bg-[var(--cw-surface-strong)] font-medium text-[var(--cw-text)] ring-1 ring-[var(--cw-border-strong)] shadow-xs'
+                          : 'bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
+                      }`}
+                    >
+                      <MascotAvatar
+                        avatarKey={vis.avatarKey}
+                        accentColor={vis.accentColor}
+                        size={16}
+                      />
+                      <span>{ag.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )
+          ) : (
+            <div className="relative z-10 mt-5 inline-flex items-center gap-1 rounded-full bg-[var(--cw-card-soft)] p-1 text-[12px]">
+              <button
+                type="button"
+                onClick={() => void openPmoConsole()}
+                className={`rounded-full px-3.5 py-1.5 transition ${
+                  !draftTask && !activeGoal
+                    ? 'bg-[var(--cw-surface-strong)] font-medium text-[var(--cw-text)] shadow-xs'
+                    : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
+                }`}
+              >
+                主工作台
+              </button>
+              <button
+                type="button"
+                onClick={() => (draftTask ? setDraftTaskTrack('main') : startDraftTask('main'))}
+                className={`rounded-full px-3.5 py-1.5 transition ${
+                  draftTask?.track === 'main'
+                    ? 'bg-[var(--cw-surface-strong)] font-medium text-[var(--cw-text)] shadow-xs'
+                    : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
+                }`}
+              >
+                独立分支任务
+              </button>
+              <button
+                type="button"
+                onClick={() => (draftTask ? setDraftTaskTrack('side') : startDraftTask('side'))}
+                className={`rounded-full px-3.5 py-1.5 transition ${
+                  draftTask?.track === 'side'
+                    ? 'bg-[var(--cw-surface-strong)] font-medium text-[var(--cw-text)] shadow-xs'
+                    : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
+                }`}
+              >
+                轻量快任务
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <>
           {/* Message Stream */}
-          <div className="flex-1 overflow-y-auto px-6 py-4">
+          <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
             <div className="mx-auto max-w-3xl space-y-5">
               {messages.map((msg) => {
                 if (msg.senderType === 'user') {
@@ -1511,7 +2313,7 @@ export const ChatWorkspace: React.FC = () => {
                     : [];
                   return (
                     <div key={msg.id} className="flex justify-end">
-                      <div className="max-w-[82%] space-y-2 rounded-2xl bg-[var(--cw-user-bubble)] px-4 py-2.5 text-[13.5px] leading-relaxed">
+                      <div className="max-w-[85%] space-y-2 rounded-2xl bg-[var(--cw-user-bubble)] px-4 py-2.5 text-[13.5px] leading-relaxed">
                         {msgAttachments.length > 0 && (
                           <div className="flex flex-wrap gap-2">
                             {msgAttachments.map((att) =>
@@ -1545,7 +2347,7 @@ export const ChatWorkspace: React.FC = () => {
                             )}
                           </div>
                         )}
-                        {msg.content && <div>{msg.content}</div>}
+                        {msg.content && <div className="whitespace-pre-wrap">{msg.content}</div>}
                       </div>
                     </div>
                   );
@@ -1556,23 +2358,29 @@ export const ChatWorkspace: React.FC = () => {
                 }
 
                 const msgRole = msg.roleId ? roleMap.get(msg.roleId) : undefined;
+                const msgVisual = resolveRoleVisual(msg.roleId, roles);
+                const displayName =
+                  msgRole?.name ||
+                  (msg.roleId === session?.roleId && session?.displayAgentName
+                    ? session.displayAgentName
+                    : msgVisual.fallbackName);
                 const trace = msg.collapsedTrace;
                 const isTraceOpen = Boolean(expandedTraces[msg.id]);
                 const degradedNotice = msg.metadata?.degradedNotice as string | undefined;
+                const isLatestRoleTurn = msg.id === latestRoleMessageId;
 
                 return (
                   <div key={msg.id} className="space-y-2">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
-                      {msgRole && (
-                        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--cw-text)]">
-                          <MascotAvatar
-                            avatarKey={msgRole.avatarKey}
-                            accentColor={msgRole.accentColor}
-                            size={20}
-                          />
-                          <span>{msgRole.name}</span>
-                        </span>
-                      )}
+                      <span className="inline-flex items-center gap-1.5 font-medium text-[var(--cw-text)]">
+                        <MascotAvatar
+                          avatarKey={msgVisual.avatarKey}
+                          accentColor={msgVisual.accentColor}
+                          size={20}
+                        />
+                        <span>{displayName}</span>
+                      </span>
+
                       {trace && trace.steps.length > 0 && (
                         <button
                           type="button"
@@ -1606,7 +2414,7 @@ export const ChatWorkspace: React.FC = () => {
                     {trace && trace.steps.length > 0 && (
                       <div className="cw-accordion" data-open={isTraceOpen ? 'true' : 'false'}>
                         <div>
-                          <div className="relative ml-2.5 mt-1 mb-1 pl-4">
+                          <div className="relative mt-1 mb-1 ml-2.5 pl-4">
                             <div className="absolute top-1.5 bottom-1.5 left-0 w-[1.5px] rounded-full bg-[var(--cw-border-strong)]" />
                             <div className="space-y-2.5 py-1 text-[11.5px] text-[var(--cw-text-muted)]">
                               {trace.steps.map((step) => (
@@ -1643,13 +2451,14 @@ export const ChatWorkspace: React.FC = () => {
                                       )}
                                     </div>
                                   </div>
-                                  {step.artifactId && (
+                                  {step.artifactId && !isMember && (
                                     <button
+                                      type="button"
                                       onClick={() => void openArtifact(step.artifactId!)}
                                       className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-500/12 px-2 py-0.5 text-[10.5px] text-blue-500 hover:bg-blue-500/20"
                                     >
                                       <FileText className="h-3 w-3" />
-                                      原文
+                                      <span>原文</span>
                                     </button>
                                   )}
                                 </div>
@@ -1663,6 +2472,8 @@ export const ChatWorkspace: React.FC = () => {
                     <div className="pl-1">
                       <MarkdownContent content={msg.content} />
                     </div>
+
+                    {/* Linked Decision Card */}
                     {typeof msg.metadata?.decisionId === 'string' && (() => {
                       const linkedDec = decisions.find((d) => d.id === msg.metadata?.decisionId);
                       if (!linkedDec) return null;
@@ -1673,7 +2484,7 @@ export const ChatWorkspace: React.FC = () => {
                           onClick={() => setActiveDecisionModal(linkedDec)}
                           className={`mt-2 flex w-full max-w-md items-center justify-between gap-3 rounded-2xl px-3.5 py-2.5 text-left text-xs transition ${
                             isPending
-                              ? 'bg-amber-500/12 text-amber-400 hover:bg-amber-500/18'
+                              ? 'bg-amber-500/12 text-amber-500 hover:bg-amber-500/18'
                               : 'cw-soft-card text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]'
                           }`}
                         >
@@ -1693,11 +2504,179 @@ export const ChatWorkspace: React.FC = () => {
                         </button>
                       );
                     })()}
+
+                    {/* Quiet Tactile Collaboration Action Pills on Latest Completed Turn */}
+                    {isLatestRoleTurn &&
+                      !isSending &&
+                      (activeTaskWorktree || canHandoffCurrentSession) && (
+                        <div className="relative flex flex-wrap items-center gap-1.5 pt-1 pl-1">
+                          {activeTaskWorktree && (
+                            <button
+                              type="button"
+                              onClick={() => openWorktreeReview(activeTaskWorktree.id, 'diff')}
+                              className="inline-flex items-center gap-1 rounded-full bg-[var(--cw-card-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+                            >
+                              <GitCompare className="h-3 w-3 text-blue-400" />
+                              <span>审阅 Diff 并批注</span>
+                            </button>
+                          )}
+
+                          {canHandoffCurrentSession && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextOpen = !handoffPopoverOpen;
+                                setHandoffPopoverOpen(nextOpen);
+                                if (nextOpen && !handoffTargetAgentId) {
+                                  const first = handoffCandidates[0];
+                                  setHandoffTargetAgentId(first?.id || '');
+                                  setHandoffTargetNodeId(first?.nodeIds[0] || '');
+                                }
+                              }}
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                                handoffPopoverOpen
+                                  ? 'bg-[var(--cw-active-pill)] text-[var(--cw-active-pill-text)]'
+                                  : 'bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+                              }`}
+                            >
+                              <ArrowRight className="h-3 w-3 text-emerald-500" />
+                              <span>交给其他 Genie 接力</span>
+                            </button>
+                          )}
+
+                          {/* Handoff Popover Sheet */}
+                          {handoffPopoverOpen && (
+                            <form
+                              onSubmit={handleConfirmHandoff}
+                              className="cw-popover cw-modal-pop mt-2 w-full max-w-md space-y-3 rounded-2xl p-4 text-xs"
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="font-semibold text-[var(--cw-text)]">
+                                  将当前改动与上下文接力给下一位 Genie
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setHandoffPopoverOpen(false)}
+                                  className="rounded-full p-1 text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface-hover)]"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+
+                              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                                <div>
+                                  <label className="mb-1 block text-[10.5px] text-[var(--cw-text-muted)]">
+                                    接力 Genie
+                                  </label>
+                                  <GlassSelect
+                                    size="sm"
+                                    className="w-full"
+                                    value={handoffTargetAgentId}
+                                    onChange={(val) => {
+                                      setHandoffTargetAgentId(val);
+                                      const ag = handoffCandidates.find((a) => a.id === val);
+                                      setHandoffTargetNodeId(ag?.nodeIds[0] || '');
+                                    }}
+                                    options={handoffCandidates.map((ag) => {
+                                      const vis = resolveRoleVisual(ag.roleId, roles);
+                                      return {
+                                        value: ag.id,
+                                        label: ag.name,
+                                        subLabel:
+                                          ag.permission === 'read_only'
+                                            ? '只读复核'
+                                            : '继续修改代码',
+                                        icon: (
+                                          <MascotAvatar
+                                            avatarKey={vis.avatarKey}
+                                            accentColor={vis.accentColor}
+                                            size={16}
+                                          />
+                                        ),
+                                      };
+                                    })}
+                                  />
+                                </div>
+
+                                {(() => {
+                                  const targetAg = handoffCandidates.find(
+                                    (a) => a.id === handoffTargetAgentId
+                                  );
+                                  const targetNodes = targetAg
+                                    ? nodes.filter((n) => targetAg.nodeIds.includes(n.id))
+                                    : [];
+                                  return (
+                                    <div>
+                                      <label className="mb-1 block text-[10.5px] text-[var(--cw-text-muted)]">
+                                        运行节点
+                                      </label>
+                                      {targetNodes.length > 1 ? (
+                                        <GlassSelect
+                                          size="sm"
+                                          className="w-full"
+                                          value={handoffTargetNodeId || targetNodes[0]?.id || ''}
+                                          onChange={(val) => setHandoffTargetNodeId(val)}
+                                          options={targetNodes.map((n) => ({
+                                            value: n.id,
+                                            label: n.name,
+                                            subLabel: n.branch || 'main',
+                                          }))}
+                                        />
+                                      ) : (
+                                        <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2.5 py-1.5 text-[11px] text-[var(--cw-text-muted)]">
+                                          {nodeMap.get(targetNodes[0]?.id || '')?.name ||
+                                            '自动分配授权节点'}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+                              </div>
+
+                              <div>
+                                <input
+                                  value={handoffNote}
+                                  onChange={(e) => setHandoffNote(e.target.value)}
+                                  placeholder="交接说明（例如：已完成接口改造，请重点审查并发锁与边界异常）"
+                                  className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs outline-none focus:border-blue-500"
+                                />
+                              </div>
+
+                              <div>
+                                <input
+                                  value={handoffCriteria}
+                                  onChange={(e) => setHandoffCriteria(e.target.value)}
+                                  placeholder="验收重点（可选，例如：零回归、覆盖单元测试）"
+                                  className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs outline-none focus:border-blue-500"
+                                />
+                              </div>
+
+                              <div className="flex justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setHandoffPopoverOpen(false)}
+                                  className="rounded-full px-3 py-1 text-[11px] text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="submit"
+                                  disabled={!handoffTargetAgentId || submittingHandoff}
+                                  className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-3.5 py-1 text-[11px] font-medium text-white hover:bg-blue-500 disabled:opacity-40"
+                                >
+                                  <span>{submittingHandoff ? '接力中…' : '确认接力'}</span>
+                                  <ArrowRight className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </form>
+                          )}
+                        </div>
+                      )}
                   </div>
                 );
               })}
 
-              {/* Live Streaming Draft (Antigravity-style Collapsed Shimmer + Subagent Activity Card) */}
+              {/* Live Streaming Draft (Collapsed Shimmer + Subagent Activity Card) */}
               {streaming && (() => {
                 const latestStep = streaming.steps[streaming.steps.length - 1];
                 const subagents = streaming.subagents || [];
@@ -1716,32 +2695,37 @@ export const ChatWorkspace: React.FC = () => {
                   }
                   if (latestStep.kind === 'tool' && latestStep.detail) {
                     const brief = latestStep.detail.replace(/\s+/g, ' ').trim().slice(0, 32);
-                    return `${latestStep.label} · ${brief}${latestStep.detail.length > 32 ? '…' : ''} · ${liveElapsedSec}s`;
+                    return `${latestStep.label} · ${brief}${
+                      latestStep.detail.length > 32 ? '…' : ''
+                    } · ${liveElapsedSec}s`;
                   }
                   if (latestStep.kind === 'thinking' && latestStep.detail) {
                     const brief = latestStep.detail.replace(/\s+/g, ' ').trim().slice(0, 36);
-                    return `${brief}${latestStep.detail.length > 36 ? '…' : ''} · ${liveElapsedSec}s`;
+                    return `${brief}${
+                      latestStep.detail.length > 36 ? '…' : ''
+                    } · ${liveElapsedSec}s`;
                   }
                   return `${latestStep.label} · ${liveElapsedSec}s`;
                 })();
 
+                const sVis = resolveRoleVisual(streaming.roleId, roles);
+                const sName =
+                  roleMap.get(streaming.roleId)?.name ||
+                  session?.displayAgentName ||
+                  sVis.fallbackName;
+
                 return (
                   <div className="cw-step-enter space-y-2">
                     <div className="flex items-center gap-2 text-xs">
-                      {(() => {
-                        const sRole = roleMap.get(streaming.roleId);
-                        return sRole ? (
-                          <span className="inline-flex items-center gap-1.5 font-medium">
-                            <MascotAvatar
-                              avatarKey={sRole.avatarKey}
-                              accentColor={sRole.accentColor}
-                              size={20}
-                              working
-                            />
-                            <span>{sRole.name}</span>
-                          </span>
-                        ) : null;
-                      })()}
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <MascotAvatar
+                          avatarKey={sVis.avatarKey}
+                          accentColor={sVis.accentColor}
+                          size={20}
+                          working
+                        />
+                        <span>{sName}</span>
+                      </span>
                       <button
                         type="button"
                         onClick={() => setStreamingStepsCollapsed((v) => !v)}
@@ -1768,7 +2752,7 @@ export const ChatWorkspace: React.FC = () => {
                     {subagents.length > 0 && (
                       <div className="cw-soft-card cw-step-enter border border-sky-500/20 px-3.5 py-2.5 text-xs">
                         <div className="mb-2 flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5 font-medium text-sky-400">
+                          <span className="inline-flex items-center gap-1.5 font-medium text-sky-500">
                             <Users className="h-3.5 w-3.5" />
                             <span>并行子 Agent</span>
                           </span>
@@ -1788,9 +2772,9 @@ export const ChatWorkspace: React.FC = () => {
                                 {sa.status === 'running' ? (
                                   <span className="cw-thinking-dot h-2 w-2 shrink-0 rounded-full bg-sky-400" />
                                 ) : sa.status === 'completed' ? (
-                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
                                 ) : (
-                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                                 )}
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center gap-1.5">
@@ -1813,14 +2797,14 @@ export const ChatWorkspace: React.FC = () => {
                               <span
                                 className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                                   sa.status === 'running'
-                                    ? 'bg-sky-500/15 text-sky-400'
+                                    ? 'bg-sky-500/15 text-sky-500'
                                     : sa.status === 'completed'
-                                      ? 'bg-emerald-500/15 text-emerald-400'
-                                      : 'bg-amber-500/15 text-amber-400'
+                                      ? 'bg-emerald-500/15 text-emerald-500'
+                                      : 'bg-amber-500/15 text-amber-500'
                                 }`}
                               >
                                 {sa.status === 'running'
-                                  ? '执行中…'
+                                  ? '执行中'
                                   : sa.status === 'completed'
                                     ? '已回报'
                                     : '失败'}
@@ -1841,8 +2825,7 @@ export const ChatWorkspace: React.FC = () => {
                             <div className="cw-rail-glint absolute top-1.5 bottom-1.5 left-0 w-[1.5px] rounded-full bg-[var(--cw-border-strong)]" />
                             <div className="space-y-2.5 py-1 text-[11.5px] text-[var(--cw-text-muted)]">
                               {streaming.steps.map((step, idx) => {
-                                const isLatest = idx === streaming.steps.length - 1;
-                                const isActive = isLatest;
+                                const isActive = idx === streaming.steps.length - 1;
                                 return (
                                   <div
                                     key={step.id}
@@ -1885,13 +2868,14 @@ export const ChatWorkspace: React.FC = () => {
                                         )}
                                       </div>
                                     </div>
-                                    {step.artifactId && (
+                                    {step.artifactId && !isMember && (
                                       <button
+                                        type="button"
                                         onClick={() => void openArtifact(step.artifactId!)}
                                         className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-500/12 px-2 py-0.5 text-[10.5px] text-blue-500 hover:bg-blue-500/20"
                                       >
                                         <FileText className="h-3 w-3" />
-                                        原文
+                                        <span>原文</span>
                                       </button>
                                     )}
                                   </div>
@@ -1914,17 +2898,17 @@ export const ChatWorkspace: React.FC = () => {
 
               {!streaming && session?.status === 'running' && (
                 <div className="cw-step-enter flex items-center gap-2 text-xs">
-                  {activeRole && (
-                    <span className="inline-flex items-center gap-1.5 font-medium">
-                      <MascotAvatar
-                        avatarKey={activeRole.avatarKey}
-                        accentColor={activeRole.accentColor}
-                        size={20}
-                        working
-                      />
-                      <span>{activeRole.name}</span>
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <MascotAvatar
+                      avatarKey={activeVisual.avatarKey}
+                      accentColor={activeVisual.accentColor}
+                      size={20}
+                      working
+                    />
+                    <span>
+                      {session?.displayAgentName || activeRole?.name || activeVisual.fallbackName}
                     </span>
-                  )}
+                  </span>
                   <span className="cw-thinking-dot h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />
                   <span className="cw-shimmer-text text-[12px] font-medium">
                     后台任务执行中…
@@ -1936,7 +2920,7 @@ export const ChatWorkspace: React.FC = () => {
           </div>
 
           {/* Bottom Floating Composer */}
-          <div className="shrink-0 px-6 pb-4">{composerElement}</div>
+          <div className="shrink-0 px-4 pb-4 sm:px-6">{composerElement}</div>
         </>
       )}
 
@@ -1985,6 +2969,7 @@ export const ChatWorkspace: React.FC = () => {
                 {artifactModal.toolName} ({artifactModal.id})
               </span>
               <button
+                type="button"
                 onClick={() => setArtifactModal(null)}
                 className="rounded-full p-1 hover:bg-[var(--cw-surface-hover)]"
               >

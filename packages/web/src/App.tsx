@@ -1,11 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, Cpu, FolderGit2, MessageSquare, Plus, Rocket, Search, Settings2, Sparkles } from 'lucide-react';
+import {
+  ArrowLeft,
+  Cpu,
+  FolderGit2,
+  MessageSquare,
+  Plus,
+  Rocket,
+  Search,
+  Settings2,
+  Sparkles,
+} from 'lucide-react';
 import { useCoveStore } from './store/useCoveStore';
 import { AmbientBackground } from './components/AmbientBackground';
+import { AuthGateModal } from './components/AuthGateModal';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { DecisionModal } from './components/DecisionModal';
 import { DeliveryProfileView } from './components/DeliveryProfileView';
 import { EngineQuotaView } from './components/EngineQuotaView';
+import { GenieShareModal } from './components/GenieShareModal';
 import { IdeaInbox } from './components/IdeaInbox';
 import { OnboardingWizardModal } from './components/OnboardingWizardModal';
 import { ProjectBoard } from './components/ProjectBoard';
@@ -17,6 +29,8 @@ import { SkillsView } from './components/SkillsView';
 export const App: React.FC = () => {
   const {
     theme,
+    actor,
+    authRequired,
     activeNav,
     setActiveNav,
     sessions,
@@ -34,8 +48,10 @@ export const App: React.FC = () => {
   } = useCoveStore();
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
+  const isMember = actor?.kind === 'member';
   const isSettingsTab =
-    activeNav === 'engines' || activeNav === 'skills' || activeNav === 'delivery';
+    !isMember &&
+    (activeNav === 'engines' || activeNav === 'skills' || activeNav === 'delivery');
 
   useEffect(() => {
     void bootstrap();
@@ -44,11 +60,11 @@ export const App: React.FC = () => {
   }, [bootstrap, connectWs]);
 
   useEffect(() => {
-    if (loading || engines.length === 0) return;
+    if (loading || authRequired || isMember || engines.length === 0) return;
     if (!localStorage.getItem('covestack-onboarding-done')) {
       setSetupWizardStep(1);
     }
-  }, [loading, engines.length, setSetupWizardStep]);
+  }, [loading, authRequired, isMember, engines.length, setSetupWizardStep]);
 
   useEffect(() => {
     const tauriInvoke = (
@@ -85,7 +101,12 @@ export const App: React.FC = () => {
         .filter((s) => !q || s.title.toLowerCase().includes(q))
         .slice(0, 8),
       projects: projects
-        .filter((p) => !q || p.name.toLowerCase().includes(q) || p.repoPath.toLowerCase().includes(q))
+        .filter(
+          (p) =>
+            !q ||
+            p.name.toLowerCase().includes(q) ||
+            (p.repoPath || '').toLowerCase().includes(q)
+        )
         .slice(0, 5),
     };
   }, [cmdQuery, sessions, projects]);
@@ -108,7 +129,8 @@ export const App: React.FC = () => {
         <Sidebar />
 
         <main className="flex min-w-0 flex-1 overflow-hidden">
-          {activeNav === 'chat' && (
+          {(activeNav === 'chat' ||
+            (isMember && activeNav !== 'board')) && (
             <>
               <ChatWorkspace />
               <RightContextPane />
@@ -119,12 +141,12 @@ export const App: React.FC = () => {
               <ProjectBoard />
             </div>
           )}
-          {activeNav === 'ideas' && (
+          {!isMember && activeNav === 'ideas' && (
             <div className="min-w-0 flex-1 overflow-hidden">
               <IdeaInbox />
             </div>
           )}
-          {activeNav === 'roles' && (
+          {!isMember && activeNav === 'roles' && (
             <div className="min-w-0 flex-1 overflow-hidden">
               <RoleBadgeWall />
             </div>
@@ -152,9 +174,24 @@ export const App: React.FC = () => {
               <div className="flex min-h-0 flex-1 overflow-hidden">
                 <aside className="w-48 shrink-0 space-y-1 border-r border-[var(--cw-border)] p-3">
                   {[
-                    { id: 'engines' as const, label: 'CLI 引擎', desc: '本机与算力节点', icon: <Cpu className="h-3.5 w-3.5" /> },
-                    { id: 'skills' as const, label: '技能库', desc: 'SKILL.md 与规则', icon: <Sparkles className="h-3.5 w-3.5" /> },
-                    { id: 'delivery' as const, label: '交付配置', desc: 'PR 与门禁参数', icon: <Rocket className="h-3.5 w-3.5" /> },
+                    {
+                      id: 'engines' as const,
+                      label: '引擎与节点',
+                      desc: '本机 CLI 与远程 SSH',
+                      icon: <Cpu className="h-3.5 w-3.5" />,
+                    },
+                    {
+                      id: 'skills' as const,
+                      label: '技能库',
+                      desc: 'SKILL.md 与规则',
+                      icon: <Sparkles className="h-3.5 w-3.5" />,
+                    },
+                    {
+                      id: 'delivery' as const,
+                      label: '交付配置',
+                      desc: 'PR 与门禁参数',
+                      icon: <Rocket className="h-3.5 w-3.5" />,
+                    },
                   ].map((tab) => (
                     <button
                       key={tab.id}
@@ -187,7 +224,9 @@ export const App: React.FC = () => {
       </div>
 
       <DecisionModal />
-      <OnboardingWizardModal />
+      {!isMember && <OnboardingWizardModal />}
+      {!isMember && <GenieShareModal />}
+      <AuthGateModal />
 
       {cmdOpen && (
         <div
@@ -221,13 +260,13 @@ export const App: React.FC = () => {
                 }}
                 className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition hover:bg-[var(--cw-surface-hover)]"
               >
-                <Plus className="h-3.5 w-3.5 text-sky-400" />
-                <span className="font-medium">新建主线任务</span>
+                <Plus className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
+                <span className="font-medium">新建分支任务</span>
               </button>
 
               {cmdMatches.sessions.length > 0 && (
                 <div className="mt-2">
-                  <div className="px-3 py-1 text-[10px] font-medium uppercase tracking-wider text-[var(--cw-text-faint)]">
+                  <div className="px-3 py-1 text-[10.5px] font-medium text-[var(--cw-text-faint)]">
                     会话
                   </div>
                   {cmdMatches.sessions.map((s) => (
@@ -250,7 +289,7 @@ export const App: React.FC = () => {
 
               {cmdMatches.projects.length > 0 && (
                 <div className="mt-2">
-                  <div className="px-3 py-1 text-[10px] font-medium uppercase tracking-wider text-[var(--cw-text-faint)]">
+                  <div className="px-3 py-1 text-[10.5px] font-medium text-[var(--cw-text-faint)]">
                     项目组
                   </div>
                   {cmdMatches.projects.map((p) => (
@@ -268,7 +307,7 @@ export const App: React.FC = () => {
                         <span className="truncate">{p.name}</span>
                       </span>
                       {p.id === activeProjectId && (
-                        <span className="text-[10px] text-emerald-400">当前</span>
+                        <span className="text-[10px] text-emerald-500">当前</span>
                       )}
                     </button>
                   ))}

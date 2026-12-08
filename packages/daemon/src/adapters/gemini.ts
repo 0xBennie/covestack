@@ -495,7 +495,7 @@ export class GeminiAdapter implements CliAdapter {
         args.push('--conversation', resumeSessionId);
       }
 
-      if (options.mcpHttpUrl) {
+      if (options.mcpHttpUrl && !isReadOnly && process.env.COVE_SKIP_GLOBAL_AGY_MCP !== '1') {
         await this.ensureAgyHttpMcp(bin, options.mcpHttpUrl, options.engine.envVars);
       }
 
@@ -511,7 +511,6 @@ export class GeminiAdapter implements CliAdapter {
               'command(cat *)',
               'command(head *)',
               'command(tail *)',
-              'command(sed *)',
               'command(wc *)',
               'command(tree*)',
               'command(git status*)',

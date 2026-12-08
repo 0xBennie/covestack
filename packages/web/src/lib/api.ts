@@ -1,20 +1,25 @@
 import type {
+  ActorIdentity,
   ChatAttachment,
   ChatMessage,
   CliInjectionPreview,
   Decision,
   DeliveryProfile,
   DeliveryRun,
+  DiffLineAnnotation,
   EngineConfig,
+  ExecNode,
   Goal,
   GoalDependency,
   GoalDependencyKind,
   GoalTrack,
   Idea,
   LoopJob,
+  NodeProbeResult,
   Project,
   ProjectBoardSnapshot,
   ProjectRuleFile,
+  PublishedAgent,
   QuestionPromptCard,
   QuotaWindowSummary,
   RemoteChannelConfig,
@@ -24,15 +29,97 @@ import type {
   SkillDescriptor,
   TaskRun,
   WorkerNodeInfo,
+  WorkspaceMember,
   WorktreeDiff,
+  WorktreeFileDiff,
+  WorktreeFileManifest,
   WorktreeRecord,
 } from '@coveworker/shared';
 
+const ACCESS_TOKEN_KEY = 'cove-access-token';
+
+export function accessToken(): string {
+  if (typeof window === 'undefined') return '';
+  return (
+    sessionStorage.getItem(ACCESS_TOKEN_KEY) ||
+    localStorage.getItem(ACCESS_TOKEN_KEY) ||
+    ''
+  );
+}
+
+export function setStoredAccessToken(token: string, persistAcrossTabs = false): void {
+  const trimmed = token.trim();
+  if (!trimmed) {
+    clearStoredAccessToken();
+    return;
+  }
+  sessionStorage.setItem(ACCESS_TOKEN_KEY, trimmed);
+  if (persistAcrossTabs) {
+    localStorage.setItem(ACCESS_TOKEN_KEY, trimmed);
+  } else {
+    localStorage.removeItem(ACCESS_TOKEN_KEY);
+  }
+}
+
+export function clearStoredAccessToken(): void {
+  sessionStorage.removeItem(ACCESS_TOKEN_KEY);
+  localStorage.removeItem(ACCESS_TOKEN_KEY);
+}
+
+export function generateClientRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+export interface NeedsYou {
+  pendingQuestions: QuestionPromptCard[];
+  pendingDecisions?: Decision[];
+  mergeRequests?: Decision[];
+  stalledGoals?: Goal[];
+}
+
+export type NodeDraft = Pick<
+  ExecNode,
+  'name' | 'kind' | 'repoPath' | 'maxConcurrency' | 'sshHost'
+>;
+
+export type AgentDraft = Pick<
+  PublishedAgent,
+  | 'name'
+  | 'roleId'
+  | 'description'
+  | 'permission'
+  | 'allowHandoff'
+  | 'dailyRunLimit'
+  | 'dailyTokenLimit'
+  | 'nodeIds'
+  | 'memberIds'
+  | 'enabled'
+>;
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const tok = accessToken();
   const res = await fetch(url, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
       ...(init?.headers || {}),
     },
   });
@@ -44,12 +131,165 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore json parse error
     }
-    throw new Error(msg);
+    throw new ApiError(res.status, msg);
   }
   return (await res.json()) as T;
 }
 
 export const api = {
+  // Identity & Multi-player Collaboration
+  getWhoAmI: () =>
+    request<{
+      actor: ActorIdentity;
+      projects: Project[];
+      nodes: ExecNode[];
+      publishedAgents: PublishedAgent[];
+    }>('/api/auth/whoami'),
+  getNeedsYou: (projectId: string) =>
+    request<NeedsYou>(`/api/projects/${projectId}/needs-you`),
+  getNodes: (projectId: string) =>
+    request<ExecNode[]>(`/api/projects/${projectId}/nodes`),
+  probeDraftNode: (projectId: string, body: NodeDraft) =>
+    request<NodeProbeResult>(`/api/projects/${projectId}/nodes/probe`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  createNode: (projectId: string, body: NodeDraft) =>
+    request<ExecNode>(`/api/projects/${projectId}/nodes`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  probeNode: (nodeId: string) =>
+    request<NodeProbeResult>(`/api/nodes/${nodeId}/probe`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  deleteNode: (nodeId: string) =>
+    request<{ ok: boolean }>(`/api/nodes/${nodeId}`, { method: 'DELETE' }),
+  getMembers: (projectId: string) =>
+    request<WorkspaceMember[]>(`/api/projects/${projectId}/members`),
+  createMember: (projectId: string, name: string) =>
+    request<{ member: WorkspaceMember; token: string }>(
+      `/api/projects/${projectId}/members`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      }
+    ),
+  previewRevokeMember: (memberId: string) =>
+    request<{ memberId: string; queuedRuns: number; runningRuns: number }>(
+      `/api/members/${memberId}/revoke-preview`
+    ),
+  revokeMember: (memberId: string, terminateRunning: boolean) =>
+    request<{ ok: boolean }>(`/api/members/${memberId}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({ terminateRunning }),
+    }),
+  getPublishedAgents: (projectId: string) =>
+    request<PublishedAgent[]>(`/api/projects/${projectId}/published-agents`),
+  createPublishedAgent: (projectId: string, body: AgentDraft) =>
+    request<PublishedAgent>(`/api/projects/${projectId}/published-agents`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updatePublishedAgent: (agentId: string, body: Partial<AgentDraft>) =>
+    request<PublishedAgent>(`/api/published-agents/${agentId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deletePublishedAgent: (agentId: string) =>
+    request<{ ok: boolean }>(`/api/published-agents/${agentId}`, {
+      method: 'DELETE',
+    }),
+  shareSession: (sessionId: string, shared: boolean) =>
+    request<Session>(`/api/sessions/${sessionId}/share`, {
+      method: 'POST',
+      body: JSON.stringify({ shared }),
+    }),
+  handoffSession: (
+    sessionId: string,
+    body: {
+      targetPublishedAgentId: string;
+      targetExecNodeId?: string;
+      handoffNote?: string;
+      acceptanceCriteria?: string;
+      clientRequestId?: string;
+    }
+  ) =>
+    request<{
+      goal?: Goal;
+      session: Session;
+      chatResult?: {
+        userMessage: ChatMessage;
+        assistantMessages: ChatMessage[];
+        runs: TaskRun[];
+      };
+    }>(`/api/sessions/${sessionId}/handoff`, {
+      method: 'POST',
+      body: JSON.stringify({
+        clientRequestId: generateClientRequestId(),
+        ...body,
+      }),
+    }),
+  fanoutTask: (
+    projectId: string,
+    body: {
+      content: string;
+      title?: string;
+      track?: GoalTrack;
+      targets: Array<{ publishedAgentId: string; execNodeId?: string }>;
+      clientRequestId?: string;
+    }
+  ) =>
+    request<{
+      goal: Goal;
+      branches: Array<{ session: Session; run: TaskRun }>;
+    }>(`/api/projects/${projectId}/tasks/fanout`, {
+      method: 'POST',
+      body: JSON.stringify({
+        clientRequestId: generateClientRequestId(),
+        ...body,
+      }),
+    }),
+  sendDiffFeedback: (
+    sessionId: string,
+    body: {
+      annotations: DiffLineAnnotation[];
+      generalNote?: string;
+      clientRequestId?: string;
+    }
+  ) =>
+    request(`/api/sessions/${sessionId}/diff-feedback`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  requestMerge: (
+    sessionId: string,
+    body: { note?: string; clientRequestId?: string } = {}
+  ) =>
+    request<Decision>(`/api/sessions/${sessionId}/request-merge`, {
+      method: 'POST',
+      body: JSON.stringify({
+        clientRequestId: generateClientRequestId(),
+        ...body,
+      }),
+    }),
+  getWorktreeFiles: (worktreeId: string) =>
+    request<WorktreeFileManifest>(`/api/worktrees/${worktreeId}/diff/files`),
+  getWorktreeFileDiff: (worktreeId: string, filePath: string) =>
+    request<WorktreeFileDiff>(
+      `/api/worktrees/${worktreeId}/diff/file?path=${encodeURIComponent(filePath)}`
+    ),
+  getWorktreePatch: (worktreeId: string) =>
+    request<{
+      patch: string;
+      patchDigest: string;
+      baseCommitSha: string;
+      sourceHeadSha: string;
+      filesChanged: string[];
+    }>(`/api/worktrees/${worktreeId}/patch`),
+
+  // Projects & System
   pickFolder: () =>
     request<{
       cancelled: boolean;
@@ -106,6 +346,7 @@ export const api = {
       body: JSON.stringify(profile),
     }),
 
+  // Genies & Engines
   getRoles: () => request<Role[]>('/api/roles'),
   createRole: (body: Omit<Role, 'id' | 'sortOrder'>) =>
     request<Role>('/api/roles', { method: 'POST', body: JSON.stringify(body) }),
@@ -157,6 +398,7 @@ export const api = {
       `/api/roles/${roleId}/injection-preview?projectId=${encodeURIComponent(projectId)}`
     ),
 
+  // Goals & Dependencies
   createGoal: (body: Partial<Goal> & { projectId: string; title: string }) =>
     request<Goal>('/api/goals', { method: 'POST', body: JSON.stringify(body) }),
   updateGoal: (goalId: string, body: Partial<Goal>) =>
@@ -200,6 +442,7 @@ export const api = {
       updatedAt: number;
     }>(`/api/goals/${goalId}/capsule`),
 
+  // Ideas & Decisions
   createIdea: (projectId: string, content: string) =>
     request<Idea>('/api/ideas', {
       method: 'POST',
@@ -212,7 +455,6 @@ export const api = {
       `/api/projects/${projectId}/ideas/triage`,
       { method: 'POST' }
     ),
-
   resolveDecision: (
     decisionId: string,
     body: {
@@ -226,6 +468,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  // Sessions & Chat
   getSessions: (projectId: string) =>
     request<Session[]>(`/api/sessions?projectId=${encodeURIComponent(projectId)}`),
   createSession: (body: {
@@ -245,6 +488,10 @@ export const api = {
     projectId: string,
     body: {
       content: string;
+      publishedAgentId?: string;
+      execNodeId?: string;
+      syncLocalChanges?: boolean;
+      clientRequestId?: string;
       title?: string;
       track?: GoalTrack;
       parentGoalId?: string | null;
@@ -265,7 +512,10 @@ export const api = {
       };
     }>(`/api/projects/${projectId}/tasks/launch`, {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        clientRequestId: generateClientRequestId(),
+        ...body,
+      }),
     }),
   uploadFile: async (file: File): Promise<ChatAttachment> => {
     const dataBase64 = await new Promise<string>((resolve, reject) => {
@@ -289,6 +539,10 @@ export const api = {
     sessionId: string,
     body: {
       content: string;
+      publishedAgentId?: string;
+      execNodeId?: string;
+      syncLocalChanges?: boolean;
+      clientRequestId?: string;
       roleId?: string;
       modelOverride?: string;
       effortOverride?: string;
@@ -310,7 +564,10 @@ export const api = {
         }
     >(`/api/sessions/${sessionId}/chat`, {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        clientRequestId: generateClientRequestId(),
+        ...body,
+      }),
     }),
   compactSession: (sessionId: string) =>
     request<{ session: Session; summaryMessageId: string }>(
@@ -341,6 +598,7 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ answers }) }
     ),
 
+  // Loops & Skills & Worktrees
   getLoops: (sessionId?: string) =>
     request<LoopJob[]>(
       sessionId ? `/api/loops?sessionId=${encodeURIComponent(sessionId)}` : '/api/loops'

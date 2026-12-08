@@ -96,9 +96,9 @@ export async function createWorktree(input: CreateWorktreeInput): Promise<Worktr
 
   const now = Date.now();
   db.prepare(`
-    INSERT INTO worktrees (id, project_id, goal_id, branch_name, path, base_branch, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, 'active', ?)
-  `).run(id, projectId, goalId ?? null, rawBranch, destDir, baseBranch, now);
+    INSERT INTO worktrees (id, project_id, goal_id, branch_name, path, base_branch, status, created_at, base_commit_sha)
+    VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+  `).run(id, projectId, goalId ?? null, rawBranch, destDir, baseBranch, now, (await runGit(destDir, ['rev-parse', 'HEAD'])).stdout.trim());
 
   if (goalId) {
     db.prepare('UPDATE goals SET worktree_id = ?, updated_at = ? WHERE id = ?').run(id, now, goalId);
@@ -299,6 +299,11 @@ export async function mergeWorktreeToLocal(
   const wt = mapWorktreeRow(row);
   if (wt.status !== 'active' || !fs.existsSync(wt.path)) {
     throw new Error('工作树已归档或目录不存在，无法合并');
+  }
+
+  const hostStatus = await runGit(opts.repoPath, ['status', '--porcelain', '--untracked-files=no']);
+  if (hostStatus.stdout.trim()) {
+    throw new Error('主工作区存在未提交改动，为防止污染本地现场已拒绝直接合并，请先提交/暂存主目录改动或改用创建 PR');
   }
 
   // Commit any dirty changes inside the isolated worktree first

@@ -1,3 +1,4 @@
+import { RunTokens } from '../mcp/scope.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -51,6 +52,7 @@ import type { HeartbeatWatchdog } from './heartbeat.js';
 import type { QuotaTracker } from './quota.js';
 
 export interface HandleChatInput {
+  metadata?: Record<string, unknown>;
   content: string;
   roleId?: string;
   modelOverride?: string;
@@ -75,6 +77,33 @@ export interface HandleChatResult {
   runs: TaskRun[];
 }
 
+const LEGACY_ROLE_ALIASES: Array<[string, string]> = [
+  ['项目经理', 'role-pmo'],
+  ['总控', 'role-pmo'],
+  ['点子王', 'role-idea-king'],
+  ['军师', 'role-idea-king'],
+  ['方案顾问', 'role-idea-king'],
+  ['前端设计师', 'role-frontend'],
+  ['前端大师', 'role-frontend'],
+  ['界面工程', 'role-frontend'],
+  ['后端大师', 'role-backend'],
+  ['后端工程', 'role-backend'],
+  ['审查官', 'role-reviewer'],
+  ['代码审查', 'role-reviewer'],
+  ['审查', 'role-reviewer'],
+  ['测试工程师', 'role-tester'],
+  ['测试官', 'role-tester'],
+  ['测试验证', 'role-tester'],
+  ['文案高手', 'role-copywriter'],
+  ['文案官', 'role-copywriter'],
+  ['文档与表达', 'role-copywriter'],
+  ['调研员', 'role-researcher'],
+  ['技术调研', 'role-researcher'],
+  ['核查员', 'role-checker'],
+  ['核查官', 'role-checker'],
+  ['事实核查', 'role-checker'],
+];
+
 export function parseRoleMentions(content: string, roles: Role[]): Role[] {
   const matches = content.match(/@([^\s@，。！？,.:;!?]+)/g);
   if (!matches) return [];
@@ -89,6 +118,15 @@ export function parseRoleMentions(content: string, roles: Role[]): Role[] {
       roles.find((r) => clean.startsWith(r.name.toLowerCase()) || clean.startsWith(r.slug.toLowerCase())) ||
       roles.find((r) => r.name.toLowerCase().startsWith(clean) || r.slug.toLowerCase().startsWith(clean));
 
+    if (!role) {
+      const aliasHit = LEGACY_ROLE_ALIASES.find(
+        ([alias]) => clean === alias || clean.startsWith(alias) || (clean.length >= 1 && alias.startsWith(clean))
+      );
+      if (aliasHit) {
+        role = roles.find((r) => r.id === aliasHit[1]);
+      }
+    }
+
     // Handle Chinese no-space shorthand like "@后端写模块" or "@审一下"
     if (!role) {
       const maxLen = Math.min(clean.length, 6);
@@ -102,6 +140,15 @@ export function parseRoleMentions(content: string, roles: Role[]): Role[] {
         if (candidates.length === 1 && (len >= 2 || prefix.length === 1)) {
           role = candidates[0];
           break;
+        }
+        const aliasCandidates = Array.from(
+          new Set(
+            LEGACY_ROLE_ALIASES.filter(([alias]) => alias.startsWith(prefix)).map(([, roleId]) => roleId)
+          )
+        );
+        if (aliasCandidates.length === 1 && (len >= 2 || prefix.length === 1)) {
+          role = roles.find((r) => r.id === aliasCandidates[0]);
+          if (role) break;
         }
       }
     }
@@ -281,6 +328,7 @@ export function buildBlindAdvisorPrompt(
 }
 
 export class PmoOrchestrator {
+  readonly runTokens = new RunTokens();
   private readonly writeLock = new WorktreeWriteLock();
   private readonly pendingDecisionsBySession = new Map<string, string[]>();
   private portResolver?: () => number;
@@ -495,6 +543,7 @@ export class PmoOrchestrator {
     resumeSessionId?: string | null;
     externalSessionTargetId?: string | null;
     useWorktree?: boolean;
+    pinSessionWorkspace?: boolean;
     forceIsolatedWorktree?: boolean;
     capsuleMode?: 'none' | 'facts_only' | 'full';
     extraContextNote?: string;
@@ -524,7 +573,7 @@ export class PmoOrchestrator {
     let cwd = params.project.repoPath;
     let worktreeId: string | null = forceNewWorktree ? null : params.session.worktreeId ?? null;
 
-    if (!forceNewWorktree && !worktreeId && params.goalId) {
+    if (!params.pinSessionWorkspace && !forceNewWorktree && !worktreeId && params.goalId) {
       const goalRow = this.db
         .prepare('SELECT worktree_id FROM goals WHERE id = ?')
         .get(params.goalId) as { worktree_id: string | null } | undefined;
@@ -533,7 +582,11 @@ export class PmoOrchestrator {
       }
     }
 
-    if (wantsWorktree) {
+    if (params.pinSessionWorkspace && worktreeId) {
+      const tree=this.db.prepare("SELECT path FROM worktrees WHERE id=? AND status='active'").get(worktreeId) as {path:string}|undefined;
+      if (!tree || !fs.existsSync(tree.path)) throw new Error('Annotated worktree is unavailable');
+      cwd=tree.path;
+    } else if (!params.pinSessionWorkspace && wantsWorktree) {
       let resolvedActive = false;
       if (!forceNewWorktree && worktreeId) {
         const wtRow = this.db
@@ -802,6 +855,8 @@ export class PmoOrchestrator {
       }
     }
 
+    const token = this.runTokens.issue({ projectId:params.project.id, sessionId:params.session.id, goalId:params.goalId,
+      permission:isWritable ? params.role.permission : 'read_only', spawnDepth:params.session.spawnDepth });
     try {
       const result = await worker.execute(
         {
@@ -821,7 +876,7 @@ export class PmoOrchestrator {
           systemPrompt: effectiveSystemPrompt,
           resumeSessionId: effectiveResumeSessionId,
           mcpConfigPath,
-          mcpHttpUrl,
+          mcpHttpUrl: mcpHttpUrl + '&mcpToken=' + token,
           mcpEnv,
         },
         {
@@ -969,7 +1024,7 @@ export class PmoOrchestrator {
         .get(runId) as Record<string, unknown>;
       this.broadcast?.({ type: 'run:status', payload: { run: mapTaskRunRow(failRow) } });
       throw err;
-    }
+    } finally { this.runTokens.active.delete(token); }
     };
 
     return physicalLockKey
@@ -2147,7 +2202,8 @@ export class PmoOrchestrator {
 
     const project = this.getProjectOrThrow(session.projectId);
     const roles = this.listRoles();
-    const mentionedRoles = parseRoleMentions(input.content, roles);
+    const feedback = input.metadata?.kind === 'diff_annotations';
+    const mentionedRoles = feedback ? [] : parseRoleMentions(input.content, roles);
     const scannedSkills = scanSkills(project.repoPath);
     const invokedSkills = parseSkillMentions(input.content, scannedSkills.skills);
 
@@ -2156,7 +2212,7 @@ export class PmoOrchestrator {
       senderType: 'user',
       content: input.content,
       mentions: mentionedRoles.map((r) => r.slug),
-      metadata: input.attachments?.length ? { attachments: input.attachments } : null,
+      metadata: input.metadata ?? (input.attachments?.length ? { attachments: input.attachments } : null),
     });
 
     const attachmentNote = input.attachments?.length
@@ -2213,6 +2269,7 @@ export class PmoOrchestrator {
           permissionPreset: 'read_only',
           resumeSessionId: session.externalSessionId,
           useWorktree: false,
+          pinSessionWorkspace: feedback,
           invokedSkills,
         });
         runs.push(res.run);
@@ -2255,6 +2312,7 @@ export class PmoOrchestrator {
           effortOverride: input.effortOverride,
           permissionPreset: input.permissionPreset,
           resumeSessionId: session.externalSessionId,
+          pinSessionWorkspace: feedback,
           useWorktree: genieWritable,
           invokedSkills,
         });
@@ -2323,6 +2381,7 @@ export class PmoOrchestrator {
           effortOverride: input.effortOverride,
           permissionPreset: input.permissionPreset,
           resumeSessionId: session.externalSessionId,
+          pinSessionWorkspace: feedback,
           useWorktree: forceTaskWorktree,
           invokedSkills,
         });

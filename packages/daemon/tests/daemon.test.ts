@@ -51,7 +51,7 @@ afterAll(() => {
 });
 
 describe('CoveWorker Daemon Core', () => {
-  it('seeds 9 preset roles, 5 engines, and default project idempotently', () => {
+  it('seeds 9 preset roles, 6 engines, and default project idempotently', () => {
     const db = createDatabase(':memory:');
     seedDatabase(db, { defaultRepoPath: '/tmp/sample-repo' });
     seedDatabase(db, { defaultRepoPath: '/tmp/sample-repo' });
@@ -62,7 +62,7 @@ describe('CoveWorker Daemon Core', () => {
     const goalCount = (db.prepare('SELECT COUNT(*) as c FROM goals').get() as { c: number }).c;
 
     expect(roleCount).toBe(9);
-    expect(engineCount).toBe(5);
+    expect(engineCount).toBe(6);
     expect(projectCount).toBe(1);
     expect(goalCount).toBe(0);
     db.close();
@@ -230,7 +230,7 @@ describe('CoveWorker Daemon Core', () => {
     const db = createDatabase(':memory:');
     seedDatabase(db, { seedDemoData: true });
     const engines = await checkAllEngines(db);
-    expect(engines.length).toBe(5);
+    expect(engines.length).toBe(6);
     const mock = engines.find((e) => e.id === 'mock');
     expect(mock?.healthStatus).toBe('ok');
     db.close();

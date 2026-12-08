@@ -79,10 +79,10 @@ const STAGE_STEPS: { key: string; label: string; stageKey?: GoalStageKey }[] = [
 ];
 
 const COLLAB_STAGES: { key: GoalStageKey; label: string }[] = [
-  { key: 'plan', label: '规划 Genie' },
-  { key: 'develop', label: '开发 Genie' },
-  { key: 'test', label: '测试 Genie' },
-  { key: 'accept', label: '验收 Genie' },
+  { key: 'plan', label: '规划' },
+  { key: 'develop', label: '开发' },
+  { key: 'test', label: '测试' },
+  { key: 'accept', label: '审查' },
 ];
 
 function resolveStageGenie(

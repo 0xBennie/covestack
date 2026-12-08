@@ -1,5 +1,16 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronRight, Eye, Plus, Shield, Sparkles, Terminal, X } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  Plus,
+  Share2,
+  Shield,
+  SlidersHorizontal,
+  Terminal,
+  Users,
+  X,
+} from 'lucide-react';
 import type {
   CliInjectionPreview,
   EngineConfig,
@@ -18,6 +29,8 @@ export const RoleBadgeWall: React.FC = () => {
     roles,
     engines,
     activeRuns,
+    publishedAgents,
+    openShareModal,
     editingRole,
     setEditingRole,
     creatingRole,
@@ -29,140 +42,132 @@ export const RoleBadgeWall: React.FC = () => {
 
   const engineMap = new Map(engines.map((e) => [e.id, e]));
   const busyRoleIds = new Set(activeRuns.map((r) => r.roleId));
+  const publishedRoleIds = new Set(
+    publishedAgents.filter((a) => a.enabled).map((a) => a.roleId)
+  );
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      {/* Header */}
-      <header className="flex items-center justify-between border-b border-[var(--cw-border)] px-7 py-4">
-        <div className="flex items-baseline gap-2.5">
-          <h1 className="text-base font-semibold tracking-tight">Genies</h1>
-          <span className="text-xs text-[var(--cw-text-muted)]">{roles.length} 位</span>
-          <span className="hidden text-xs text-[var(--cw-text-faint)] sm:inline">
-            · 点击任意 Genie 工牌可实时调整底层 CLI、模型、权限护栏、Skills 与降级链
-          </span>
+      <header className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--cw-border)] px-8 py-4">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-baseline gap-2">
+            <h1 className="text-[15px] font-semibold tracking-tight text-[var(--cw-text)]">
+              Agents
+            </h1>
+            <span className="text-xs text-[var(--cw-text-faint)]">{roles.length} 个角色</span>
+          </div>
+          <p className="mt-0.5 truncate text-xs text-[var(--cw-text-muted)]">
+            配置各工程角色的默认 CLI 引擎（含 Claude Code / Codex / Antigravity）、工作树权限与团队共享
+          </p>
         </div>
-        <div className="flex items-center gap-2">
+
+        <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
           <button
+            type="button"
             onClick={() => setSetupWizardStep(2)}
-            className="flex items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-1.5 text-xs font-medium text-amber-300 shadow-xs transition hover:bg-amber-500/20"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
           >
-            <Sparkles className="h-3.5 w-3.5" />
-            智能打造 Genies
+            <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
+            <span>自动匹配引擎</span>
           </button>
           <button
+            type="button"
+            onClick={() => openShareModal({ tab: 'publish' })}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
+          >
+            <Users className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
+            <span>共享与成员凭证</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setCreatingRole(true)}
-            className="flex items-center gap-1.5 rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--cw-text)] shadow-xs transition hover:bg-[var(--cw-surface-hover)]"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cw-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cw-bg)] transition hover:opacity-90"
           >
             <Plus className="h-3.5 w-3.5" />
-            新建 Genie
+            <span>新建 Agent</span>
           </button>
         </div>
       </header>
 
-      {/* Hanging Lanyard Badge Wall */}
-      <div className="flex-1 overflow-y-auto px-7 pt-2 pb-10">
-        <div className="grid grid-cols-1 gap-x-5 gap-y-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+      <div className="flex-1 overflow-y-auto px-8 py-6">
+        <div className="mx-auto grid max-w-6xl grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
           {roles.map((role) => {
             const eng = engineMap.get(role.primaryEngineId);
             const isBusy = busyRoleIds.has(role.id);
+            const isShared = publishedRoleIds.has(role.id);
+
             return (
               <div
                 key={role.id}
                 onClick={() => setEditingRole(role)}
-                className="group relative flex cursor-pointer flex-col items-center pt-7"
+                className="cw-glass group flex cursor-pointer flex-col justify-between rounded-2xl p-4 transition hover:border-[var(--cw-border-strong)]"
               >
-                {/* Colored Lanyard Strap */}
-                <div
-                  className="absolute top-0 h-8 w-3.5 rounded-t-sm opacity-90 transition-all duration-300 group-hover:h-9"
-                  style={{
-                    background: `linear-gradient(180deg, ${role.accentColor}dd 0%, ${role.accentColor} 100%)`,
-                  }}
-                />
-                {/* Metallic Silver Clip */}
-                <div className="relative z-10 -mb-2.5 flex h-4 w-6 items-center justify-center rounded-sm border border-white/40 bg-gradient-to-b from-slate-200 to-slate-400 shadow-sm">
-                  <div className="h-1.5 w-3 rounded-xs bg-slate-700/70" />
+                <div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <MascotAvatar
+                        avatarKey={role.avatarKey}
+                        accentColor={role.accentColor}
+                        size={38}
+                        working={isBusy}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[14px] font-semibold tracking-tight text-[var(--cw-text)]">
+                            {role.name}
+                          </span>
+                          {role.isCoordinator && (
+                            <span className="rounded-md bg-[var(--cw-active-pill)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cw-active-pill-text)]">
+                              主控
+                            </span>
+                          )}
+                          {isBusy && (
+                            <span className="rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                              运行中
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 truncate text-[11.5px] text-[var(--cw-text-faint)]">
+                          @{role.slug} · {role.title}
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      title="发布或管理团队共享配额"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openShareModal({ tab: 'publish', roleId: role.id });
+                      }}
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                        isShared
+                          ? 'bg-[var(--cw-active-pill)] text-[var(--cw-text)]'
+                          : 'text-[var(--cw-text-faint)] opacity-0 group-hover:opacity-100 hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+                      }`}
+                    >
+                      <Share2 className="h-3 w-3" />
+                      <span>{isShared ? '已共享' : '共享'}</span>
+                    </button>
+                  </div>
+
+                  <p className="mt-3 line-clamp-2 min-h-[36px] text-[12px] leading-relaxed text-[var(--cw-text-muted)]">
+                    {role.description}
+                  </p>
                 </div>
 
-                {/* Employee ID Card */}
-                <div
-                  className="relative flex w-full flex-col overflow-hidden rounded-2xl border border-[var(--cw-border)] transition-all duration-300 group-hover:-translate-y-1.5 group-hover:rotate-[-0.5deg] group-hover:border-[var(--cw-border-strong)]"
-                  style={{
-                    background: 'var(--cw-badge-card)',
-                    boxShadow: 'var(--cw-badge-shadow), var(--cw-specular)',
-                  }}
-                >
-                  {/* Card punch slot */}
-                  <div className="mt-3 flex justify-center">
-                    <div className="h-1.5 w-9 rounded-full bg-[var(--cw-border-strong)]" />
-                  </div>
-
-                  {/* Plush Avatar Stage */}
-                  <div className="relative mx-4 mt-3 flex h-32 items-center justify-center overflow-hidden rounded-xl bg-gradient-to-b from-slate-500/10 to-slate-500/5 ring-1 ring-[var(--cw-border)]">
-                    <div
-                      aria-hidden
-                      className="pointer-events-none absolute h-24 w-24 rounded-full opacity-25 blur-2xl"
-                      style={{ backgroundColor: role.accentColor }}
-                    />
-                    {isBusy && (
-                      <span className="cw-orbital-ring absolute h-24 w-24 rounded-full border-2 border-emerald-400/70" />
+                <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-[var(--cw-border)] pt-2.5 text-[11px]">
+                  <span className="truncate font-mono text-[var(--cw-text-muted)]">
+                    {eng?.name || role.primaryEngineId} · {role.primaryModel}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5 text-[var(--cw-text-faint)]">
+                    <span>{role.permission === 'read_only' ? '只读' : '独立分支'}</span>
+                    {(role.skillNames?.length ?? 0) > 0 && (
+                      <>
+                        <span>·</span>
+                        <span>{role.skillNames.length} skills</span>
+                      </>
                     )}
-                    <MascotAvatar
-                      avatarKey={role.avatarKey}
-                      accentColor={role.accentColor}
-                      size={88}
-                      working={isBusy}
-                      interactive
-                    />
-                    {isBusy && (
-                      <span
-                        title="正在执行任务"
-                        className="absolute top-2 right-2 flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-medium text-emerald-400"
-                      >
-                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
-                        忙碌
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Name, Permission, Description */}
-                  <div className="px-4 pt-3.5 pb-3 text-center">
-                    <div className="flex items-center justify-center gap-1.5">
-                      <span className="text-[14.5px] font-semibold tracking-tight">
-                        {role.name}
-                      </span>
-                      {role.permission === 'read_only' && (
-                        <span className="rounded-md border border-[var(--cw-border-strong)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--cw-text-muted)]">
-                          只读
-                        </span>
-                      )}
-                      {role.isCoordinator && (
-                        <span className="rounded-md bg-blue-500/15 px-1.5 py-0.2 text-[10px] font-medium text-blue-400">
-                          总控
-                        </span>
-                      )}
-                      {(role.skillNames?.length ?? 0) > 0 && (
-                        <span className="rounded-md bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-400">
-                          {role.skillNames.length} skills
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1.5 line-clamp-2 min-h-[34px] text-left text-[11.5px] leading-relaxed text-[var(--cw-text-muted)]">
-                      {role.description}
-                    </p>
-                  </div>
-
-                  {/* Bottom Engine + Model + Effort Strip */}
-                  <div
-                    className="mx-3 mb-3 flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium"
-                    style={{
-                      backgroundColor: `${role.accentColor}1c`,
-                      color: 'var(--cw-text)',
-                      border: `1px solid ${role.accentColor}38`,
-                    }}
-                  >
-                    <span className="truncate">
-                      {role.primaryModel} ({role.primaryEffort}) · {eng?.name || role.primaryEngineId}
-                    </span>
                   </div>
                 </div>
               </div>
@@ -183,7 +188,7 @@ export const RoleBadgeWall: React.FC = () => {
             setEditingRole(null);
             setCreatingRole(false);
             await refreshRoles();
-            showToast('Genie 工牌配置已保存并立即生效');
+            showToast('Agent 配置已更新');
           }}
         />
       )}
@@ -199,15 +204,15 @@ interface RoleEditorModalProps {
 }
 
 const AVATAR_KEYS = [
-  { key: 'pmo', label: 'PMO 领带宝宝' },
-  { key: 'idea', label: '点子灯泡宝宝' },
-  { key: 'frontend', label: '贝雷帽设计师' },
-  { key: 'backend', label: '毛线帽工程师' },
-  { key: 'reviewer', label: '眼镜审查官' },
-  { key: 'tester', label: '护目镜测试员' },
-  { key: 'copywriter', label: '兔耳文案官' },
-  { key: 'researcher', label: '耳机调研员' },
-  { key: 'checker', label: '小熊核查员' },
+  { key: 'pmo', label: '总控罗盘' },
+  { key: 'idea', label: '方案透镜' },
+  { key: 'frontend', label: '界面网格' },
+  { key: 'backend', label: '终端服务' },
+  { key: 'reviewer', label: '差异审查' },
+  { key: 'tester', label: '验证校验' },
+  { key: 'copywriter', label: '文档排版' },
+  { key: 'researcher', label: '源码检索' },
+  { key: 'checker', label: '边界核查' },
 ];
 
 const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
@@ -221,13 +226,13 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
   const [name, setName] = useState(role?.name || '');
   const [slug, setSlug] = useState(role?.slug || '');
   const [title, setTitle] = useState(role?.title || '');
-  const [avatarKey, setAvatarKey] = useState(role?.avatarKey || 'researcher');
-  const [accentColor, setAccentColor] = useState(role?.accentColor || '#6366f1');
+  const [avatarKey, setAvatarKey] = useState(role?.avatarKey || 'backend');
+  const [accentColor, setAccentColor] = useState(role?.accentColor || '#334155');
   const [permission, setPermission] = useState<RolePermission>(role?.permission || 'read_only');
   const [description, setDescription] = useState(role?.description || '');
   const [systemPrompt, setSystemPrompt] = useState(role?.systemPrompt || '');
-  const [primaryEngineId, setPrimaryEngineId] = useState(role?.primaryEngineId || 'gemini');
-  const [primaryModel, setPrimaryModel] = useState(role?.primaryModel || 'gemini-4-neon-medium');
+  const [primaryEngineId, setPrimaryEngineId] = useState(role?.primaryEngineId || 'claude');
+  const [primaryModel, setPrimaryModel] = useState(role?.primaryModel || 'claude-sonnet-4-6');
   const [primaryEffort, setPrimaryEffort] = useState(role?.primaryEffort || 'medium');
   const [fallbackChain, setFallbackChain] = useState<FallbackTarget[]>(role?.fallbackChain || []);
   const [skillNames, setSkillNames] = useState<string[]>(role?.skillNames || []);
@@ -323,20 +328,25 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm">
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm"
+    >
       <form
         onSubmit={handleSubmit}
-        className="cw-glass flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl shadow-2xl"
+        className="cw-popover cw-modal-pop flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl"
       >
-        <div className="flex items-center justify-between border-b border-[var(--cw-border)] px-5 py-4">
+        <div className="flex items-center justify-between border-b border-[var(--cw-border)] px-6 py-4">
           <div className="flex items-center gap-3">
             <MascotAvatar avatarKey={avatarKey} accentColor={accentColor} size={36} />
             <div>
-              <h3 className="text-sm font-semibold">
-                {isNew ? '新建协作 Genie' : `编辑 Genie · ${role.name}`}
+              <h3 className="text-sm font-semibold text-[var(--cw-text)]">
+                {isNew ? '新建 Agent' : `编辑 Agent · ${role.name}`}
               </h3>
               <p className="text-[11px] text-[var(--cw-text-muted)]">
-                可独立配置主引擎、模型、权限边界、Skills 绑定与额度降级备胎
+                配置默认 CLI 引擎（如 Claude Code / Codex）、模型、工作树权限与降级链
               </p>
             </div>
           </div>
@@ -349,44 +359,44 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
           </button>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
+        <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4 text-xs">
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="mb-1 block text-[var(--cw-text-muted)]">Genie 名称</label>
+              <label className="mb-1 block text-[var(--cw-text-muted)]">Agent 名称</label>
               <input
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="例如：架构师"
-                className="w-full rounded-lg border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 outline-none focus:border-[var(--cw-accent)]"
+                placeholder="例如：架构工程"
+                className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 outline-none focus:border-[var(--cw-border-strong)]"
               />
             </div>
             {isNew ? (
               <div>
-                <label className="mb-1 block text-[var(--cw-text-muted)]">@调用英文标识 (slug)</label>
+                <label className="mb-1 block text-[var(--cw-text-muted)]">@调用标识 (slug)</label>
                 <input
                   required
                   value={slug}
                   onChange={(e) => setSlug(e.target.value)}
                   placeholder="architect"
-                  className="w-full rounded-lg border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 font-mono outline-none focus:border-[var(--cw-accent)]"
+                  className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
                 />
               </div>
             ) : (
               <div>
-                <label className="mb-1 block text-[var(--cw-text-muted)]">Genie 头衔</label>
+                <label className="mb-1 block text-[var(--cw-text-muted)]">职责副标题</label>
                 <input
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  className="w-full rounded-lg border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 outline-none focus:border-[var(--cw-accent)]"
+                  className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 outline-none focus:border-[var(--cw-border-strong)]"
                 />
               </div>
             )}
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-3 gap-3">
             <div>
-              <label className="mb-1 block text-[var(--cw-text-muted)]">工牌形象</label>
+              <label className="mb-1 block text-[var(--cw-text-muted)]">图标样式</label>
               <GlassSelect
                 className="w-full"
                 value={avatarKey}
@@ -399,29 +409,27 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
               />
             </div>
             <div>
-              <label className="mb-1 block text-[var(--cw-text-muted)]">工作区权限</label>
+              <label className="mb-1 block text-[var(--cw-text-muted)]">代码仓库权限</label>
               <GlassSelect
                 className="w-full"
                 value={permission}
                 onChange={(v) => setPermission(v as RolePermission)}
                 options={[
-                  { value: 'read_only', label: '只读（盲审 / 顾问）', dotColor: '#10b981' },
-                  { value: 'worktree_write', label: '隔离工作树可写', dotColor: '#3b82f6' },
-                  { value: 'full_write', label: '仓库可写', dotColor: '#f59e0b' },
+                  { value: 'read_only', label: '只读（审查 / 顾问）' },
+                  { value: 'worktree_write', label: '独立分支可写' },
+                  { value: 'full_write', label: '当前工作区可写' },
                 ]}
               />
             </div>
             <div>
-              <label className="mb-1 block text-[var(--cw-text-muted)]">挂绳主题色</label>
+              <label className="mb-1 block text-[var(--cw-text-muted)]">标识色</label>
               <ColorSwatchPicker value={accentColor} onChange={setAccentColor} />
             </div>
           </div>
 
-          {/* Primary Engine / Model / Reasoning Effort */}
-          <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/35 p-3.5">
-            <div className="mb-2.5 flex items-center gap-1.5 font-medium text-[var(--cw-text)]">
-              <Sparkles className="h-3.5 w-3.5 text-blue-400" />
-              首选 CLI 引擎、模型与思考强度
+          <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] p-3.5">
+            <div className="mb-2.5 font-medium text-[var(--cw-text)]">
+              首选 CLI 引擎、模型与推理档位
             </div>
             <div className="grid grid-cols-3 gap-2.5">
               <div>
@@ -431,21 +439,17 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
                   size="sm"
                   value={primaryEngineId}
                   onChange={handleEngineChange}
-                  options={engines.map((eng) => ({
-                    value: eng.id,
-                    label: eng.name,
-                    badge: eng.healthStatus,
-                    dotColor:
-                      eng.healthStatus === 'ok'
-                        ? '#10b981'
-                        : eng.healthStatus === 'broken'
-                          ? '#f43f5e'
-                          : '#64748b',
-                  }))}
+                  options={engines
+                    .filter((e) => e.id !== 'mock' || primaryEngineId === 'mock')
+                    .map((eng) => ({
+                      value: eng.id,
+                      label: eng.name,
+                      badge: eng.healthStatus === 'ok' ? '就绪' : undefined,
+                    }))}
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--cw-text-muted)]">模型选择</label>
+                <label className="mb-1 block text-[11px] text-[var(--cw-text-muted)]">模型</label>
                 <GlassSelect
                   className="w-full"
                   size="sm"
@@ -458,7 +462,9 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--cw-text-muted)]">思考强度 (Effort)</label>
+                <label className="mb-1 block text-[11px] text-[var(--cw-text-muted)]">
+                  推理强度
+                </label>
                 <GlassSelect
                   className="w-full"
                   size="sm"
@@ -473,24 +479,23 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
             </div>
           </div>
 
-          {/* Fallback Chain */}
-          <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/35 p-3.5">
+          <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] p-3.5">
             <div className="mb-2 flex items-center justify-between">
-              <span className="flex items-center gap-1.5 font-medium">
-                <Shield className="h-3.5 w-3.5 text-amber-400" />
-                额度不足 / 限流自动降级链
+              <span className="flex items-center gap-1.5 font-medium text-[var(--cw-text)]">
+                <Shield className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
+                限流与故障自动备选链
               </span>
               <button
                 type="button"
                 onClick={addFallback}
-                className="rounded-md border border-[var(--cw-border)] px-2 py-0.5 text-[11px] hover:bg-[var(--cw-surface-hover)]"
+                className="rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-2 py-0.5 text-[11px] hover:bg-[var(--cw-surface-hover)]"
               >
                 + 添加备选
               </button>
             </div>
             {fallbackChain.length === 0 ? (
               <p className="text-[11px] text-[var(--cw-text-faint)]">
-                暂无额外备选；触发限流时将兜底至可用引擎。
+                未配置额外备选链
               </p>
             ) : (
               <div className="space-y-2">
@@ -498,8 +503,8 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
                   const fbEng = engines.find((e) => e.id === fb.engineId);
                   return (
                     <div key={idx} className="flex items-center gap-2">
-                      <span className="w-6 text-center text-[11px] text-[var(--cw-text-faint)]">
-                        #{idx + 1}
+                      <span className="w-5 text-center font-mono text-[11px] text-[var(--cw-text-faint)]">
+                        {idx + 1}
                       </span>
                       <GlassSelect
                         className="min-w-0 flex-1"
@@ -518,11 +523,10 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
                         options={engines.map((eng) => ({
                           value: eng.id,
                           label: eng.name,
-                          dotColor: eng.healthStatus === 'ok' ? '#10b981' : '#64748b',
                         }))}
                       />
                       <GlassSelect
-                        className="w-36"
+                        className="w-40"
                         size="sm"
                         value={fb.model || fbEng?.defaultModel || 'default'}
                         onChange={(val) => {
@@ -554,7 +558,7 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
                         onClick={() =>
                           setFallbackChain(fallbackChain.filter((_, i) => i !== idx))
                         }
-                        className="rounded p-1 text-rose-400 hover:bg-rose-500/10"
+                        className="rounded-lg p-1 text-[var(--cw-text-faint)] hover:bg-rose-500/12 hover:text-rose-500"
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
@@ -566,40 +570,38 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
           </div>
 
           <div>
-            <label className="mb-1 block text-[var(--cw-text-muted)]">工牌简述（展示在卡片正面）</label>
+            <label className="mb-1 block text-[var(--cw-text-muted)]">职责简述</label>
             <input
               required
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              className="w-full rounded-lg border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 outline-none focus:border-[var(--cw-accent)]"
+              className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 outline-none focus:border-[var(--cw-border-strong)]"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-[var(--cw-text-muted)]">系统角色规范 (System Prompt)</label>
+            <label className="mb-1 block text-[var(--cw-text-muted)]">系统提示词 (System Prompt)</label>
             <textarea
               required
               rows={4}
               value={systemPrompt}
               onChange={(e) => setSystemPrompt(e.target.value)}
-              className="w-full rounded-lg border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 leading-relaxed outline-none focus:border-[var(--cw-accent)]"
+              className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 leading-relaxed outline-none focus:border-[var(--cw-border-strong)]"
             />
           </div>
 
-          {/* Skills Binding */}
-          <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] p-3">
+          <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] p-3.5">
             <div className="mb-2 flex items-center justify-between">
-              <span className="flex items-center gap-1.5 font-medium text-[var(--cw-text)]">
-                <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-                绑定 Skills（渐进式索引注入，{skillNames.length} 已选）
+              <span className="font-medium text-[var(--cw-text)]">
+                绑定 Skills ({skillNames.length} 已选)
               </span>
               <span className="text-[10.5px] text-[var(--cw-text-faint)]">
-                仅传名称与 SKILL.md 路径，省 Token
+                按需渐进加载 SKILL.md
               </span>
             </div>
             {skills.length === 0 ? (
               <p className="text-[11px] text-[var(--cw-text-faint)]">
-                暂未发现可用 CLI Skill；仍可在聊天中使用 /skill-name 触发。
+                暂无已扫描 Skill，仍可在会话中通过 /skill-name 调用
               </p>
             ) : (
               <div className="flex flex-wrap gap-1.5">
@@ -613,12 +615,11 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
                       title={sk.description}
                       className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] transition ${
                         selected
-                          ? 'border-amber-400/60 bg-amber-500/15 text-[var(--cw-text)]'
-                          : 'border-[var(--cw-border)] bg-[var(--cw-bg)]/40 text-[var(--cw-text-muted)] hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]'
+                          ? 'border-[var(--cw-text)] bg-[var(--cw-active-pill)] text-[var(--cw-text)]'
+                          : 'border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)] hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]'
                       }`}
                     >
                       <span>/{sk.name}</span>
-                      <span className="text-[9.5px] opacity-65">{sk.source}</span>
                     </button>
                   );
                 })}
@@ -626,17 +627,16 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
             )}
           </div>
 
-          {/* CLI Injection Preview Drawer */}
           {!isNew && (
             <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)]">
               <button
                 type="button"
                 onClick={() => void toggleInjectionPreview()}
-                className="flex w-full items-center justify-between px-3 py-2.5 text-left font-medium text-[var(--cw-text)] hover:bg-[var(--cw-surface-hover)]"
+                className="flex w-full items-center justify-between px-3.5 py-2.5 text-left font-medium text-[var(--cw-text)] hover:bg-[var(--cw-surface-hover)]"
               >
                 <span className="flex items-center gap-1.5">
-                  <Eye className="h-3.5 w-3.5 text-blue-400" />
-                  CLI 注入预览（权限参数 + 协作规范 + 渐进式 Skills）
+                  <Eye className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
+                  查看 CLI 实际启动参数与注入预览
                 </span>
                 {previewOpen ? (
                   <ChevronDown className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
@@ -645,41 +645,33 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
                 )}
               </button>
               {previewOpen && (
-                <div className="space-y-2.5 border-t border-[var(--cw-border)] px-3 py-3 text-[11px]">
+                <div className="space-y-2.5 border-t border-[var(--cw-border)] px-3.5 py-3 text-[11px]">
                   {previewLoading || !injectionPreview ? (
-                    <div className="text-[var(--cw-text-faint)]">生成预览中...</div>
+                    <div className="text-[var(--cw-text-faint)]">正在生成预览…</div>
                   ) : (
                     <>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[var(--cw-text-muted)]">权限标志：</span>
+                        <span className="text-[var(--cw-text-muted)]">权限参数：</span>
                         {injectionPreview.permissionFlags.map((flag, i) => (
                           <span
                             key={i}
-                            className="rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-blue-400"
+                            className="rounded border border-[var(--cw-border)] bg-[var(--cw-card-soft)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--cw-text)]"
                           >
                             {flag}
                           </span>
                         ))}
                       </div>
                       <div className="text-[var(--cw-text-muted)]">
-                        <span className="font-medium text-[var(--cw-text)]">Worktree 隔离：</span>
+                        <span className="font-medium text-[var(--cw-text)]">工作树隔离：</span>
                         {injectionPreview.worktreePolicy}
                       </div>
                       <div>
                         <div className="mb-1 flex items-center gap-1 text-[var(--cw-text-muted)]">
                           <Terminal className="h-3 w-3" />
-                          <span>实际 CLI 启动命令结构：</span>
+                          <span>CLI 启动命令：</span>
                         </div>
-                        <pre className="overflow-x-auto rounded-lg border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 p-2 font-mono text-[10.5px] whitespace-pre-wrap text-[var(--cw-text)]">
+                        <pre className="overflow-x-auto rounded-lg border border-[var(--cw-border)] bg-[var(--cw-code-bg)] p-2.5 font-mono text-[10.5px] whitespace-pre-wrap text-[var(--cw-text)]">
                           {injectionPreview.cliCommandPreview}
-                        </pre>
-                      </div>
-                      <div>
-                        <div className="mb-1 text-[var(--cw-text-muted)]">
-                          合成后注入的 System Prompt（含第一性原理护栏与 Skills 索引）：
-                        </div>
-                        <pre className="max-h-44 overflow-auto rounded-lg border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 p-2 font-mono text-[10.5px] whitespace-pre-wrap text-[var(--cw-text)]">
-                          {injectionPreview.effectiveSystemPrompt}
                         </pre>
                       </div>
                     </>
@@ -690,20 +682,20 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
           )}
         </div>
 
-        <div className="flex justify-end gap-2 border-t border-[var(--cw-border)] px-5 py-3">
+        <div className="flex justify-end gap-2 border-t border-[var(--cw-border)] px-6 py-3.5">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg px-3 py-1.5 text-xs text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+            className="rounded-lg px-3.5 py-1.5 text-xs text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
           >
             取消
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+            className="rounded-lg bg-[var(--cw-text)] px-4 py-1.5 text-xs font-medium text-[var(--cw-bg)] hover:opacity-90 disabled:opacity-50"
           >
-            {saving ? '保存中...' : '保存配置'}
+            {saving ? '保存中…' : '保存配置'}
           </button>
         </div>
       </form>

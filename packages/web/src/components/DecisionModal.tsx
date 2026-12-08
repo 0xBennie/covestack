@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Eye, GitCompare, RotateCcw, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Eye, FileCode2, GitBranch, GitCompare, RotateCcw, X } from 'lucide-react';
 import type { Decision } from '@coveworker/shared';
 import { api } from '../lib/api';
+import { decisionSummary, mergeRequest } from '../lib/decisionSummary';
 import { useCoveStore } from '../store/useCoveStore';
 
 const RISK_LABELS: Record<Decision['riskType'], { label: string; color: string }> = {
@@ -31,6 +32,7 @@ export const DecisionModal: React.FC = () => {
   const d = activeDecisionModal;
   const risk = RISK_LABELS[d.riskType] || RISK_LABELS.normal;
   const chosenOption = selectedOptionId || d.recommendation || d.options[0]?.id;
+  const parsedMerge = mergeRequest(d.summary);
 
   const handleResolve = async (status: 'approved' | 'rejected' | 'revised') => {
     setSubmitting(true);
@@ -140,9 +142,46 @@ export const DecisionModal: React.FC = () => {
         <div className="flex-1 overflow-y-auto px-6 py-5 text-xs">
           {viewMode === 'summary' && (
             <div className="space-y-4">
-              <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/40 p-4 leading-relaxed text-[var(--cw-text)]">
-                {d.summary}
-              </div>
+              {parsedMerge ? (
+                <div className="cw-soft-card space-y-3 border border-[var(--cw-border)] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[12.5px] font-semibold text-[var(--cw-text)]">
+                      发起人：{parsedMerge.initiator}
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[11px] text-emerald-500">
+                      <GitBranch className="h-3 w-3" />
+                      <span>{parsedMerge.branch}</span>
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--cw-text-muted)]">
+                    <span className="font-mono">
+                      基线 {parsedMerge.baseCommitSha ? parsedMerge.baseCommitSha.slice(0, 7) : '未知'}
+                    </span>
+                    <span>→</span>
+                    <span className="font-mono text-[var(--cw-text)]">
+                      最新 {parsedMerge.headCommitSha ? parsedMerge.headCommitSha.slice(0, 7) : '未知'}
+                    </span>
+                    <span>· 共 {parsedMerge.filesChanged.length} 个变更文件</span>
+                  </div>
+                  {parsedMerge.filesChanged.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {parsedMerge.filesChanged.map((fp) => (
+                        <span
+                          key={fp}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--cw-surface)] px-2 py-1 font-mono text-[10.5px] text-[var(--cw-text)] ring-1 ring-[var(--cw-border)]"
+                        >
+                          <FileCode2 className="h-3 w-3 text-blue-400" />
+                          <span>{fp}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="whitespace-pre-wrap rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/40 p-4 leading-relaxed text-[var(--cw-text)]">
+                  {decisionSummary(d.summary)}
+                </div>
+              )}
 
               <div className="space-y-2">
                 <div className="text-[11px] font-medium text-[var(--cw-text-muted)]">

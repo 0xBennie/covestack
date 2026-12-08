@@ -1,3 +1,9 @@
+import { Access,isAllowedControlOrigin,isAllowedControlRequest,loopback,unauthorized } from './access.js';
+import { mountCollaboration } from './collaboration.js';
+import { CollaborationStore } from '../db/collaboration.js';
+import { PublishedRuns } from '../orchestrator/published-runs.js';
+import { readTools } from '../mcp/scope.js';
+import type { ActorIdentity } from '@coveworker/shared';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -8,7 +14,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import cors from 'cors';
 import express, { type Request, type Response } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
-import { isAllowedLocalRequest, isAllowedOrigin, localAccessGuard } from './local-access.js';
+import { isAllowedOrigin } from './local-access.js';
 import {
   AnswerQuestionCardSchema,
   ChatRequestSchema,
@@ -186,32 +192,52 @@ export function createDaemonRuntime(options: {
 
   // Clean up any orphaned running states left behind if a previous Daemon terminated mid-run
   const startupNow = Date.now();
-  db.prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE status = 'running'`).run(
+  db.prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE status IN ('running','stalled') AND exec_node_id IS NULL AND NOT EXISTS (SELECT 1 FROM task_runs r JOIN exec_nodes n ON n.id=r.worker_node_id WHERE r.session_id=sessions.id AND r.status IN ('running','stalled','queued'))`).run(
     startupNow
   );
   db.prepare(
-    `UPDATE task_runs SET status = 'cancelled', finished_at = ?, error = COALESCE(error, 'Daemon restarted') WHERE status IN ('running', 'queued', 'stalled')`
+    `UPDATE task_runs SET status = 'cancelled', finished_at = ?, error = COALESCE(error, 'Daemon restarted') WHERE status IN ('running', 'queued', 'stalled') AND worker_node_id='local-main' AND NOT EXISTS (SELECT 1 FROM exec_nodes n WHERE n.id=task_runs.worker_node_id) AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=task_runs.session_id AND s.exec_node_id IS NOT NULL)`
   ).run(startupNow);
   db.prepare(
-    `UPDATE goals SET active_run_id = NULL, runtime_health = 'idle', updated_at = ? WHERE active_run_id IS NOT NULL OR runtime_health != 'idle'`
+    `UPDATE goals SET active_run_id = NULL, runtime_health = 'idle', updated_at = ? WHERE (active_run_id IS NOT NULL OR runtime_health != 'idle') AND NOT EXISTS (SELECT 1 FROM task_runs r JOIN exec_nodes n ON r.worker_node_id=n.id WHERE r.goal_id=goals.id AND r.status IN ('running','queued','stalled'))`
   ).run(startupNow);
 
+  const access=new Access(db,options.paths.dataDir);
+  const store=new CollaborationStore(db);
   const app = express();
-  app.use(localAccessGuard);
-  app.use(cors({ origin: (origin, callback) => callback(null, isAllowedOrigin(origin)) }));
+  app.use((req, res, next) => {
+    if (isAllowedControlRequest(req)) {
+      next();
+    } else {
+      res.status(403).json({ error: 'CoveStack daemon only accepts requests from local clients' });
+    }
+  });
+  app.use(cors({ origin: (origin, callback) => callback(null, isAllowedControlOrigin(origin)) }));
   app.use(express.json({ limit: '25mb' }));
 
   const server = http.createServer(app);
+  const actors=new WeakMap<WebSocket,ActorIdentity>();
+  const upgrades=new WeakMap<http.IncomingMessage,ActorIdentity>();
   const wss = new WebSocketServer({
     server,
     path: '/ws',
-    verifyClient: (info: { req: http.IncomingMessage }) => isAllowedLocalRequest(info.req),
+    verifyClient: ({req},done) => {
+      if(!isAllowedControlRequest(req)) return done(false,403);
+      const actor=access.actor(req,true);
+      if(!actor) return done(false,401,undefined,{'Content-Type':'application/json'});
+      upgrades.set(req,actor);done(true);
+    },
   });
 
+  wss.on('connection',(ws,req)=>{
+    const actor=upgrades.get(req);
+    if(!actor) return ws.terminate();
+    actors.set(ws,actor);
+  });
   const broadcast = (event: ServerWsEvent) => {
     const raw = JSON.stringify(event);
     for (const client of wss.clients) {
-      if (client.readyState === WebSocket.OPEN) {
+      if (client.readyState === WebSocket.OPEN && actors.has(client) && access.event(actors.get(client)!,event)) {
         client.send(raw);
       }
     }
@@ -252,6 +278,15 @@ export function createDaemonRuntime(options: {
       void remoteChannels.notifyDecision(decision);
     }
   );
+
+  const publishedRuns=new PublishedRuns(store,workerRegistry,pmo.runTokens,broadcast,()=>{
+    const address=server.address(); return address && typeof address==='object'?address.port:options.paths.port;
+  });
+  for(const n of store.nodes()) publishedRuns.worker(n.id);
+  publishedRuns.reconcileActiveRuns();
+  mountCollaboration(app,access,publishedRuns,pmo,id=>{
+    for(const client of wss.clients) if(actors.get(client)?.id===id) client.terminate();
+  }, decision=>void remoteChannels.notifyDecision(decision));
 
   // Health
   app.get('/api/health', (_req, res) => {
@@ -341,6 +376,7 @@ export function createDaemonRuntime(options: {
       now
     );
 
+    publishedRuns.worker('local-'+id);
     const sessId = `sess-pmo-${id}`;
     db.prepare(
       `INSERT INTO sessions (id, project_id, title, mode, pmo_role, role_id, status, created_at, updated_at)
@@ -2107,6 +2143,28 @@ export function createDaemonRuntime(options: {
   });
 
   app.all('/mcp', async (req, res) => {
+    const raw=req.query.mcpToken ?? (req.headers.authorization===undefined ? undefined : /^Bearer (cove_run_\S+)$/.exec(req.headers.authorization)?.[1] || '');
+    const scope=typeof raw==='string'?pmo.runTokens.active.get(raw):undefined;
+    if(raw!==undefined ? !scope : (!loopback(req) || process.env.COVE_STRICT_MCP_AUTH==='1'))
+      return res.status(401).json({error:unauthorized});
+    const allowedTools=scope && (scope.permission==='read_only'||scope.published) ? readTools:undefined;
+    if(scope) {
+      const forbidden=()=>res.status(403).json({jsonrpc:'2.0',id:req.body?.id??null,error:{code:-32003,message:'Outside run scope'}});
+      if(Array.isArray(req.body)) return forbidden();
+      const args=req.body?.params?.arguments || {};
+      const tool=req.body?.params?.name;
+      for(const value of [req.query.projectId,req.headers['x-cove-project-id'],args.projectId])
+        if(value!==undefined && value!==scope.projectId) return forbidden();
+      for(const value of [req.query.sessionId,req.headers['x-cove-session-id'],args.sessionId,args.parentSessionId])
+        if(value!==undefined && value!==scope.sessionId) return forbidden();
+      if(args.goalId && args.goalId!==scope.goalId || args.linkedGoalId && args.linkedGoalId!==scope.goalId) return forbidden();
+      if(req.body?.method==='tools/call' && allowedTools && !allowedTools.has(tool)) return forbidden();
+      if(args.artifactId && !store.row('SELECT 1 FROM tool_artifacts a JOIN task_runs r ON a.run_id=r.id WHERE a.id=? AND r.session_id=?',
+        String(args.artifactId).replace(/^#/,''),scope.sessionId)) return forbidden();
+      if(args.childSessionId && !store.row('SELECT 1 FROM sessions WHERE id=? AND parent_session_id=? AND project_id=?',args.childSessionId,scope.sessionId,scope.projectId)) return forbidden();
+      if(args.loopId && !store.row('SELECT 1 FROM loop_jobs WHERE id=? AND session_id=?',args.loopId,scope.sessionId)) return forbidden();
+      if(args.ideaId && !store.row('SELECT 1 FROM ideas WHERE id=? AND project_id=?',args.ideaId,scope.projectId)) return forbidden();
+    }
     if (req.method !== 'POST') {
       res.status(405).json({
         jsonrpc: '2.0',
@@ -2120,16 +2178,17 @@ export function createDaemonRuntime(options: {
     const rawDepth = Number(req.query.spawnDepth || req.headers['x-cove-spawn-depth'] || '0');
     const mcpServer = createCoveMcpServer({
       daemonUrl: `http://127.0.0.1:${activePort}`,
-      defaultProjectId:
+      allowedTools, internalKey:access.ownerKey, memberId:scope?.memberId || undefined,
+      defaultProjectId:scope?.projectId ||
         (typeof req.query.projectId === 'string' && req.query.projectId) ||
         (typeof req.headers['x-cove-project-id'] === 'string' ? req.headers['x-cove-project-id'] : undefined),
-      defaultSessionId:
+      defaultSessionId:scope?.sessionId ||
         (typeof req.query.sessionId === 'string' && req.query.sessionId) ||
         (typeof req.headers['x-cove-session-id'] === 'string' ? req.headers['x-cove-session-id'] : undefined),
-      defaultGoalId:
+      defaultGoalId:scope ? scope.goalId || undefined :
         (typeof req.query.goalId === 'string' && req.query.goalId) ||
         (typeof req.headers['x-cove-goal-id'] === 'string' ? req.headers['x-cove-goal-id'] : undefined),
-      spawnDepth: Number.isFinite(rawDepth) ? rawDepth : 0,
+      spawnDepth: scope ? scope.spawnDepth || 0 : Number.isFinite(rawDepth) ? rawDepth : 0,
     });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -2190,6 +2249,8 @@ export function createDaemonRuntime(options: {
       heartbeatWatchdog.stop();
       remoteChannels.stop();
       loopScheduler.stop();
+      await publishedRuns.close();
+      for(const client of wss.clients) client.terminate();
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
       db.close();

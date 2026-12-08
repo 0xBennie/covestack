@@ -8,6 +8,10 @@ import type {
 } from '@coveworker/shared';
 
 export interface WorkerTaskSpec {
+  baseCommitSha?: string;
+  treeId?: string;
+  persistentTree?: boolean;
+  localTreePath?: string;
   runId: string;
   sessionId: string;
   projectId: string;
@@ -38,6 +42,7 @@ export interface WorkerTaskHooks {
 }
 
 export interface WorkerTaskResult {
+  headCommitSha?: string;
   finalText: string;
   handoffSummary: string;
   inputTokens: number;
