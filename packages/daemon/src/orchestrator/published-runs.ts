@@ -6,6 +6,7 @@ import type {RunTokens} from '../mcp/scope.js';
 import type {WorkerTaskResult,WorkerTaskHooks} from '../workers/types.js';
 import {RemoteRunFailed,SshWorkerNode} from '../workers/ssh-worker.js';
 import type {WorkerRegistry} from '../workers/registry.js';
+import {resolveApiConnection} from '../adapters/api-engine.js';
 
 interface Submission {
   content:string; title?:string; publishedAgentId?:string; execNodeId?:string;
@@ -148,6 +149,13 @@ export class PublishedRuns {
     if(explicit && (!agent.nodeIds.includes(explicit) || (!ctx.handoff && existing?.execNodeId && explicit!==existing.execNodeId)))
       throw new RequestError(403,'Execution node access denied');
     const engine=mapEngineRow(s.row('SELECT * FROM engines WHERE id=?',agent.engineId)!);
+    if (engine.type==='api') {
+      const conn=resolveApiConnection(engine);
+      if (!conn.baseUrl || (!conn.apiKey && !conn.isLocalEndpoint)) {
+        throw new RequestError(503,`直连 API 引擎「${engine.name}」尚未配置有效的 Base URL 或 API Key`,'engine_unavailable');
+      }
+      engine.envVars={...(engine.envVars || {}),COVE_API_FORMAT:conn.apiFormat,COVE_API_BASE_URL:conn.baseUrl,COVE_API_KEY:conn.apiKey};
+    }
     let localSnapshot:PatchSnapshot|undefined;
     let pinnedLocalBase:string|undefined;
     if(actor.kind==='owner' && input.syncLocalChanges && !existing) {
@@ -164,7 +172,7 @@ export class PublishedRuns {
     let failure=new RequestError(503,'No granted node available','engine_unavailable');
     for(const id of candidates) {
       const worker=this.worker(id);
-      const probe=await worker.probeNode({[engine.type]:engine.type==='mock'?[]:[engine.binaryPath,engine.type==='gemini'?'agy':engine.type]});
+      const probe=await worker.probeNode({[engine.type]:engine.type==='mock'||engine.type==='api'?[]:[engine.binaryPath,engine.type==='gemini'?'agy':engine.type]});
       s.saveProbe(id,probe);
       if(!probe.ok || !worker.supportsEngine(engine.type)) {
         failure=new RequestError(503,probe.ok?'Unsupported engine':probe.message,probe.ok?'engine_unavailable':probe.category); continue;

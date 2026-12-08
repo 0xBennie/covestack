@@ -29,7 +29,7 @@ export class SshWorkerNode implements WorkerNode {
   get local() {
     return this.node.kind === 'local' || this.node.sshHost === 'local' || process.env.COVE_SSH_LOOPBACK_PYTHON === '1';
   }
-  supportsEngine(t: EngineType) { return ['claude', 'codex', 'gemini', 'mock'].includes(t); }
+  supportsEngine(t: EngineType) { return ['claude', 'codex', 'gemini', 'api', 'mock'].includes(t); }
   getInfo(): WorkerNodeInfo {
     return { id: this.id, name: this.name, kind: this.node.kind === 'local' ? 'local' : 'remote',
       status: this.active ? 'busy' : this.node.status === 'offline' ? 'offline' : 'online',

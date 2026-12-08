@@ -57,7 +57,7 @@ def probe(repo, engines):
     for kind, names in engines.items():
         names = list(dict.fromkeys([*names, *BUNDLE_BINARIES.get(kind, [])]))
         binary = next((shutil.which(n) for n in names if shutil.which(n)), None)
-        available = bool(binary) or kind == "mock"
+        available = bool(binary) or kind in ("mock", "api")
         signed = available
         version = None
         if binary:
@@ -284,6 +284,226 @@ def patch_data(tree, spec, op):
                                       and os.fsencode(f["path"]) not in untracked])
 
 
+API_WORKER_SOURCE = r'''import json, os, re, subprocess, sys, urllib.error, urllib.request, uuid
+from pathlib import Path
+
+spec = json.loads(Path(sys.argv[1]).read_text())
+try:
+    os.unlink(sys.argv[1])
+except OSError:
+    pass
+
+root = Path(spec["cwd"]).resolve()
+env_vars = spec["engine"].get("envVars") or {}
+base_url = (env_vars.get("COVE_API_BASE_URL") or spec["engine"].get("binaryPath") or "").strip().rstrip("/")
+fmt = (env_vars.get("COVE_API_FORMAT") or ("anthropic" if "anthropic.com" in base_url else "openai")).lower()
+api_key = (env_vars.get("COVE_API_KEY") or "").strip()
+if not api_key and env_vars.get("COVE_API_KEY_ENV"):
+    api_key = os.environ.get(env_vars["COVE_API_KEY_ENV"], "").strip()
+model = spec.get("model") if spec.get("model") not in (None, "", "default") else spec["engine"].get("defaultModel", "default")
+readonly = spec.get("permission") == "read_only"
+resume = spec.get("resumeSessionId") or ""
+sess_id = resume if resume.startswith("cove-api-") else f"cove-api-{uuid.uuid4()}"
+
+def emit(**obj):
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+emit(type="session_id", sessionId=sess_id)
+
+hist_dir = Path.home() / ".coveworker-api-sessions"
+hist_file = hist_dir / f"{re.sub(r'[^a-zA-Z0-9_-]', '', sess_id)}.json"
+history = []
+if resume.startswith("cove-api-") and hist_file.is_file():
+    try:
+        saved = json.loads(hist_file.read_text())
+        if saved.get("apiFormat") == fmt and isinstance(saved.get("messages"), list):
+            history = saved["messages"][-24:]
+    except Exception:
+        history = []
+
+def save_hist(msgs):
+    try:
+        hist_dir.mkdir(parents=True, exist_ok=True)
+        hist_file.write_text(json.dumps({"apiFormat": fmt, "messages": msgs[-30:]}, ensure_ascii=False))
+        os.chmod(hist_file, 0o600)
+    except OSError:
+        pass
+
+def safe_path(rel):
+    p = (root / (rel or ".")).resolve()
+    if p != root and root not in p.parents:
+        raise ValueError(f"Path escapes workspace: {rel}")
+    return p
+
+IGNORED = {".git", "node_modules", "dist", ".next", "target", "__pycache__"}
+
+TOOLS = [
+    {"name": "list_files", "description": "List files inside workspace.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "maxDepth": {"type": "integer"}}}},
+    {"name": "read_file", "description": "Read text file inside workspace.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "startLine": {"type": "integer"}, "endLine": {"type": "integer"}}, "required": ["path"]}},
+    {"name": "search_files", "description": "Search regex pattern in workspace files.",
+     "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}}, "required": ["pattern"]}},
+]
+if not readonly:
+    TOOLS += [
+        {"name": "write_file", "description": "Create or overwrite file inside workspace.",
+         "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
+        {"name": "edit_file", "description": "Replace exact text in existing file.",
+         "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "oldText": {"type": "string"}, "newText": {"type": "string"}}, "required": ["path", "oldText", "newText"]}},
+        {"name": "run_command", "description": "Run shell command in workspace.",
+         "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
+    ]
+
+def run_tool(name, args):
+    try:
+        if name == "list_files":
+            target = safe_path(args.get("path", "."))
+            max_d = max(1, min(4, int(args.get("maxDepth") or 2)))
+            out = []
+            def walk(d, depth):
+                if depth > max_d or len(out) >= 300: return
+                for child in sorted(d.iterdir(), key=lambda x: x.name):
+                    if child.name in IGNORED: continue
+                    rel = str(child.relative_to(root))
+                    if child.is_dir():
+                        out.append(rel + "/")
+                        walk(child, depth + 1)
+                    else:
+                        out.append(rel)
+            if target.is_dir(): walk(target, 1)
+            return "\n".join(out) if out else "(empty)"
+        if name == "read_file":
+            target = safe_path(args.get("path", ""))
+            if not target.is_file(): return f"Error: File not found: {args.get('path')}"
+            lines = target.read_text(errors="replace").splitlines()
+            s = max(1, int(args.get("startLine") or 1))
+            e = min(len(lines), int(args.get("endLine") or len(lines)))
+            txt = "\n".join(f"{s+i}: {ln}" for i, ln in enumerate(lines[s-1:e]))
+            return txt[:32000]
+        if name == "search_files":
+            target = safe_path(args.get("path", "."))
+            pat = re.compile(str(args.get("pattern") or ""), re.I)
+            hits = []
+            files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file() and not any(part in IGNORED for part in p.relative_to(root).parts)]
+            for fp in files:
+                if len(hits) >= 120 or fp.stat().st_size > 512000: continue
+                for idx, ln in enumerate(fp.read_text(errors="replace").splitlines(), 1):
+                    if pat.search(ln):
+                        hits.append(f"{fp.relative_to(root)}:{idx}: {ln[:200]}")
+                        if len(hits) >= 120: break
+            return "\n".join(hits) if hits else "No matches found."
+        if readonly:
+            return f"Error: Tool {name} disabled in read_only mode."
+        if name == "write_file":
+            target = safe_path(args.get("path", ""))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            content = str(args.get("content") or "")
+            target.write_text(content)
+            return f"Wrote {len(content)} chars to {target.relative_to(root)}"
+        if name == "edit_file":
+            target = safe_path(args.get("path", ""))
+            if not target.is_file(): return f"Error: File not found: {args.get('path')}"
+            cur = target.read_text()
+            old_t, new_t = str(args.get("oldText") or ""), str(args.get("newText") or "")
+            if not old_t or old_t not in cur: return "Error: oldText not found verbatim."
+            target.write_text(cur.replace(old_t, new_t, 1))
+            return f"Updated {target.relative_to(root)}"
+        if name == "run_command":
+            proc = subprocess.run(str(args.get("command") or ""), shell=True, cwd=str(root),
+                                  capture_output=True, text=True, timeout=30)
+            combined = "\n".join(x for x in [proc.stdout.strip(), f"[stderr]\n{proc.stderr.strip()}" if proc.stderr.strip() else "", f"[exit {proc.returncode}]"] if x)
+            return combined[:16000]
+    except Exception as exc:
+        return f"Error: {exc}"
+    return f"Error: Unknown tool {name}"
+
+sys_prompt = "\n\n".join([
+    spec.get("systemPrompt") or "You are a senior software engineering agent working inside a repository.",
+    f"Workspace root: {root}",
+    "READ-ONLY mode: inspect code and provide engineering analysis." if readonly else "Use tools to inspect, edit, write files, and verify changes inside this workspace.",
+])
+
+def post_json(url, headers, payload):
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", "replace")[:320]
+        if err.code == 429 or re.search(r"rate.?limit|quota|overloaded", body, re.I):
+            emit(type="rate_limit", message=body, cooldownMs=300000)
+        raise RuntimeError(f"API HTTP {err.code}: {body}")
+
+if fmt == "anthropic":
+    url = base_url if base_url.endswith("/messages") else (f"{base_url}/messages" if base_url.endswith("/v1") else f"{base_url}/v1/messages")
+    headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01", "User-Agent": "CoveStack/1.0"}
+    if api_key:
+        headers["x-api-key"] = api_key
+        headers["Authorization"] = f"Bearer {api_key}"
+    msgs = [*history, {"role": "user", "content": spec["prompt"]}]
+    ant_tools = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in TOOLS]
+    for _ in range(20):
+        data = post_json(url, headers, {"model": model, "max_tokens": 8192, "system": sys_prompt, "tools": ant_tools, "messages": msgs})
+        u = data.get("usage") or {}
+        if u:
+            emit(type="usage", inputTokens=int(u.get("input_tokens") or 0)+int(u.get("cache_creation_input_tokens") or 0), outputTokens=int(u.get("output_tokens") or 0))
+        blocks = data.get("content") or []
+        msgs.append({"role": "assistant", "content": blocks})
+        calls = []
+        for b in blocks:
+            if b.get("type") == "thinking" and b.get("thinking"):
+                emit(type="trace_step", kind="thinking", label="思考过程", detail=b["thinking"][:400])
+            elif b.get("type") == "text" and b.get("text"):
+                emit(type="text_delta", delta=b["text"])
+            elif b.get("type") == "tool_use":
+                calls.append(b)
+        if not calls:
+            save_hist(msgs)
+            break
+        results = []
+        for c in calls:
+            inp = c.get("input") or {}
+            emit(type="trace_step", kind="tool", label=c["name"], detail=str(inp.get("path") or inp.get("command") or inp.get("pattern") or "")[:140])
+            out = run_tool(c["name"], inp)
+            emit(type="tool_output", toolName=c["name"], rawOutput=out)
+            results.append({"type": "tool_result", "tool_use_id": c["id"], "content": out})
+        msgs.append({"role": "user", "content": results})
+else:
+    url = base_url if base_url.endswith("/chat/completions") else (f"{base_url}/chat/completions" if re.search(r"/v\d+(?:beta)?(?:/openai)?$", base_url, re.I) else f"{base_url}/v1/chat/completions")
+    headers = {"Content-Type": "application/json", "User-Agent": "CoveStack/1.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    msgs = [{"role": "system", "content": sys_prompt}, *[m for m in history if m.get("role") != "system"], {"role": "user", "content": spec["prompt"]}]
+    oa_tools = [{"type": "function", "function": t} for t in TOOLS]
+    for _ in range(20):
+        data = post_json(url, headers, {"model": model, "messages": msgs, "tools": oa_tools})
+        u = data.get("usage") or {}
+        if u:
+            emit(type="usage", inputTokens=int(u.get("prompt_tokens") or 0), outputTokens=int(u.get("completion_tokens") or 0))
+        msg = (data.get("choices") or [{}])[0].get("message") or {}
+        if msg.get("reasoning_content"):
+            emit(type="trace_step", kind="thinking", label="思考过程", detail=str(msg["reasoning_content"])[:400])
+        if msg.get("content"):
+            emit(type="text_delta", delta=msg["content"])
+        calls = msg.get("tool_calls") or []
+        msgs.append({"role": "assistant", "content": msg.get("content"), **({"tool_calls": calls} if calls else {})})
+        if not calls:
+            save_hist([m for m in msgs if m.get("role") != "system"])
+            break
+        for c in calls:
+            fn = c.get("function") or {}
+            try:
+                inp = json.loads(fn.get("arguments") or "{}")
+            except ValueError:
+                inp = {}
+            emit(type="trace_step", kind="tool", label=fn.get("name", "tool"), detail=str(inp.get("path") or inp.get("command") or inp.get("pattern") or "")[:140])
+            out = run_tool(fn.get("name", ""), inp)
+            emit(type="tool_output", toolName=fn.get("name", "tool"), rawOutput=out)
+            msgs.append({"role": "tool", "tool_call_id": c.get("id", ""), "content": out})
+'''
+
+
 def command(tree, s, folder=None):
     engine = s["engine"]
     kind = engine["type"]
@@ -293,6 +513,14 @@ def command(tree, s, folder=None):
     readonly = s["permission"] == "read_only"
     if kind == "mock":
         return [sys.executable, "-uc", "import json,sys; print(json.dumps({'type':'text_delta','delta':sys.argv[1]})); print(json.dumps({'type':'usage','inputTokens':1,'outputTokens':1}))", s["prompt"]]
+    if kind == "api":
+        work_folder = folder or Path(tempfile.mkdtemp(prefix="cove-api-"))
+        script_file = work_folder / "api_worker.py"
+        spec_file = work_folder / "api_spec.json"
+        script_file.write_text(API_WORKER_SOURCE)
+        spec_file.write_text(json.dumps(dict(s, cwd=str(tree)), ensure_ascii=False))
+        os.chmod(spec_file, 0o600)
+        return [sys.executable, "-u", str(script_file), str(spec_file)]
     if kind == "claude":
         args = [binary, "-p", s["prompt"], "--output-format", "stream-json",
                 "--verbose", "--include-partial-messages"]

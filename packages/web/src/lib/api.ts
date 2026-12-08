@@ -647,12 +647,35 @@ export const api = {
 
   getEngines: () => request<EngineConfig[]>('/api/engines'),
   checkEngines: () => request<EngineConfig[]>('/api/engines/check', { method: 'POST' }),
+  probeApiEngine: (body: {
+    apiFormat: 'anthropic' | 'openai';
+    baseUrl: string;
+    apiKey?: string;
+    apiKeyEnv?: string;
+    engineId?: string;
+    model: string;
+  }) =>
+    request<{
+      ok: boolean;
+      latencyMs: number;
+      apiFormat: 'anthropic' | 'openai';
+      endpoint: string;
+      model: string;
+      message: string;
+    }>('/api/engines/probe-api', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   createEngine: (body: Partial<EngineConfig> & { id: string; name: string; binaryPath: string }) =>
     request<EngineConfig>('/api/engines', { method: 'POST', body: JSON.stringify(body) }),
   updateEngine: (engineId: string, body: Partial<EngineConfig>) =>
     request<EngineConfig>(`/api/engines/${engineId}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
+    }),
+  deleteEngine: (engineId: string) =>
+    request<{ ok: boolean; id: string; engines: EngineConfig[] }>(`/api/engines/${engineId}`, {
+      method: 'DELETE',
     }),
 
   getQuota: () => request<QuotaWindowSummary[]>('/api/quota'),

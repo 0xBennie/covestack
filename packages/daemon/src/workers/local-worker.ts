@@ -19,7 +19,7 @@ export class LocalWorkerNode implements WorkerNode {
       name: this.name,
       kind: this.kind,
       status: this.activeControllers.size > 0 ? 'busy' : 'online',
-      capabilities: ['claude', 'codex', 'gemini', 'generic', 'mock'],
+      capabilities: ['claude', 'codex', 'gemini', 'api', 'generic', 'mock'],
       activeRunCount: this.activeControllers.size,
       lastSeenAt: Date.now(),
     };

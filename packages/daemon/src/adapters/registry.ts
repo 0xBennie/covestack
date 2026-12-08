@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { EngineConfig, EngineType, ServerWsEvent } from '@coveworker/shared';
 import { mapEngineRow, type DbHandle } from '../db/database.js';
 import type { CliAdapter } from './base.js';
+import { ApiEngineAdapter, sanitizeEnginesForClient } from './api-engine.js';
 import { ClaudeAdapter } from './claude.js';
 import { CodexAdapter } from './codex.js';
 import { GeminiAdapter } from './gemini.js';
@@ -80,6 +81,7 @@ const ADAPTERS: Record<EngineType, CliAdapter> = {
   claude: new ClaudeAdapter(),
   codex: new CodexAdapter(),
   gemini: new GeminiAdapter(),
+  api: new ApiEngineAdapter(),
   generic: new GenericCliAdapter(),
   mock: new MockAdapter(),
 };
@@ -131,6 +133,6 @@ export async function checkAllEngines(
   }
 
   const updated = listEngines(db);
-  broadcast?.({ type: 'engine:health', payload: { engines: updated } });
+  broadcast?.({ type: 'engine:health', payload: { engines: sanitizeEnginesForClient(updated) } });
   return updated;
 }

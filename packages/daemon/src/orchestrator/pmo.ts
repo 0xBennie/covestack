@@ -288,6 +288,13 @@ export function buildCliInjectionPreview(params: {
       ? ['--mode', 'auto', '--settings:deny-writes']
       : ['--mode', 'auto', '--dangerously-skip-permissions'];
     cliCommandPreview = `${bin} -p "[角色规范]\\n<effectiveSystemPrompt>\\n\\n[任务]\\n<task_prompt>" --output-format stream-json --model ${model}${hasEffortSuffix ? '' : ` --effort ${effort}`} ${permissionFlags.join(' ')}`;
+  } else if (params.engine.type === 'api') {
+    const fmt = params.engine.envVars?.COVE_API_FORMAT || 'openai';
+    const toolsList = isReadOnly
+      ? 'list_files, read_file, search_files'
+      : 'list_files, read_file, search_files, write_file, edit_file, run_command';
+    permissionFlags = [`protocol:${fmt}`, `permission:${params.role.permission}`];
+    cliCommandPreview = `POST ${params.engine.envVars?.COVE_API_BASE_URL || bin} (model=${model}, tools=[${toolsList}])`;
   } else {
     permissionFlags = [`permission:${params.role.permission}`];
     cliCommandPreview = `${bin} ${params.engine.argsTemplate || `--cwd "${params.project.repoPath}" --model ${model} --prompt "<combined_prompt>"`}`;

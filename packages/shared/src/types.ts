@@ -1,4 +1,6 @@
-export type EngineType = 'claude' | 'codex' | 'gemini' | 'generic' | 'mock';
+export type EngineType = 'claude' | 'codex' | 'gemini' | 'api' | 'generic' | 'mock';
+
+export type ApiWireFormat = 'anthropic' | 'openai';
 
 export type EngineHealthStatus =
   | 'ok'

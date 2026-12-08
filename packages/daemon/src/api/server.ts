@@ -32,6 +32,7 @@ import {
   DeliveryProfileSchema,
   LaunchTaskSchema,
   LeadDispatchSchema,
+  ProbeApiEngineSchema,
   ResolveDecisionSchema,
   SendSubagentSchema,
   SpawnSubagentSchema,
@@ -52,6 +53,11 @@ import {
   type ServerWsEvent,
 } from '@coveworker/shared';
 import { checkAllEngines, getEngineById, listEngines } from '../adapters/registry.js';
+import {
+  probeApiConnection,
+  sanitizeEngineForClient,
+  sanitizeEnginesForClient,
+} from '../adapters/api-engine.js';
 import { RemoteChannelManager } from '../channels/manager.js';
 import { buildEnrichedEnv, type DaemonPaths } from '../config.js';
 import {
@@ -1476,20 +1482,49 @@ export function createDaemonRuntime(options: {
     }
   });
 
+  const BUILTIN_ENGINE_IDS = new Set(['claude', 'codex', 'gemini', 'catpaw', 'dsh', 'mock']);
+
   // Engines & Quota
   app.get('/api/engines', (_req, res) => {
-    res.json(listEngines(db));
+    res.json(sanitizeEnginesForClient(listEngines(db)));
   });
 
   app.post('/api/engines/check', async (_req, res) => {
     const engines = await checkAllEngines(db, broadcast);
-    res.json(engines);
+    res.json(sanitizeEnginesForClient(engines));
+  });
+
+  app.post('/api/engines/probe-api', async (req, res) => {
+    const actor = access.actor(req);
+    if (!actor || actor.kind !== 'owner') {
+      return res.status(403).json({ error: '仅工作区管理员可测试或配置直连 API 密钥' });
+    }
+    const parsed = ProbeApiEngineSchema.safeParse(req.body);
+    if (!parsed.success) return sendZodError(res, parsed.error);
+    const d = parsed.data;
+    const existingEngine = d.engineId ? getEngineById(db, d.engineId) : null;
+    const result = await probeApiConnection({
+      apiFormat: d.apiFormat,
+      baseUrl: d.baseUrl,
+      apiKey: d.apiKey,
+      apiKeyEnv: d.apiKeyEnv,
+      existingEngine,
+      model: d.model,
+    });
+    res.json(result);
   });
 
   app.post('/api/engines', async (req, res) => {
+    const actor = access.actor(req);
+    if (!actor || actor.kind !== 'owner') {
+      return res.status(403).json({ error: '仅工作区管理员可添加引擎' });
+    }
     const parsed = CreateGenericEngineSchema.safeParse(req.body);
     if (!parsed.success) return sendZodError(res, parsed.error);
     const d = parsed.data;
+    if (getEngineById(db, d.id)) {
+      return res.status(409).json({ error: `引擎 ID「${d.id}」已存在，请更换唯一标识` });
+    }
     db.prepare(
       `INSERT INTO engines (
         id, name, type, binary_path, default_model, default_effort,
@@ -1511,15 +1546,39 @@ export function createDaemonRuntime(options: {
       d.window7dLimitTokens
     );
     await checkAllEngines(db, broadcast);
-    res.status(201).json(getEngineById(db, d.id));
+    const created = getEngineById(db, d.id);
+    res.status(201).json(created ? sanitizeEngineForClient(created) : null);
   });
 
   app.patch('/api/engines/:id', async (req, res) => {
+    const actor = access.actor(req);
+    if (!actor || actor.kind !== 'owner') {
+      return res.status(403).json({ error: '仅工作区管理员可修改引擎配置' });
+    }
     const parsed = UpdateEngineSchema.safeParse(req.body);
     if (!parsed.success) return sendZodError(res, parsed.error);
     const existing = getEngineById(db, req.params.id);
     if (!existing) return res.status(404).json({ error: 'Engine not found' });
     const d = parsed.data;
+
+    let mergedEnv: Record<string, string> = { ...(existing.envVars ?? {}) };
+    if (d.envVars !== undefined) {
+      const nextEnv = { ...d.envVars };
+      delete nextEnv.COVE_API_KEY_SET;
+      delete nextEnv.COVE_API_KEY_HINT;
+      if (nextEnv.COVE_CLEAR_API_KEY === '1') {
+        delete nextEnv.COVE_CLEAR_API_KEY;
+        delete nextEnv.COVE_API_KEY;
+        mergedEnv = nextEnv;
+      } else {
+        const preservedKey = existing.envVars?.COVE_API_KEY;
+        if (!nextEnv.COVE_API_KEY && preservedKey) {
+          nextEnv.COVE_API_KEY = preservedKey;
+        }
+        mergedEnv = nextEnv;
+      }
+    }
+
     db.prepare(
       `UPDATE engines SET
         name = ?, binary_path = ?, default_model = ?, default_effort = ?,
@@ -1534,13 +1593,46 @@ export function createDaemonRuntime(options: {
       JSON.stringify(d.availableModels ?? existing.availableModels),
       JSON.stringify(d.availableEfforts ?? existing.availableEfforts),
       d.argsTemplate !== undefined ? d.argsTemplate : existing.argsTemplate ?? null,
-      JSON.stringify(d.envVars ?? existing.envVars ?? {}),
+      JSON.stringify(mergedEnv),
       d.window3hLimitTokens ?? existing.window3hLimitTokens,
       d.window7dLimitTokens ?? existing.window7dLimitTokens,
       req.params.id
     );
     await checkAllEngines(db, broadcast);
-    res.json(getEngineById(db, req.params.id));
+    const updated = getEngineById(db, req.params.id);
+    res.json(updated ? sanitizeEngineForClient(updated) : null);
+  });
+
+  app.delete('/api/engines/:id', async (req, res) => {
+    const actor = access.actor(req);
+    if (!actor || actor.kind !== 'owner') {
+      return res.status(403).json({ error: '仅工作区管理员可移除自定义引擎' });
+    }
+    const targetId = String(req.params.id);
+    if (BUILTIN_ENGINE_IDS.has(targetId)) {
+      return res.status(400).json({ error: '内置默认引擎不可删除' });
+    }
+    const existing = getEngineById(db, targetId);
+    if (!existing) return res.status(404).json({ error: 'Engine not found' });
+
+    const activeRun = db
+      .prepare(
+        `SELECT 1 FROM task_runs WHERE engine_id = ? AND status IN ('queued', 'running', 'stalled') LIMIT 1`
+      )
+      .get(targetId);
+    if (activeRun) {
+      return res.status(409).json({ error: '该引擎仍有运行中的任务，请先等待结束或停止任务' });
+    }
+
+    db.prepare(
+      `UPDATE roles SET primary_engine_id = 'claude', primary_model = 'claude-sonnet-4-6' WHERE primary_engine_id = ?`
+    ).run(targetId);
+    db.prepare('DELETE FROM usage_events WHERE engine_id = ?').run(targetId);
+    db.prepare('DELETE FROM task_runs WHERE engine_id = ?').run(targetId);
+    db.prepare('DELETE FROM engines WHERE id = ?').run(targetId);
+
+    const engines = await checkAllEngines(db, broadcast);
+    res.json({ ok: true, id: targetId, engines: sanitizeEnginesForClient(engines) });
   });
 
   app.get('/api/quota', (_req, res) => {

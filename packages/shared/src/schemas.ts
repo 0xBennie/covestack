@@ -331,7 +331,7 @@ export const CreateGenericEngineSchema = z.object({
     .max(50)
     .regex(/^[a-z0-9-]+$/),
   name: z.string().min(1).max(80),
-  type: z.enum(['claude', 'codex', 'gemini', 'generic']).default('generic'),
+  type: z.enum(['claude', 'codex', 'gemini', 'api', 'generic']).default('generic'),
   binaryPath: z.string().min(1),
   defaultModel: z.string().default('default'),
   defaultEffort: z.string().default('medium'),
@@ -341,6 +341,15 @@ export const CreateGenericEngineSchema = z.object({
   envVars: z.record(z.string()).optional(),
   window3hLimitTokens: z.number().int().positive().default(500000),
   window7dLimitTokens: z.number().int().positive().default(5000000),
+});
+
+export const ProbeApiEngineSchema = z.object({
+  apiFormat: z.enum(['anthropic', 'openai']).default('anthropic'),
+  baseUrl: z.string().url(),
+  apiKey: z.string().optional(),
+  apiKeyEnv: z.string().optional(),
+  engineId: z.string().optional(),
+  model: z.string().min(1),
 });
 
 export const UpdateEngineSchema = z.object({
