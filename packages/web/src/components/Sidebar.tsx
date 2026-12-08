@@ -29,6 +29,7 @@ import { api } from '../lib/api';
 import { resolveRoleVisual } from '../lib/roleVisuals';
 import { useCoveStore, type NavTab } from '../store/useCoveStore';
 import { MascotAvatar } from './MascotAvatar';
+import { CoveStackLogo } from './ui/CoveStackLogo';
 import { GlassSelect } from './ui/GlassSelect';
 
 export const Sidebar: React.FC = () => {
@@ -617,9 +618,7 @@ export const Sidebar: React.FC = () => {
       <div className="px-3.5 pt-3.5 pb-2.5">
         <div className="mb-2.5 flex items-center justify-between px-1">
           <div className="flex items-center gap-2" aria-label="CoveStack">
-            <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[var(--cw-text)] text-[11px] font-bold text-[var(--cw-bg)]">
-              C
-            </span>
+            <CoveStackLogo size={21} className="shrink-0 text-[var(--cw-text)]" />
             <span className="text-[13.5px] font-semibold tracking-tight text-[var(--cw-text)]">
               CoveStack
             </span>

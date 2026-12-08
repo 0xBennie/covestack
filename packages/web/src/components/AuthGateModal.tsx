@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { ArrowRight, KeyRound, Laptop, ShieldCheck, X } from 'lucide-react';
 import { accessToken } from '../lib/api';
 import { useCoveStore } from '../store/useCoveStore';
-import { MascotAvatar } from './MascotAvatar';
+import { CoveStackLogo } from './ui/CoveStackLogo';
 
 export const AuthGateModal: React.FC = () => {
   const {
@@ -89,7 +89,7 @@ export const AuthGateModal: React.FC = () => {
 
         <div className="flex flex-col items-center text-center">
           <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--cw-card-soft)] ring-1 ring-[var(--cw-border)]">
-            <MascotAvatar avatarKey="pmo" size={42} interactive />
+            <CoveStackLogo size={32} className="text-[var(--cw-text)]" />
           </div>
           <h2 className="text-[17px] font-semibold tracking-tight text-[var(--cw-text)]">
             {authRequired ? '输入访问凭证进入工作台' : '切换协作身份视角'}
