@@ -28,14 +28,43 @@ Daemon 默认只监听 `127.0.0.1`，并且只接受来自本机页面（Web UI�
 
 Daemon 可以调起 CLI 并执行命令，请只在可信网络中放开以上限制。
 
-### 原生桌面应用（Tauri v2）
+### 原生桌面应用（Tauri v2，macOS）
 
-需先安装 Rust 工具链（`rustup`），随后可执行：
+前置依赖：Node.js、Rust 工具链（`rustup`）以及 Xcode Command Line Tools（`xcode-select --install`）。
+
+#### 一键构建并安装
 
 ```bash
-npm run tauri:dev    # 桌面端开发调试
-npm run tauri:build  # 构建 CoveStack.app 安装包
+./scripts/install-macos-app.sh
 ```
+
+脚本会自动检查并安装 npm 依赖、构建 `CoveStack.app`，将其安装到 `/Applications/CoveStack.app`（若 `/Applications` 不可写则回退到 `~/Applications/CoveStack.app`），并自动启动。
+
+如果已安装过 npm 依赖，也可以直接运行：
+
+```bash
+npm run tauri:install
+```
+
+常用参数：`--no-open`（仅安装不打开）、`--skip-build`（直接安装已构建好的 `.app`）、`--dir <目录>`（指定安装目录）。
+
+#### 手动开发与打包
+
+```bash
+npm run tauri:dev    # 桌面端开发调试（首次需先运行一次 npm run build 或已启动本地 Daemon）
+npm run tauri:build  # 仅构建，产物在 src-tauri/target/release/bundle/macos/CoveStack.app
+```
+
+手动打开构建产物：在 Finder 中双击 `src-tauri/target/release/bundle/macos/CoveStack.app`（或拖入 `/Applications`），也可执行：
+
+```bash
+open src-tauri/target/release/bundle/macos/CoveStack.app
+```
+
+#### 使用提示
+
+- 点击窗口关闭按钮会隐藏到顶部菜单栏托盘；点击托盘图标可重新显示窗口、在浏览器中打开或彻底退出。
+- `CoveStack.app` 启动时会自动拉起当前仓库中的本地 Daemon（或复用已在 `127.0.0.1:4321` 监听的 Daemon），请保留本地仓库目录不要删除或移动。
 
 ## 测试与校验
 
