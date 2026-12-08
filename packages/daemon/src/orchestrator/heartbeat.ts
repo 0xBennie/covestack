@@ -1,8 +1,9 @@
-import type { ServerWsEvent } from '@coveworker/shared';
+import type { ServerWsEvent, TaskRun } from '@coveworker/shared';
 import { mapGoalRow, mapTaskRunRow, type DbHandle } from '../db/database.js';
 
 export class HeartbeatWatchdog {
   private timer: NodeJS.Timeout | null = null;
+  private onRunStalled?: (run: TaskRun) => void;
 
   constructor(
     private readonly db: DbHandle,
@@ -10,6 +11,10 @@ export class HeartbeatWatchdog {
     private readonly intervalMs: number,
     private readonly broadcast?: (event: ServerWsEvent) => void
   ) {}
+
+  setOnRunStalled(cb: (run: TaskRun) => void): void {
+    this.onRunStalled = cb;
+  }
 
   start(): void {
     if (this.timer) return;
@@ -90,9 +95,10 @@ export class HeartbeatWatchdog {
       const updatedRunRow = this.db
         .prepare('SELECT * FROM task_runs WHERE id = ?')
         .get(run.id) as Record<string, unknown>;
+      const updatedRun = mapTaskRunRow(updatedRunRow);
       this.broadcast?.({
         type: 'run:status',
-        payload: { run: mapTaskRunRow(updatedRunRow) },
+        payload: { run: updatedRun },
       });
 
       if (run.goalId) {
@@ -106,6 +112,14 @@ export class HeartbeatWatchdog {
             type: 'board:updated',
             payload: { projectId: goal.projectId, goal },
           });
+        }
+      }
+
+      if (this.onRunStalled) {
+        try {
+          this.onRunStalled(updatedRun);
+        } catch {
+          // Non-fatal: watchdog must keep scanning remaining runs
         }
       }
     }

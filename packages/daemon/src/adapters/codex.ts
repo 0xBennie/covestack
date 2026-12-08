@@ -52,6 +52,63 @@ function summarizeShellCommand(cmd: unknown): string {
   return cleaned.length > 68 ? cleaned.slice(0, 65) + '…' : cleaned;
 }
 
+export function buildCodexExecArgs(
+  options: AdapterRunOptions,
+  resumeSessionId?: string | null
+): string[] {
+  const isResume = Boolean(resumeSessionId);
+  const fullPrompt =
+    options.systemPrompt && !isResume
+      ? `[角色规范]\n${options.systemPrompt}\n\n[任务]\n${options.prompt}`
+      : options.prompt;
+
+  const sandboxMode =
+    options.permission === 'read_only' || options.permissionPreset === 'read_only'
+      ? 'read-only'
+      : 'workspace-write';
+
+  const args: string[] = isResume
+    ? [
+        'exec',
+        'resume',
+        '--json',
+        '--skip-git-repo-check',
+        '-c',
+        'notify=[]',
+        '-c',
+        `sandbox_mode="${sandboxMode}"`,
+      ]
+    : [
+        'exec',
+        '--json',
+        '--cd',
+        options.cwd,
+        '--sandbox',
+        sandboxMode,
+        '--skip-git-repo-check',
+        '-c',
+        'notify=[]',
+      ];
+  const model = options.model || options.engine.defaultModel;
+  if (model && model !== 'default') {
+    args.push('-m', model);
+  }
+  const effort = options.effort || options.engine.defaultEffort;
+  if (effort) {
+    args.push('-c', `model_reasoning_effort="${effort}"`);
+  }
+  if (options.mcpHttpUrl) {
+    args.push('-c', `mcp_servers.coveworker.url=${JSON.stringify(options.mcpHttpUrl)}`);
+    args.push('-c', 'mcp_servers.coveworker.enabled=true');
+    args.push('-c', 'mcp_servers.coveworker.default_tools_approval_mode="approve"');
+  }
+  if (resumeSessionId) {
+    args.push(resumeSessionId);
+  }
+  args.push(fullPrompt);
+  return args;
+}
+
 export class CodexAdapter implements CliAdapter {
   type = 'codex' as const;
   private cachedWorkingBin = new Map<string, string>();
@@ -160,55 +217,7 @@ export class CodexAdapter implements CliAdapter {
     options: AdapterRunOptions,
     resumeSessionId: string | null | undefined
   ): Promise<{ code: number; accumulated: string; errorLines: string[] }> {
-    const isResume = Boolean(resumeSessionId);
-    const fullPrompt =
-      options.systemPrompt && !isResume
-        ? `[角色规范]\n${options.systemPrompt}\n\n[任务]\n${options.prompt}`
-        : options.prompt;
-
-    const sandboxMode =
-      options.permission === 'read_only' || options.permissionPreset === 'read_only'
-        ? 'read-only'
-        : 'workspace-write';
-
-    const args: string[] = isResume
-      ? [
-          'exec',
-          'resume',
-          '--json',
-          '--skip-git-repo-check',
-          '-c',
-          'notify=[]',
-          '-c',
-          `sandbox_mode="${sandboxMode}"`,
-        ]
-      : [
-          'exec',
-          '--json',
-          '--cd',
-          options.cwd,
-          '--sandbox',
-          sandboxMode,
-          '--skip-git-repo-check',
-          '-c',
-          'notify=[]',
-        ];
-    const model = options.model || options.engine.defaultModel;
-    if (model && model !== 'default') {
-      args.push('-m', model);
-    }
-    const effort = options.effort || options.engine.defaultEffort;
-    if (effort) {
-      args.push('-c', `model_reasoning_effort="${effort}"`);
-    }
-    if (options.mcpHttpUrl) {
-      args.push('-c', `mcp_servers.coveworker.url=${JSON.stringify(options.mcpHttpUrl)}`);
-      args.push('-c', 'mcp_servers.coveworker.enabled=true');
-    }
-    if (resumeSessionId) {
-      args.push(resumeSessionId);
-    }
-    args.push(fullPrompt);
+    const args = buildCodexExecArgs(options, resumeSessionId);
 
     let accumulated = '';
     const errorLines: string[] = [];

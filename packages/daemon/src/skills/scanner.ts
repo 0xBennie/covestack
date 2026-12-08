@@ -2,7 +2,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { ProjectRuleFile, SkillDescriptor, SkillScope } from '@coveworker/shared';
+import type { ProjectRuleFile, SkillDescriptor, SkillScope, SkillTier } from '@coveworker/shared';
+
+export const DEFAULT_BASE_SKILL_NAMES = [
+  'cove-tabbit',
+  'cove-computer-use',
+  'cove-subagents',
+] as const;
+
+export const DEFAULT_BASE_SKILL_SET = new Set<string>(DEFAULT_BASE_SKILL_NAMES);
 
 export interface SkillScanRoot {
   source: string;
@@ -19,6 +27,42 @@ export interface ScanSkillsResult {
 export interface ScanSkillsOptions {
   globalRoots?: Array<{ source: string; dir: string }>;
   includeBuiltins?: boolean;
+  policyMap?: Map<string, SkillTier>;
+}
+
+export function resolveSkillTier(
+  skillName: string,
+  policyMap?: Map<string, SkillTier>
+): SkillTier {
+  const configured = policyMap?.get(skillName);
+  if (configured === 'base' || configured === 'specialized') {
+    return configured;
+  }
+  return DEFAULT_BASE_SKILL_SET.has(skillName) ? 'base' : 'specialized';
+}
+
+export function resolveEffectiveSkillsForRole(
+  allSkills: SkillDescriptor[],
+  roleSkillNames: string[] = [],
+  extraSkillNames: string[] = []
+): {
+  baseSkills: SkillDescriptor[];
+  specializedSkills: SkillDescriptor[];
+  allBoundSkills: SkillDescriptor[];
+} {
+  const baseSkills = allSkills.filter(
+    (s) => (s.tier ?? resolveSkillTier(s.name)) === 'base'
+  );
+  const baseNames = new Set(baseSkills.map((s) => s.name));
+  const extraSet = new Set([...roleSkillNames, ...extraSkillNames]);
+  const specializedSkills = allSkills.filter(
+    (s) => !baseNames.has(s.name) && extraSet.has(s.name)
+  );
+  return {
+    baseSkills,
+    specializedSkills,
+    allBoundSkills: [...baseSkills, ...specializedSkills],
+  };
 }
 
 const RULE_FILENAMES = ['CLAUDE.md', 'AGENTS.md', 'GEMINI.md', '.cursorrules'] as const;
@@ -167,6 +211,7 @@ export function scanSkills(repoPath: string, options: ScanSkillsOptions = {}): S
             name,
             description,
             scope: root.scope,
+            tier: resolveSkillTier(name, options.policyMap),
             source: root.source,
             filePath,
             dirPath,

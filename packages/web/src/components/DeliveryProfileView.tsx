@@ -1,16 +1,22 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  AlertTriangle,
   BellRing,
   CheckCircle2,
+  ExternalLink,
+  FolderGit2,
   GitBranch,
   Play,
+  RefreshCw,
   Rocket,
   Save,
   Send,
   ShieldAlert,
   ShieldCheck,
+  XCircle,
 } from 'lucide-react';
-import type { DeliveryProfile, RemoteChannelId } from '@coveworker/shared';
+import type { DeliveryDiagnostics, DeliveryProfile, RemoteChannelId } from '@coveworker/shared';
 import { api } from '../lib/api';
 import { useCoveStore } from '../store/useCoveStore';
 
@@ -29,12 +35,16 @@ const STAGE_LABEL: Record<string, { label: string; cls: string }> = {
 export const DeliveryProfileView: React.FC = () => {
   const {
     activeProjectId,
+    projects,
+    goals,
     deliveryRuns,
     channels,
     refreshBoard,
     bootstrap,
     showToast,
   } = useCoveStore();
+
+  const activeProject = projects.find((p) => p.id === activeProjectId);
 
   const [profile, setProfile] = useState<DeliveryProfile>({
     autoCreatePr: true,
@@ -43,14 +53,12 @@ export const DeliveryProfileView: React.FC = () => {
     autoCleanupWorktree: true,
     blockDestructiveDb: true,
   });
-  const [diag, setDiag] = useState<{
-    repoExists: boolean;
-    isGitRepo: boolean;
-    currentBranch: string | null;
-    ghCliAuthed: boolean;
-  } | null>(null);
+  const [diag, setDiag] = useState<DeliveryDiagnostics | null>(null);
+  const [loadingDiag, setLoadingDiag] = useState(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [runningGate, setRunningGate] = useState(false);
+  const [runningMode, setRunningMode] = useState<'dry' | 'live' | null>(null);
+  const loadSeqRef = useRef(0);
 
   const tgChannel = channels.find((c) => c.id === 'telegram');
   const fsChannel = channels.find((c) => c.id === 'feishu');
@@ -62,13 +70,29 @@ export const DeliveryProfileView: React.FC = () => {
   const [fsWebhook, setFsWebhook] = useState('');
   const [testingChannel, setTestingChannel] = useState<RemoteChannelId | null>(null);
 
-  useEffect(() => {
+  const loadDeliveryProfile = useCallback(async () => {
     if (!activeProjectId) return;
-    void api.getDeliveryProfile(activeProjectId).then((res) => {
+    const seq = ++loadSeqRef.current;
+    setLoadingDiag(true);
+    setDiagError(null);
+    try {
+      const res = await api.getDeliveryProfile(activeProjectId);
+      if (seq !== loadSeqRef.current) return;
       setProfile(res.profile);
       setDiag(res.diagnostics);
-    });
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setDiagError(err instanceof Error ? err.message : '读取交付诊断信息失败');
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setLoadingDiag(false);
+      }
+    }
   }, [activeProjectId]);
+
+  useEffect(() => {
+    void loadDeliveryProfile();
+  }, [loadDeliveryProfile, activeProject?.repoPath]);
 
   useEffect(() => {
     if (tgChannel) {
@@ -84,30 +108,56 @@ export const DeliveryProfileView: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!activeProjectId) return;
     setSaving(true);
     try {
-      await api.updateDeliveryProfile(activeProjectId, profile);
+      const updated = await api.updateDeliveryProfile(activeProjectId, profile);
+      setProfile(updated.deliveryProfile);
       await refreshBoard();
+      await loadDeliveryProfile();
       showToast('项目交付配置已保存');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '保存交付配置失败');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleRunGate = async () => {
-    setRunningGate(true);
-    try {
-      const run = await api.triggerDeliveryRun(activeProjectId, { dryRun: true });
-      await refreshBoard();
-      showToast(
-        run.stage === 'blocked'
-          ? '交付门禁已拦截风险项并推送决策卡片'
-          : `交付门禁试跑完成：${STAGE_LABEL[run.stage]?.label || run.stage}`
+  const handleRunGate = async (dryRun: boolean) => {
+    if (!activeProjectId) return;
+    if (!dryRun) {
+      const actions = [
+        profile.autoCreatePr ? '推送分支并创建 PR' : null,
+        profile.autoCreatePr && profile.autoMergeLowRisk ? '自动合并' : null,
+        profile.deployCommand?.trim() ? '执行受控发布命令' : null,
+        profile.healthcheckUrl?.trim() ? '冒烟健康检查' : null,
+      ].filter(Boolean);
+      const summary = actions.length > 0 ? actions.join(' → ') : '仅门禁审查';
+      const confirmed = window.confirm(
+        `确认执行正式交付？\n\n本次将在 DB 拦截与红队审查通过后依次执行：${summary}。`
       );
+      if (!confirmed) return;
+    }
+
+    setRunningMode(dryRun ? 'dry' : 'live');
+    try {
+      const run = await api.triggerDeliveryRun(activeProjectId, { dryRun });
+      await refreshBoard();
+      if (run.stage === 'blocked') {
+        showToast('交付门禁已拦截风险项并推送决策卡片');
+      } else if (run.stage === 'failed') {
+        showToast(run.smokeStatus || '交付门禁执行失败');
+      } else {
+        showToast(
+          dryRun
+            ? `门禁预检完成：${STAGE_LABEL[run.stage]?.label || run.stage}`
+            : `正式交付完成：${STAGE_LABEL[run.stage]?.label || run.stage}`
+        );
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : '门禁执行失败');
     } finally {
-      setRunningGate(false);
+      setRunningMode(null);
     }
   };
 
@@ -152,46 +202,173 @@ export const DeliveryProfileView: React.FC = () => {
             由 Daemon 确定性托管仓库分支、破坏性 DB 变更拦截、≤2 轮红队审查、Worktree 自动销毁与 Telegram/飞书远程拍板
           </p>
         </div>
-        <button
-          type="button"
-          disabled={runningGate}
-          onClick={() => void handleRunGate()}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-3.5 py-2 text-xs font-medium text-white shadow-sm transition hover:opacity-95 disabled:opacity-50"
-        >
-          <Play className={`h-3.5 w-3.5 ${runningGate ? 'animate-spin' : ''}`} />
-          {runningGate ? '门禁检查中...' : '试跑交付门禁'}
-        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            disabled={runningMode !== null}
+            onClick={() => void handleRunGate(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3.5 py-2 text-xs font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)] disabled:opacity-50"
+          >
+            <Play className={`h-3.5 w-3.5 ${runningMode === 'dry' ? 'animate-spin' : ''}`} />
+            {runningMode === 'dry' ? '预检中...' : '试跑门禁预检'}
+          </button>
+          <button
+            type="button"
+            disabled={runningMode !== null}
+            onClick={() => void handleRunGate(false)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-3.5 py-2 text-xs font-medium text-white shadow-sm transition hover:opacity-95 disabled:opacity-50"
+          >
+            <Rocket className={`h-3.5 w-3.5 ${runningMode === 'live' ? 'animate-pulse' : ''}`} />
+            {runningMode === 'live' ? '正式交付中...' : '执行正式交付'}
+          </button>
+        </div>
       </header>
 
       <div className="flex-1 overflow-y-auto px-7 py-5">
         <div className="mx-auto max-w-4xl space-y-6 text-xs">
           {/* Repo & gh Diagnostics */}
-          {diag && (
-            <div className="cw-glass flex flex-wrap items-center gap-4 rounded-2xl p-4">
-              <span className="inline-flex items-center gap-1.5">
-                <GitBranch className="h-3.5 w-3.5 text-emerald-400" />
-                仓库状态：{diag.isGitRepo ? `Git 已就绪 (${diag.currentBranch})` : '尚未检测到 Git'}
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <CheckCircle2
-                  className={`h-3.5 w-3.5 ${diag.ghCliAuthed ? 'text-emerald-400' : 'text-amber-400'}`}
-                />
-                GitHub CLI：{diag.ghCliAuthed ? 'gh 已登录授权' : '未登录 (运行 gh auth login)'}
-              </span>
+          <div className="cw-glass space-y-3 rounded-2xl p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-blue-400" />
+                <span className="shrink-0 font-medium">
+                  {diag?.projectName || activeProject?.name || '当前项目'}
+                </span>
+                <span
+                  title={diag?.repoPath || activeProject?.repoPath || ''}
+                  className="truncate font-mono text-[11px] text-[var(--cw-text-muted)]"
+                >
+                  {diag?.repoPath || activeProject?.repoPath || '未设置路径'}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={loadingDiag}
+                onClick={() => void loadDeliveryProfile()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--cw-border)] px-2.5 py-1 text-[11px] text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${loadingDiag ? 'animate-spin' : ''}`} />
+                刷新检测
+              </button>
             </div>
-          )}
+
+            {diagError && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300">
+                <span className="inline-flex items-center gap-1.5">
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  {diagError}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void loadDeliveryProfile()}
+                  className="shrink-0 underline hover:text-rose-200"
+                >
+                  重试
+                </button>
+              </div>
+            )}
+
+            {diag && (
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+                <span className="inline-flex items-center gap-1.5">
+                  {!diag.repoExists ? (
+                    <>
+                      <AlertCircle className="h-3.5 w-3.5 text-rose-400" />
+                      <span className="text-rose-300">仓库状态：目录不存在</span>
+                    </>
+                  ) : !diag.isGitRepo ? (
+                    <>
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                      <span className="text-amber-300">仓库状态：尚未检测到 Git 仓库</span>
+                    </>
+                  ) : (
+                    <>
+                      <GitBranch className="h-3.5 w-3.5 text-emerald-400" />
+                      <span>Git 已就绪 ({diag.currentBranch || 'HEAD'})</span>
+                    </>
+                  )}
+                </span>
+
+                {diag.isGitRepo && (
+                  <span className="inline-flex items-center gap-1.5">
+                    {diag.detectedGithubRepo ? (
+                      <>
+                        <CheckCircle2 className="h-3.5 w-3.5 text-cyan-400" />
+                        <span>
+                          远端 {diag.remoteName || 'origin'}：
+                          <code className="font-mono text-cyan-300">{diag.detectedGithubRepo}</code>
+                        </span>
+                      </>
+                    ) : diag.remoteUrl ? (
+                      <span className="text-[var(--cw-text-muted)]">
+                        远端 {diag.remoteName}：<code className="font-mono">{diag.remoteUrl}</code>
+                      </span>
+                    ) : (
+                      <>
+                        <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                        <span className="text-amber-300">未配置 Git 远端 (origin)</span>
+                      </>
+                    )}
+                  </span>
+                )}
+
+                <span className="inline-flex items-center gap-1.5">
+                  {diag.ghCliStatus === 'authed' ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : diag.ghCliStatus === 'not_installed' ? (
+                    <XCircle className="h-3.5 w-3.5 text-rose-400" />
+                  ) : diag.ghCliStatus === 'unauthenticated' ? (
+                    <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                  ) : (
+                    <AlertCircle className="h-3.5 w-3.5 text-rose-400" />
+                  )}
+                  <span>GitHub CLI：{diag.ghCliMessage}</span>
+                </span>
+              </div>
+            )}
+          </div>
 
           {/* Delivery Profile Form */}
           <form onSubmit={handleSave} className="cw-glass space-y-4 rounded-2xl p-5">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-[var(--cw-text-muted)]">GitHub 仓库 (owner/repo)</label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-[var(--cw-text-muted)]">GitHub 仓库 (owner/repo)</label>
+                  {!profile.githubRepo?.trim() && diag?.detectedGithubRepo && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setProfile({ ...profile, githubRepo: diag.detectedGithubRepo || '' })
+                      }
+                      className="text-[11px] text-blue-400 hover:text-blue-300 hover:underline"
+                    >
+                      填入检测到的 {diag.detectedGithubRepo}
+                    </button>
+                  )}
+                </div>
                 <input
                   value={profile.githubRepo || ''}
                   onChange={(e) => setProfile({ ...profile, githubRepo: e.target.value })}
-                  placeholder="your-name/coveworker"
+                  placeholder={diag?.detectedGithubRepo || 'owner/repo'}
                   className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/60 px-3 py-2 font-mono outline-none focus:border-blue-500/60"
                 />
+                {diag?.githubRepoMismatch && diag.detectedGithubRepo && (
+                  <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+                    <span>
+                      当前填写与本地远端 {diag.remoteName || 'origin'}（
+                      <code className="font-mono">{diag.detectedGithubRepo}</code>）不一致
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setProfile({ ...profile, githubRepo: diag.detectedGithubRepo || '' })
+                      }
+                      className="shrink-0 font-medium text-amber-200 underline hover:text-white"
+                    >
+                      同步为 {diag.detectedGithubRepo}
+                    </button>
+                  </div>
+                )}
               </div>
               <div>
                 <label className="mb-1 block text-[var(--cw-text-muted)]">审查官最大阻断轮次</label>
@@ -440,19 +617,44 @@ export const DeliveryProfileView: React.FC = () => {
                     label: run.stage,
                     cls: 'bg-slate-500/20 text-slate-400',
                   };
+                  const goalTitle = run.goalId
+                    ? goals.find((g) => g.id === run.goalId)?.title || run.goalId
+                    : null;
+                  const smokeCls =
+                    run.stage === 'failed'
+                      ? 'text-rose-300'
+                      : run.stage === 'blocked'
+                        ? 'text-amber-300'
+                        : 'text-[var(--cw-text-muted)]';
                   return (
                     <div
                       key={run.id}
                       className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/45 p-3.5"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${meta.cls}`}>
                             {meta.label}
                           </span>
                           <span className="font-mono text-[11px] text-[var(--cw-text-muted)]">
                             审查轮次 {run.reviewRound}/{run.maxReviewRounds}
                           </span>
+                          {goalTitle && (
+                            <span className="max-w-[220px] truncate rounded-full border border-[var(--cw-border)] px-2 py-0.5 text-[10.5px] text-[var(--cw-text-muted)]">
+                              目标：{goalTitle}
+                            </span>
+                          )}
+                          {run.prUrl && (
+                            <a
+                              href={run.prUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 rounded-full bg-cyan-500/15 px-2 py-0.5 text-[10.5px] text-cyan-300 hover:bg-cyan-500/25"
+                            >
+                              <span>PR 链接</span>
+                              <ExternalLink className="h-2.5 w-2.5" />
+                            </a>
+                          )}
                         </div>
                         <span className="text-[10.5px] text-[var(--cw-text-faint)]">
                           {new Date(run.createdAt).toLocaleString()}
@@ -468,14 +670,12 @@ export const DeliveryProfileView: React.FC = () => {
                         </div>
                       )}
                       {run.smokeStatus && (
-                        <p className="mt-1.5 text-[11px] text-[var(--cw-text-muted)]">
-                          {run.smokeStatus}
-                        </p>
+                        <p className={`mt-1.5 text-[11px] ${smokeCls}`}>{run.smokeStatus}</p>
                       )}
                       {run.reviewSummary && (
-                        <p className="mt-1.5 line-clamp-2 text-[11px] text-[var(--cw-text-muted)]">
+                        <div className="mt-1.5 max-h-36 overflow-y-auto whitespace-pre-wrap rounded-lg bg-[var(--cw-surface)]/50 p-2 text-[11px] text-[var(--cw-text-muted)]">
                           {run.reviewSummary}
-                        </p>
+                        </div>
                       )}
                     </div>
                   );

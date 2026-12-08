@@ -15,6 +15,10 @@ import type {
   GoalStatus,
   GoalTrack,
   Idea,
+  PmoIncident,
+  PmoIncidentCategory,
+  PmoIncidentSeverity,
+  PmoIncidentStatus,
   Project,
   ProjectRuleFile,
   Role,
@@ -25,14 +29,17 @@ import type {
   StageAssignments,
   TaskContextCapsule,
   TaskRun,
+  TaskRunOriginKind,
   TraceStep,
   WorkspaceSpawnMode,
 } from '@coveworker/shared';
 import type { DaemonPaths } from '../config.js';
 import {
+  getSkillPolicyMap,
   mapGoalRow,
   mapIdeaRow,
   mapMessageRow,
+  mapPmoIncidentRow,
   mapProjectRow,
   mapRoleRow,
   mapSessionRow,
@@ -41,7 +48,7 @@ import {
   mapWorktreeRow,
   type DbHandle,
 } from '../db/database.js';
-import { scanSkills } from '../skills/scanner.js';
+import { resolveEffectiveSkillsForRole, scanSkills } from '../skills/scanner.js';
 import type { WorkerRegistry } from '../workers/registry.js';
 import { createWorktree, hasHeadCommit, isGitRepo } from '../workers/worktree.js';
 import { WorktreeWriteLock } from '../workers/write-lock.js';
@@ -172,7 +179,11 @@ export function buildEffectiveSystemPrompt(params: {
 
   if (mergedSkills.size > 0) {
     const lines = Array.from(mergedSkills.values()).map(({ skill, invoked }) => {
-      const badge = invoked ? '[本轮 /显式点名] ' : '';
+      const badge = invoked
+        ? '[本轮 /显式点名] '
+        : skill.tier === 'base'
+          ? '[全局基础] '
+          : '[专才选配] ';
       return `- ${badge}${skill.name}: ${skill.description} (SKILL.md: ${skill.filePath})`;
     });
     sections.push(
@@ -204,8 +215,10 @@ export function buildCliInjectionPreview(params: {
   allSkills: SkillDescriptor[];
   ruleFiles: ProjectRuleFile[];
 }): CliInjectionPreview {
-  const boundSet = new Set(params.role.skillNames ?? []);
-  const boundSkills = params.allSkills.filter((s) => boundSet.has(s.name));
+  const { allBoundSkills: boundSkills } = resolveEffectiveSkillsForRole(
+    params.allSkills,
+    params.role.skillNames ?? []
+  );
   const effectiveSystemPrompt = buildEffectiveSystemPrompt({
     role: params.role,
     project: params.project,
@@ -280,9 +293,102 @@ export function buildBlindAdvisorPrompt(
   ].join('\n');
 }
 
+export function detectGenieBlockerReport(
+  text: string,
+  trace?: CollapsedTrace | null
+): {
+  blocked: boolean;
+  reason?: string;
+} {
+  const trimmed = text.trim();
+  if (!trimmed) return { blocked: false };
+
+  // Strip benign zero-blocker or resolved/historical lines so passing reviews and post-mortems do not false-positive
+  const sanitized = trimmed
+    .replace(/阻断项[（(]\s*0\s*条?[）)]/g, '')
+    .replace(/无阻断项|未发现[^\n]{0,20}阻断/g, '')
+    .replace(
+      /[^\n]{0,30}(?:已解决|已修复|不再阻塞|不再阻断|历史(?:故障|问题|失败|阻塞))[^\n]{0,30}/g,
+      ''
+    );
+
+  const lines = sanitized
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const hardEnvDenialRe =
+    /(interactive approval is unavailable in exec mode|BROWSER_RUNTIME_CONNECT_DENIED|approval request failed|MCP\s*审批限制拦截|无头模式权限被拒)/i;
+  const conclusionBlockedRe =
+    /^(?:#{1,4}\s*|\*{2})?(?:最终)?(?:结论|状态|结果|验收结果)(?:\*{2})?[：:]\s*[^\n]{0,45}(?:阻塞|阻断|未完成|执行失败|无法继续|已中止|被拦截|\bBLOCKED\b)/i;
+  const narrativeBlockedRe =
+    /(?:本轮|本次)(?:任务|验收|执行)?(?:已|仍)?(?:阻塞在|阻断在|阻塞于|阻断于|被阻塞|被阻断|无法继续|执行失败|未完成)/;
+  const headingBlockedRe =
+    /^(?:#{1,4}\s*|\*{2})?(?:阻断复现|阻塞复现|卡点上报|阻断上报|BLOCKER\s*REPORT)(?:\*{2})?(?:\s*$|[：:])/i;
+
+  let matchIndex = lines.findIndex((line) => conclusionBlockedRe.test(line));
+  if (matchIndex === -1) {
+    matchIndex = lines.findIndex((line) => hardEnvDenialRe.test(line));
+  }
+  if (matchIndex === -1) {
+    matchIndex = lines.findIndex((line) => narrativeBlockedRe.test(line));
+  }
+  if (matchIndex === -1) {
+    matchIndex = lines.findIndex((line) => headingBlockedRe.test(line));
+  }
+
+  if (matchIndex !== -1) {
+    const snippetLines = lines.slice(matchIndex, matchIndex + 2).join(' ');
+    const cleanReason = snippetLines.replace(/^[#*\s]+/, '').slice(0, 220);
+    return {
+      blocked: true,
+      reason: cleanReason || '专才汇报当前任务遭遇阻断',
+    };
+  }
+
+  // Fallback: check trailing tool/warning steps for unrecovered hard environment/permission errors
+  const explicitPassRe =
+    /^(?:#{1,4}\s*|\*{2})?(?:最终)?(?:结论|状态|结果|验收结果)(?:\*{2})?[：:]\s*[^\n]{0,30}(?:通过|已完成|成功|准许|PASS\b)/im;
+  if (!explicitPassRe.test(trimmed)) {
+    const tailSteps = (trace?.steps ?? []).slice(-4);
+    const traceHardFailureRe =
+      /(interactive approval is unavailable in exec mode|BROWSER_RUNTIME_CONNECT_DENIED|approval request failed|MCP\s*审批限制拦截|MCP_TOOL_ERROR|permission denied|\bEPERM\b|\bEACCES\b|connect ECONNREFUSED)/i;
+    const hitStep = tailSteps.find(
+      (step) =>
+        (step.kind === 'tool' || step.kind === 'warning') &&
+        traceHardFailureRe.test(`${step.label} ${step.detail ?? ''}`)
+    );
+    if (hitStep) {
+      const snippet = `${hitStep.label}${hitStep.detail ? `：${hitStep.detail}` : ''}`
+        .replace(/\s+/g, ' ')
+        .trim();
+      return {
+        blocked: true,
+        reason: `工具调用遭遇环境/权限阻断：${snippet.slice(0, 180)}`,
+      };
+    }
+  }
+
+  return { blocked: false };
+}
+
+const MAX_AUTO_RESUME_ATTEMPTS = 3;
+const MAX_GRACEFUL_RESUMES_PER_10M = 5;
+const GRACEFUL_RESUME_WINDOW_MS = 10 * 60 * 1000;
+const GRACEFUL_SHUTDOWN_ERROR = 'Daemon graceful shutdown';
+const MAX_RECOVERY_AGE_MS = 24 * 60 * 60 * 1000;
+
 export class PmoOrchestrator {
   private readonly writeLock = new WorktreeWriteLock();
   private readonly pendingDecisionsBySession = new Map<string, string[]>();
+  private readonly wakeTimers = new Map<string, NodeJS.Timeout>();
+  private readonly activeWakeProjects = new Set<string>();
+  private readonly pendingWakeProjects = new Set<string>();
+  private readonly autoWakeTimestamps = new Map<string, number[]>();
+  private autoWakeDebounceMs = 2500;
+  private recoveryTimer: NodeJS.Timeout | null = null;
+  private recoveryRunning = false;
+  private disposed = false;
   private portResolver?: () => number;
 
   constructor(
@@ -294,6 +400,23 @@ export class PmoOrchestrator {
     private readonly heartbeatWatchdog: HeartbeatWatchdog,
     private readonly broadcast?: (event: ServerWsEvent) => void
   ) {}
+
+  setAutoWakeDebounceMs(ms: number): void {
+    this.autoWakeDebounceMs = Math.max(0, ms);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const timer of this.wakeTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.wakeTimers.clear();
+    this.pendingWakeProjects.clear();
+    if (this.recoveryTimer) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = null;
+    }
+  }
 
   setPortResolver(resolver: () => number): void {
     this.portResolver = resolver;
@@ -440,19 +563,33 @@ export class PmoOrchestrator {
     return mapProjectRow(row);
   }
 
-  private buildCompactBoardSummary(projectId: string): string {
+  private buildCompactBoardSummary(
+    projectId: string,
+    options?: { includeIncidents?: boolean }
+  ): string {
     const goals = (
       this.db
         .prepare('SELECT * FROM goals WHERE project_id = ? ORDER BY sort_order ASC LIMIT 12')
         .all(projectId) as Record<string, unknown>[]
     ).map(mapGoalRow);
-    if (goals.length === 0) return '（当前暂无看板目标）';
-    return goals
-      .map(
-        (g) =>
-          `- [${g.horizon}/${g.status}${g.runtimeHealth === 'stalled' ? '/已停滞' : ''}] ${g.title}`
-      )
-      .join('\n');
+    const goalPart =
+      goals.length === 0
+        ? '（当前暂无看板目标）'
+        : goals
+            .map(
+              (g) =>
+                `- [${g.horizon}/${g.status}${g.runtimeHealth === 'stalled' ? '/已停滞' : ''}] ${g.title}`
+            )
+            .join('\n');
+
+    if (options?.includeIncidents === false) return goalPart;
+
+    const openIncidents = this.listOpenIncidents(projectId).slice(0, 5);
+    if (openIncidents.length === 0) return goalPart;
+    const incLines = openIncidents.map(
+      (inc) => `- [${inc.severity}/${inc.category}] ${inc.roleName}：${inc.summary}`
+    );
+    return `${goalPart}\n\n未处理专才异常/阻断：\n${incLines.join('\n')}`;
   }
 
   private ensureMcpConfigIfBuilt(projectId: string): string | null {
@@ -500,6 +637,8 @@ export class PmoOrchestrator {
     extraContextNote?: string;
     streamToChat?: boolean;
     invokedSkills?: SkillDescriptor[];
+    originKind?: TaskRunOriginKind;
+    recoveryAttempt?: number;
   }): Promise<{
     run: TaskRun;
     finalText: string;
@@ -608,8 +747,8 @@ export class PmoOrchestrator {
       .prepare(
         `INSERT INTO task_runs (
           id, session_id, project_id, goal_id, role_id, worker_node_id,
-          engine_id, model, worktree_id, status, started_at, last_heartbeat_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`
+          engine_id, model, worktree_id, status, origin_kind, recovery_attempt, started_at, last_heartbeat_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)`
       )
       .run(
         runId,
@@ -621,6 +760,8 @@ export class PmoOrchestrator {
         resolution.engine.id,
         resolution.model,
         worktreeId,
+        params.originKind ?? 'chat',
+        params.recoveryAttempt ?? 0,
         now,
         now
       );
@@ -679,12 +820,16 @@ export class PmoOrchestrator {
       });
     }
 
-    const skillScan = scanSkills(params.project.repoPath);
-    const boundSkillSet = new Set(params.role.skillNames ?? []);
-    if (params.session.pmoRole === 'task_overview') {
-      boundSkillSet.add('cove-task-orchestrator');
-    }
-    const boundSkills = skillScan.skills.filter((s) => boundSkillSet.has(s.name));
+    const skillScan = scanSkills(params.project.repoPath, {
+      policyMap: getSkillPolicyMap(this.db),
+    });
+    const extraSkillNames =
+      params.session.pmoRole === 'task_overview' ? ['cove-task-orchestrator'] : [];
+    const { allBoundSkills: boundSkills } = resolveEffectiveSkillsForRole(
+      skillScan.skills,
+      params.role.skillNames ?? [],
+      extraSkillNames
+    );
 
     const capsuleMode = params.capsuleMode ?? 'facts_only';
     const capsule =
@@ -732,7 +877,7 @@ export class PmoOrchestrator {
           `任务：「${g.title}」(${g.id}) | 状态：${g.status} | 赛道：${g.track} | 验收：${g.acceptanceMode}`,
           g.staleStages?.length ? `⚠️ 待复测过期阶段：${g.staleStages.join(', ')}` : '',
           `各环节预设协同 Genie：${stageSummary}`,
-          `推进权限：你可根据实际需要跨阶段跳跃协同任意 Genie（用 subagent_spawn 派出、subagent_send 多轮沟通），完成后用 context_publish 沉淀事实并调用 goal_upsert(goalId="${g.id}", status=...) 更新任务进程。`,
+          `推进权限：你可根据实际需要跨阶段跳跃协同任意 Genie（用 subagent_spawn 派出、subagent_send 多轮沟通），完成后用 context_publish 沉淀事实并调用 goal_upsert(goalId="${g.id}", status=...) 更新任务进程。如遇到环境/权限/依赖阻断无法继续，请立即调用 pmo_report(severity="blocker", ...) 上报 PMO，勿静默停滞。`,
         ]
           .filter(Boolean)
           .join('\n');
@@ -1176,6 +1321,1105 @@ export class PmoOrchestrator {
     });
   }
 
+  listOpenIncidents(projectId: string): PmoIncident[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM pmo_incidents WHERE project_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT 20`
+      )
+      .all(projectId) as Record<string, unknown>[];
+    return rows.map(mapPmoIncidentRow);
+  }
+
+  listIncidents(projectId: string, limit = 50): PmoIncident[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM pmo_incidents WHERE project_id = ? ORDER BY created_at DESC LIMIT ?`)
+      .all(projectId, limit) as Record<string, unknown>[];
+    return rows.map(mapPmoIncidentRow);
+  }
+
+  updateIncidentStatus(incidentId: string, status: PmoIncidentStatus): PmoIncident | null {
+    const existing = this.db
+      .prepare('SELECT * FROM pmo_incidents WHERE id = ?')
+      .get(incidentId) as Record<string, unknown> | undefined;
+    if (!existing) return null;
+    const now = Date.now();
+    this.db
+      .prepare('UPDATE pmo_incidents SET status = ?, updated_at = ? WHERE id = ?')
+      .run(status, now, incidentId);
+    const updated = mapPmoIncidentRow(
+      this.db.prepare('SELECT * FROM pmo_incidents WHERE id = ?').get(incidentId) as Record<
+        string,
+        unknown
+      >
+    );
+    this.broadcast?.({
+      type: 'board:updated',
+      payload: { projectId: updated.projectId },
+    });
+    return updated;
+  }
+
+  private buildOpenIncidentsPromptSection(
+    projectId: string,
+    preFetchedIncidents?: PmoIncident[]
+  ): string {
+    const openIncidents = preFetchedIncidents ?? this.listOpenIncidents(projectId).slice(0, 8);
+    if (openIncidents.length === 0) return '';
+    const lines = openIncidents.map((inc) => {
+      const goalRow = inc.goalId
+        ? (this.db.prepare('SELECT title FROM goals WHERE id = ?').get(inc.goalId) as
+            | { title: string }
+            | undefined)
+        : undefined;
+      const scope = goalRow ? `任务「${goalRow.title}」(${inc.goalId})` : inc.sessionId || '独立会话';
+      const detailText = inc.detail ? `｜详情：${inc.detail.replace(/\s+/g, ' ').trim().slice(0, 180)}` : '';
+      return `- [${inc.id}] (${inc.severity}/${inc.category}) ${inc.roleName} @ ${scope}：${inc.summary}${detailText}`;
+    });
+    return `[待关注专才异常 / 阻断事件（请主动评估处理、重派或生成决策卡）]\n${lines.join('\n')}`;
+  }
+
+  private acknowledgeShownIncidents(projectId: string, incidents: PmoIncident[]): void {
+    if (incidents.length === 0) return;
+    const now = Date.now();
+    const ackStmt = this.db.prepare(
+      `UPDATE pmo_incidents
+       SET status = 'acknowledged',
+           pmo_woken_at = COALESCE(pmo_woken_at, ?),
+           updated_at = ?
+       WHERE id = ? AND status = 'open'`
+    );
+    for (const inc of incidents) {
+      ackStmt.run(now, now, inc.id);
+    }
+    this.broadcast?.({
+      type: 'board:updated',
+      payload: { projectId },
+    });
+  }
+
+  reportIncidentToPmo(input: {
+    projectId: string;
+    goalId?: string | null;
+    sessionId?: string | null;
+    runId?: string | null;
+    roleId?: string | null;
+    roleName: string;
+    severity: PmoIncidentSeverity;
+    category: PmoIncidentCategory;
+    summary: string;
+    detail?: string | null;
+    wakePmo?: boolean;
+  }): PmoIncident {
+    if (input.runId) {
+      const existing = this.db
+        .prepare(
+          `SELECT * FROM pmo_incidents WHERE run_id = ? AND category = ? AND status = 'open' LIMIT 1`
+        )
+        .get(input.runId, input.category) as Record<string, unknown> | undefined;
+      if (existing) {
+        return mapPmoIncidentRow(existing);
+      }
+    }
+
+    const id = `inc-${randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    const cleanSummary = input.summary.replace(/\s+/g, ' ').trim().slice(0, 400) || '专才运行异常';
+    const cleanDetail = input.detail ? input.detail.trim().slice(0, 4000) : null;
+    const primary = this.getPrimaryPmoSession(input.projectId);
+    const isSelfPrimary = Boolean(primary && input.sessionId && input.sessionId === primary.id);
+
+    this.db
+      .prepare(
+        `INSERT INTO pmo_incidents (
+          id, project_id, goal_id, session_id, run_id, role_id, role_name,
+          severity, category, summary, detail, status, pmo_notified_at, pmo_woken_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, NULL, ?, ?)`
+      )
+      .run(
+        id,
+        input.projectId,
+        input.goalId ?? null,
+        input.sessionId ?? null,
+        input.runId ?? null,
+        input.roleId ?? null,
+        input.roleName,
+        input.severity,
+        input.category,
+        cleanSummary,
+        cleanDetail,
+        primary && !isSelfPrimary ? now : null,
+        now,
+        now
+      );
+
+    const incident = mapPmoIncidentRow(
+      this.db.prepare('SELECT * FROM pmo_incidents WHERE id = ?').get(id) as Record<string, unknown>
+    );
+
+    if (primary && !isSelfPrimary) {
+      const goalRow = input.goalId
+        ? (this.db.prepare('SELECT title FROM goals WHERE id = ?').get(input.goalId) as
+            | { title: string }
+            | undefined)
+        : undefined;
+      const severityIcon =
+        input.severity === 'blocker' || input.severity === 'error'
+          ? '🚨'
+          : input.severity === 'warning'
+            ? '⚠️'
+            : 'ℹ️';
+      const detailSnippet = cleanDetail
+        ? `\n> ${cleanDetail.replace(/\s+/g, ' ').trim().slice(0, 220)}`
+        : '';
+      this.insertMessage({
+        sessionId: primary.id,
+        senderType: 'system',
+        roleId: input.roleId ?? null,
+        content: `${severityIcon} **${input.roleName}**${goalRow ? `（任务「${goalRow.title}」）` : ''}遇到问题：${cleanSummary}${detailSnippet}`,
+        metadata: {
+          kind: 'pmo_escalation',
+          incidentId: incident.id,
+          severity: input.severity,
+          category: input.category,
+          goalId: input.goalId ?? null,
+          sourceSessionId: input.sessionId ?? null,
+          roleId: input.roleId ?? null,
+          roleName: input.roleName,
+        },
+      });
+    }
+
+    this.broadcast?.({
+      type: 'board:updated',
+      payload: { projectId: input.projectId },
+    });
+
+    const shouldTriggerWake =
+      !this.disposed &&
+      input.wakePmo !== false &&
+      Boolean(primary) &&
+      !isSelfPrimary &&
+      (input.severity === 'blocker' ||
+        input.severity === 'error' ||
+        (input.severity === 'warning' && input.category === 'stalled'));
+
+    if (shouldTriggerWake) {
+      this.schedulePrimaryPmoWake(input.projectId);
+    }
+
+    return incident;
+  }
+
+  handleRunStalled(run: TaskRun): void {
+    const primary = this.getPrimaryPmoSession(run.projectId);
+    if (primary && run.sessionId === primary.id) return;
+    const role = this.listRoles().find((r) => r.id === run.roleId);
+    const roleName = role?.name || run.roleId;
+    this.reportIncidentToPmo({
+      projectId: run.projectId,
+      goalId: run.goalId ?? null,
+      sessionId: run.sessionId,
+      runId: run.id,
+      roleId: run.roleId,
+      roleName,
+      severity: 'warning',
+      category: 'stalled',
+      summary: '任务运行已停滞（超过心跳阈值无响应）',
+      detail: `runId=${run.id}, engine=${run.engineId}, model=${run.model || 'default'}`,
+      wakePmo: true,
+    });
+  }
+
+  schedulePrimaryPmoWake(projectId: string): void {
+    if (this.disposed) return;
+    const primary = this.getPrimaryPmoSession(projectId);
+    if (!primary || primary.pmoRole === 'archived_readonly') return;
+
+    const busyRun = this.db
+      .prepare(
+        `SELECT id FROM task_runs WHERE session_id = ? AND status IN ('running', 'queued') LIMIT 1`
+      )
+      .get(primary.id) as { id: string } | undefined;
+    if (busyRun || this.activeWakeProjects.has(projectId)) {
+      this.pendingWakeProjects.add(projectId);
+      return;
+    }
+
+    const existingTimer = this.wakeTimers.get(projectId);
+    if (existingTimer) clearTimeout(existingTimer);
+
+    const timer = setTimeout(() => {
+      this.wakeTimers.delete(projectId);
+      void this.runPrimaryPmoWake(projectId);
+    }, this.autoWakeDebounceMs);
+    timer.unref?.();
+    this.wakeTimers.set(projectId, timer);
+  }
+
+  private async runPrimaryPmoWake(projectId: string): Promise<void> {
+    if (this.disposed) return;
+    const primary = this.getPrimaryPmoSession(projectId);
+    if (!primary || primary.pmoRole === 'archived_readonly') return;
+
+    const busyRun = this.db
+      .prepare(
+        `SELECT id FROM task_runs WHERE session_id = ? AND status IN ('running', 'queued') LIMIT 1`
+      )
+      .get(primary.id) as { id: string } | undefined;
+    if (busyRun || this.activeWakeProjects.has(projectId)) {
+      this.pendingWakeProjects.add(projectId);
+      return;
+    }
+
+    const openUnwoken = (
+      this.db
+        .prepare(
+          `SELECT * FROM pmo_incidents
+           WHERE project_id = ? AND status = 'open' AND pmo_woken_at IS NULL
+           ORDER BY created_at ASC LIMIT 10`
+        )
+        .all(projectId) as Record<string, unknown>[]
+    ).map(mapPmoIncidentRow);
+
+    if (openUnwoken.length === 0) return;
+
+    const now = Date.now();
+    const fiveMinAgo = now - 5 * 60_000;
+    const recentWakes = (this.autoWakeTimestamps.get(projectId) ?? []).filter(
+      (ts) => ts > fiveMinAgo
+    );
+    if (recentWakes.length >= 3) {
+      this.autoWakeTimestamps.set(projectId, recentWakes);
+      const markWoken = this.db.prepare('UPDATE pmo_incidents SET pmo_woken_at = ? WHERE id = ?');
+      for (const inc of openUnwoken) {
+        markWoken.run(now, inc.id);
+      }
+      this.insertMessage({
+        sessionId: primary.id,
+        senderType: 'system',
+        content: '⏸️ 5 分钟内已连续自动唤醒 PMO 3 次，暂缓自动触发以避免循环；请查看上方异常上报并人工介入。',
+        metadata: { kind: 'pmo_wake_throttled' },
+      });
+      return;
+    }
+
+    recentWakes.push(now);
+    this.autoWakeTimestamps.set(projectId, recentWakes);
+    this.activeWakeProjects.add(projectId);
+
+    const markWokenStmt = this.db.prepare('UPDATE pmo_incidents SET pmo_woken_at = ? WHERE id = ?');
+    for (const inc of openUnwoken) {
+      markWokenStmt.run(now, inc.id);
+    }
+
+    const project = this.getProjectOrThrow(projectId);
+    const roles = this.listRoles();
+    const pmoRole =
+      roles.find((r) => r.id === primary.roleId) || roles.find((r) => r.isCoordinator) || roles[0];
+
+    this.db
+      .prepare(`UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ?`)
+      .run(now, primary.id);
+    this.broadcast?.({
+      type: 'session:updated',
+      payload: { session: this.getSessionOrThrow(primary.id) },
+    });
+
+    try {
+      const incidentDigest = openUnwoken
+        .map((inc) => {
+          const gTitle = inc.goalId
+            ? (
+                this.db.prepare('SELECT title FROM goals WHERE id = ?').get(inc.goalId) as
+                  | { title: string }
+                  | undefined
+              )?.title
+            : undefined;
+          const scope = gTitle ? `任务「${gTitle}」(${inc.goalId})` : inc.sessionId || '独立会话';
+          const detailLine = inc.detail
+            ? `\n  详情：${inc.detail.replace(/\s+/g, ' ').trim().slice(0, 320)}`
+            : '';
+          return `- [${inc.id}] **${inc.roleName}** @ ${scope}（${inc.severity}/${inc.category}）：${inc.summary}${detailLine}`;
+        })
+        .join('\n');
+
+      const wakePrompt = [
+        `【PMO 异常自动唤醒 · 专才问题同步】`,
+        `项目：${project.name} (${project.repoPath})`,
+        `以下专才或 Task Lead 在执行中遇到阻断/异常，请你作为 PMO 立即知悉并决策处置：`,
+        incidentDigest,
+        `请按第一性原理快速判断：\n1. 若可通过调整派工、切换策略/角色或调用 lead_dispatch / subagent_send 自主解决，可直接协调推进；\n2. 若涉及环境/登录/外部依赖/方向风险需人类确认，请用 decision_create 生成决策卡或用简洁人话向用户说明卡点与恢复建议；\n3. 切勿假装成功，也不要对同一卡点无脑死循环重试。`,
+      ].join('\n\n');
+
+      const res = await this.dispatchRoleTask({
+        session: primary,
+        project,
+        role: pmoRole,
+        prompt: wakePrompt,
+        resumeSessionId: primary.externalSessionId,
+        useWorktree: false,
+        streamToChat: true,
+        originKind: 'pmo_wake',
+      });
+
+      this.saveRoleReplyMessage({
+        sessionId: primary.id,
+        roleId: pmoRole.id,
+        content: res.finalText,
+        collapsedTrace: res.trace,
+        metadata: {
+          kind: 'pmo_escalation_response',
+          incidentIds: openUnwoken.map((i) => i.id),
+          degradedNotice: res.degradedNotice,
+        },
+      });
+
+      this.acknowledgeShownIncidents(projectId, openUnwoken);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (!this.disposed && !/aborted/i.test(errMsg)) {
+        this.insertMessage({
+          sessionId: primary.id,
+          senderType: 'system',
+          content: `⚠️ PMO 自动响应专才异常时执行失败：${errMsg}`,
+          metadata: { kind: 'pmo_wake_error' },
+        });
+      }
+    } finally {
+      this.activeWakeProjects.delete(projectId);
+      if (!this.disposed) {
+        try {
+          this.db
+            .prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?`)
+            .run(Date.now(), primary.id);
+          this.broadcast?.({
+            type: 'session:updated',
+            payload: { session: this.getSessionOrThrow(primary.id) },
+          });
+        } catch {
+          // Ignore if DB already closed during shutdown
+        }
+        if (this.pendingWakeProjects.delete(projectId)) {
+          this.schedulePrimaryPmoWake(projectId);
+        }
+      }
+    }
+  }
+
+  markInterruptedRunsForRecovery(now = Date.now()): number {
+    this.db
+      .prepare(
+        `UPDATE task_runs
+         SET status = 'cancelled',
+             finished_at = ?,
+             error = COALESCE(error, 'Daemon restarted'),
+             recovery_status = 'pending'
+         WHERE status IN ('running', 'queued', 'stalled')`
+      )
+      .run(now);
+    this.db
+      .prepare(
+        `UPDATE sessions SET status = 'idle', updated_at = ? WHERE status IN ('running', 'stalled')`
+      )
+      .run(now);
+    this.db
+      .prepare(
+        `UPDATE goals SET active_run_id = NULL, runtime_health = 'idle', updated_at = ?
+         WHERE active_run_id IS NOT NULL OR runtime_health != 'idle'`
+      )
+      .run(now);
+    const row = this.db
+      .prepare(`SELECT COUNT(*) as c FROM task_runs WHERE recovery_status = 'pending'`)
+      .get() as { c: number };
+    return row.c;
+  }
+
+  markGracefulShutdownInterruptedRuns(now = Date.now()): number {
+    try {
+      this.db
+        .prepare(
+          `UPDATE task_runs
+           SET status = 'cancelled',
+               finished_at = ?,
+               error = COALESCE(error, ?),
+               recovery_status = 'pending'
+           WHERE status IN ('running', 'queued', 'stalled')`
+        )
+        .run(now, GRACEFUL_SHUTDOWN_ERROR);
+      this.db
+        .prepare(
+          `UPDATE sessions SET status = 'idle', updated_at = ? WHERE status IN ('running', 'stalled')`
+        )
+        .run(now);
+      this.db
+        .prepare(
+          `UPDATE goals SET active_run_id = NULL, runtime_health = 'idle', updated_at = ?
+           WHERE active_run_id IS NOT NULL OR runtime_health != 'idle'`
+        )
+        .run(now);
+      const row = this.db
+        .prepare(`SELECT COUNT(*) as c FROM task_runs WHERE recovery_status = 'pending'`)
+        .get() as { c: number };
+      return row.c;
+    } catch {
+      return 0;
+    }
+  }
+
+  clearPendingRecoveryForSession(sessionId: string): void {
+    this.db
+      .prepare(
+        `UPDATE task_runs SET recovery_status = 'skipped' WHERE session_id = ? AND recovery_status = 'pending'`
+      )
+      .run(sessionId);
+  }
+
+  listPendingRecoveryRuns(): TaskRun[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM task_runs WHERE recovery_status = 'pending' ORDER BY started_at DESC`
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(mapTaskRunRow);
+  }
+
+  scheduleStartupRecovery(params: { delayMs?: number; waitFor?: Promise<unknown> } = {}): void {
+    if (this.disposed || process.env.COVE_AUTO_RESUME === '0') return;
+    if (this.listPendingRecoveryRuns().length === 0) return;
+
+    const delayMs = Math.max(0, params.delayMs ?? 1200);
+    const waitFor = params.waitFor ?? Promise.resolve();
+
+    void waitFor
+      .catch(() => undefined)
+      .then(() => {
+        if (this.disposed) return;
+        if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+        this.recoveryTimer = setTimeout(() => {
+          this.recoveryTimer = null;
+          void this.recoverInterruptedRuns();
+        }, delayMs);
+        this.recoveryTimer.unref?.();
+      });
+  }
+
+  async resumeSessionTurn(
+    sessionId: string,
+    options?: {
+      reason?: string;
+      interruptedRunId?: string;
+      recoveryAttempt?: number;
+      isAutoResume?: boolean;
+      isGracefulShutdown?: boolean;
+      extraProgressNote?: string;
+    }
+  ): Promise<{
+    status: 'completed' | 'failed' | 'skipped';
+    finalText?: string;
+    handoffSummary?: string;
+    error?: string;
+  }> {
+    if (this.disposed) return { status: 'skipped' };
+
+    const session = this.getSessionOrThrow(sessionId);
+    if (
+      session.archived ||
+      session.mode === 'side_ask' ||
+      session.pmoRole === 'side_ask' ||
+      session.pmoRole === 'archived_readonly'
+    ) {
+      this.clearPendingRecoveryForSession(sessionId);
+      return { status: 'skipped' };
+    }
+
+    const activeRun = this.db
+      .prepare(
+        `SELECT id FROM task_runs WHERE session_id = ? AND status IN ('running', 'queued') LIMIT 1`
+      )
+      .get(sessionId) as { id: string } | undefined;
+    if (activeRun) {
+      return { status: 'skipped' };
+    }
+
+    const project = this.getProjectOrThrow(session.projectId);
+    const roles = this.listRoles();
+    const role = this.resolveSessionRole(session, roles);
+
+    const lastUserMsg = this.db
+      .prepare(
+        `SELECT content FROM messages WHERE session_id = ? AND sender_type = 'user' ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(sessionId) as { content: string } | undefined;
+
+    let originalPrompt = lastUserMsg?.content?.trim() || '';
+    if (!originalPrompt && session.goalId) {
+      const gRow = this.db
+        .prepare('SELECT title, description FROM goals WHERE id = ?')
+        .get(session.goalId) as { title: string; description: string } | undefined;
+      if (gRow) {
+        originalPrompt = `${gRow.title}${gRow.description ? `\n${gRow.description}` : ''}`;
+      }
+    }
+    if (!originalPrompt && session.pmoRole === 'primary') {
+      const openInc = this.listOpenIncidents(project.id);
+      if (openInc.length > 0) {
+        originalPrompt = '请继续处理上方未完结的专才异常/阻断事件并向用户汇报进展。';
+      }
+    }
+    if (!originalPrompt) {
+      this.clearPendingRecoveryForSession(sessionId);
+      return { status: 'skipped' };
+    }
+
+    const recoveryAttempt = options?.recoveryAttempt ?? 0;
+    const isAutoResume = options?.isAutoResume ?? recoveryAttempt > 0;
+    const isGracefulShutdown = Boolean(options?.isGracefulShutdown);
+
+    this.db
+      .prepare(
+        `UPDATE task_runs SET recovery_status = 'resumed' WHERE session_id = ? AND recovery_status = 'pending'`
+      )
+      .run(sessionId);
+
+    this.db
+      .prepare(`UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ?`)
+      .run(Date.now(), sessionId);
+    this.broadcast?.({
+      type: 'session:updated',
+      payload: { session: this.getSessionOrThrow(sessionId) },
+    });
+
+    const resumeNotice = isAutoResume
+      ? isGracefulShutdown
+        ? '🔄 服务平滑重启后已自动续跑中断任务'
+        : `🔄 服务重启后已自动续跑中断任务（第 ${recoveryAttempt}/${MAX_AUTO_RESUME_ATTEMPTS} 次恢复）`
+      : '🔄 已手动续跑当前任务';
+
+    this.insertMessage({
+      sessionId,
+      senderType: 'system',
+      content: resumeNotice,
+      metadata: {
+        kind: 'auto_resume_notice',
+        interruptedRunId: options?.interruptedRunId ?? null,
+        recoveryAttempt,
+        gracefulShutdown: isGracefulShutdown,
+        manual: !isAutoResume,
+      },
+    });
+
+    const shownOpenIncidents =
+      session.pmoRole === 'primary' ? this.listOpenIncidents(project.id).slice(0, 8) : [];
+    const incidentSection =
+      session.pmoRole === 'primary'
+        ? this.buildOpenIncidentsPromptSection(project.id, shownOpenIncidents)
+        : '';
+    const promptHeader = isAutoResume
+      ? isGracefulShutdown
+        ? '服务平滑重启自动续跑'
+        : `服务重启自动续跑（第 ${recoveryAttempt}/${MAX_AUTO_RESUME_ATTEMPTS} 次恢复）`
+      : '手动续跑任务';
+    const originalPromptSection =
+      session.externalSessionId && originalPrompt.length > 420
+        ? `[中断前的原任务摘要（已复用原上下文线程，完整指令见上文）]\n${originalPrompt.slice(0, 400).trim()}…`
+        : `[中断前的原任务指令]\n${originalPrompt}`;
+    const resumePrompt = [
+      `【系统通知 · ${promptHeader}】`,
+      options?.reason || '上一轮执行因 Daemon 重启意外中断。',
+      '请先快速核查当前工作区状态（如 git status、已有文件改动、context_read 上下文胶囊或看板状态），确认上一轮已完成的部分，避免重复改动或重复创建资源，然后接着完成原任务直到收口。',
+      incidentSection,
+      options?.extraProgressNote || '',
+      originalPromptSection,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const useWorktree =
+      role.permission !== 'read_only' &&
+      (Boolean(session.worktreeId) ||
+        (Boolean(session.goalId) && role.permission === 'worktree_write'));
+
+    try {
+      const res = await this.dispatchRoleTask({
+        session,
+        project,
+        role,
+        prompt: resumePrompt,
+        goalId: session.goalId ?? null,
+        permissionPreset: role.permission === 'read_only' ? 'read_only' : 'auto',
+        resumeSessionId: session.externalSessionId,
+        useWorktree,
+        streamToChat: true,
+        originKind: isAutoResume ? 'auto_resume' : 'chat',
+        recoveryAttempt,
+      });
+
+      const saved = this.saveRoleReplyMessage({
+        sessionId,
+        roleId: role.id,
+        content: res.finalText,
+        collapsedTrace: res.trace,
+        metadata: {
+          kind: 'auto_resume_reply',
+          resumedFromRunId: options?.interruptedRunId ?? null,
+          recoveryAttempt,
+          degradedNotice: res.degradedNotice,
+        },
+      });
+
+      if (saved && session.pmoRole === 'primary' && shownOpenIncidents.length > 0) {
+        this.acknowledgeShownIncidents(project.id, shownOpenIncidents);
+      }
+
+      if (session.pmoRole !== 'primary') {
+        const blocker = detectGenieBlockerReport(res.finalText, res.trace);
+        if (blocker.blocked) {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId: session.goalId ?? null,
+            sessionId,
+            runId: res.run.id,
+            roleId: role.id,
+            roleName: role.name,
+            severity: 'blocker',
+            category: 'self_reported_blocker',
+            summary: blocker.reason || `${role.name} 续跑后汇报遇到阻断`,
+            detail: res.handoffSummary,
+            wakePmo: true,
+          });
+        } else if (!saved) {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId: session.goalId ?? null,
+            sessionId,
+            runId: res.run.id,
+            roleId: role.id,
+            roleName: role.name,
+            severity: 'error',
+            category: 'empty_reply',
+            summary: '重启续跑未返回有效文本输出',
+            wakePmo: true,
+          });
+        } else {
+          const brief = (res.handoffSummary || res.finalText)
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 140);
+          if (session.pmoRole === 'task_genie' && session.goalId) {
+            const overview = this.ensureTaskOverviewSession(session.goalId);
+            this.insertMessage({
+              sessionId: overview.id,
+              senderType: 'system',
+              roleId: role.id,
+              content: `✅ **${role.name}**（\`${sessionId}\`）重启续跑已完成：${brief || '已输出结论'}`,
+              metadata: {
+                kind: 'subagent_visibility_receipt',
+                childSessionId: sessionId,
+                parentSessionId: session.parentSessionId ?? overview.id,
+              },
+            });
+          }
+          this.notifyPrimaryPmo(
+            project.id,
+            `✅ **${role.name}**（任务「${session.title}」）重启续跑已完成：${brief || '已输出结论'}`,
+            {
+              goalId: session.goalId ?? null,
+              sourceSessionId: sessionId,
+              event: 'auto_resume_completed',
+            }
+          );
+        }
+      }
+
+      return {
+        status: 'completed',
+        finalText: res.finalText,
+        handoffSummary: res.handoffSummary,
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (!this.disposed && !/aborted/i.test(errMsg)) {
+        this.insertMessage({
+          sessionId,
+          senderType: 'system',
+          content: `⚠️ 重启续跑执行失败：${errMsg}`,
+          metadata: { kind: 'chat_error', roleId: role.id },
+        });
+        if (session.pmoRole !== 'primary') {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId: session.goalId ?? null,
+            sessionId,
+            roleId: role.id,
+            roleName: role.name,
+            severity: 'error',
+            category: 'runtime_error',
+            summary: `重启续跑失败：${errMsg.slice(0, 200)}`,
+            detail: errMsg,
+            wakePmo: true,
+          });
+        }
+      }
+      return { status: 'failed', error: errMsg };
+    } finally {
+      if (!this.disposed) {
+        try {
+          this.db
+            .prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?`)
+            .run(Date.now(), sessionId);
+          this.broadcast?.({
+            type: 'session:updated',
+            payload: { session: this.getSessionOrThrow(sessionId) },
+          });
+        } catch {
+          // Ignore if DB already closed
+        }
+      }
+    }
+  }
+
+  async recoverInterruptedRuns(options?: { maxConcurrency?: number }): Promise<{
+    resumedSessionIds: string[];
+    skippedSessionIds: string[];
+    exhaustedSessionIds: string[];
+  }> {
+    if (this.recoveryRunning || this.disposed) {
+      return { resumedSessionIds: [], skippedSessionIds: [], exhaustedSessionIds: [] };
+    }
+    this.recoveryRunning = true;
+
+    const resumedSessionIds: string[] = [];
+    const skippedSessionIds: string[] = [];
+    const exhaustedSessionIds: string[] = [];
+
+    try {
+      const now = Date.now();
+      const pendingRuns = this.listPendingRecoveryRuns();
+      if (pendingRuns.length === 0) {
+        return { resumedSessionIds, skippedSessionIds, exhaustedSessionIds };
+      }
+
+      const markRunStatus = this.db.prepare(
+        `UPDATE task_runs SET recovery_status = ? WHERE id = ?`
+      );
+
+      // Deduplicate by session_id (newest run wins; older pending rows are skipped)
+      const newestBySession = new Map<string, TaskRun>();
+      for (const run of pendingRuns) {
+        if (!newestBySession.has(run.sessionId)) {
+          newestBySession.set(run.sessionId, run);
+        } else {
+          markRunStatus.run('skipped', run.id);
+        }
+      }
+
+      type RecoveryCandidate = {
+        run: TaskRun;
+        session: Session;
+        nextAttempt: number;
+        isGraceful: boolean;
+      };
+      const eligible: RecoveryCandidate[] = [];
+
+      for (const [sessionId, run] of newestBySession.entries()) {
+        const sessRow = this.db
+          .prepare('SELECT * FROM sessions WHERE id = ?')
+          .get(sessionId) as Record<string, unknown> | undefined;
+        const session = sessRow ? mapSessionRow(sessRow) : null;
+
+        if (
+          !session ||
+          session.archived ||
+          session.mode === 'side_ask' ||
+          session.pmoRole === 'side_ask' ||
+          session.pmoRole === 'archived_readonly'
+        ) {
+          markRunStatus.run('skipped', run.id);
+          skippedSessionIds.push(sessionId);
+          continue;
+        }
+
+        const ageMs = now - (run.lastHeartbeatAt || run.startedAt);
+        if (ageMs > MAX_RECOVERY_AGE_MS) {
+          markRunStatus.run('skipped', run.id);
+          skippedSessionIds.push(sessionId);
+          continue;
+        }
+
+        if (session.goalId) {
+          const gRow = this.db
+            .prepare('SELECT status FROM goals WHERE id = ?')
+            .get(session.goalId) as { status: string } | undefined;
+          if (!gRow || gRow.status === 'done' || gRow.status === 'needs_decision') {
+            markRunStatus.run('skipped', run.id);
+            skippedSessionIds.push(sessionId);
+            continue;
+          }
+          const pendingDec = this.db
+            .prepare(`SELECT id FROM decisions WHERE goal_id = ? AND status = 'pending' LIMIT 1`)
+            .get(session.goalId) as { id: string } | undefined;
+          if (pendingDec) {
+            markRunStatus.run('skipped', run.id);
+            skippedSessionIds.push(sessionId);
+            continue;
+          }
+        }
+
+        const isGraceful = run.error === GRACEFUL_SHUTDOWN_ERROR;
+        const prevAttempts = run.recoveryAttempt ?? 0;
+
+        if (isGraceful) {
+          const recentGraceful = this.db
+            .prepare(
+              `SELECT COUNT(*) as c FROM task_runs
+               WHERE session_id = ? AND origin_kind = 'auto_resume' AND started_at >= ?`
+            )
+            .get(sessionId, now - GRACEFUL_RESUME_WINDOW_MS) as { c: number };
+          if (recentGraceful.c >= MAX_GRACEFUL_RESUMES_PER_10M) {
+            markRunStatus.run('exhausted', run.id);
+            exhaustedSessionIds.push(sessionId);
+            this.insertMessage({
+              sessionId,
+              senderType: 'system',
+              content: `⏸️ 该任务在 10 分钟内已因重启自动续跑 ${MAX_GRACEFUL_RESUMES_PER_10M} 次，为防循环已暂停自动续跑，请人工检查后手动继续。`,
+              metadata: { kind: 'auto_resume_exhausted', interruptedRunId: run.id },
+            });
+            const roles = this.listRoles();
+            const role = this.resolveSessionRole(session, roles);
+            this.reportIncidentToPmo({
+              projectId: session.projectId,
+              goalId: session.goalId ?? null,
+              sessionId,
+              runId: run.id,
+              roleId: role.id,
+              roleName: role.name,
+              severity: 'error',
+              category: 'runtime_error',
+              summary: `10 分钟内连续重启自动续跑达 ${MAX_GRACEFUL_RESUMES_PER_10M} 次上限，已暂停自动恢复`,
+              detail: `sessionId=${sessionId}, lastRunId=${run.id}`,
+              wakePmo: session.pmoRole !== 'primary',
+            });
+            continue;
+          }
+          eligible.push({ run, session, nextAttempt: prevAttempts, isGraceful: true });
+          continue;
+        }
+
+        if (prevAttempts >= MAX_AUTO_RESUME_ATTEMPTS) {
+          markRunStatus.run('exhausted', run.id);
+          exhaustedSessionIds.push(sessionId);
+          this.insertMessage({
+            sessionId,
+            senderType: 'system',
+            content: `⏸️ 该任务在连续 ${MAX_AUTO_RESUME_ATTEMPTS} 次重启续跑后仍被中断，已暂停自动续跑，请人工检查后手动继续。`,
+            metadata: { kind: 'auto_resume_exhausted', interruptedRunId: run.id },
+          });
+          const roles = this.listRoles();
+          const role = this.resolveSessionRole(session, roles);
+          this.reportIncidentToPmo({
+            projectId: session.projectId,
+            goalId: session.goalId ?? null,
+            sessionId,
+            runId: run.id,
+            roleId: role.id,
+            roleName: role.name,
+            severity: 'error',
+            category: 'runtime_error',
+            summary: `连续 ${MAX_AUTO_RESUME_ATTEMPTS} 次重启自动续跑均中断，已暂停自动恢复`,
+            detail: `sessionId=${sessionId}, lastRunId=${run.id}`,
+            wakePmo: session.pmoRole !== 'primary',
+          });
+          continue;
+        }
+
+        eligible.push({ run, session, nextAttempt: prevAttempts + 1, isGraceful: false });
+      }
+
+      if (eligible.length === 0 || this.disposed) {
+        return { resumedSessionIds, skippedSessionIds, exhaustedSessionIds };
+      }
+
+      // Notify each affected project's Primary PMO once before launching workers
+      const byProject = new Map<string, RecoveryCandidate[]>();
+      for (const item of eligible) {
+        if (item.session.pmoRole === 'primary') continue;
+        const list = byProject.get(item.session.projectId) ?? [];
+        list.push(item);
+        byProject.set(item.session.projectId, list);
+      }
+      for (const [projectId, items] of byProject.entries()) {
+        this.notifyPrimaryPmo(
+          projectId,
+          `🔄 服务已重启，正在自动续跑 ${items.length} 个中断任务：${items
+            .map((x) => `「${x.session.title}」`)
+            .join('、')}`,
+          { event: 'auto_resume_started', count: items.length }
+        );
+      }
+
+      const maxConcurrency = Math.max(1, options?.maxConcurrency ?? 4);
+      let activeCount = 0;
+      const waitQueue: Array<() => void> = [];
+      const runWithLimit = async <T>(fn: () => Promise<T>): Promise<T> => {
+        if (activeCount >= maxConcurrency) {
+          await new Promise<void>((resolve) => waitQueue.push(resolve));
+        }
+        activeCount += 1;
+        try {
+          return await fn();
+        } finally {
+          activeCount -= 1;
+          const next = waitQueue.shift();
+          next?.();
+        }
+      };
+
+      const tier1 = eligible.filter((c) => c.session.pmoRole === 'task_genie');
+      const tier2 = eligible.filter(
+        (c) => c.session.pmoRole !== 'task_genie' && c.session.pmoRole !== 'primary'
+      );
+      const tier3 = eligible.filter((c) => c.session.pmoRole === 'primary');
+
+      const tier1SummariesByKey = new Map<string, string[]>();
+      const projectOutcomes = new Map<string, string[]>();
+
+      const recordOutcome = (
+        c: RecoveryCandidate,
+        res: { status: string; handoffSummary?: string; error?: string }
+      ) => {
+        if (res.status !== 'skipped') {
+          resumedSessionIds.push(c.session.id);
+        }
+        const summaryText =
+          res.status === 'completed'
+            ? (res.handoffSummary || '已完成').replace(/\s+/g, ' ').trim().slice(0, 140)
+            : res.error || res.status;
+        const line = `- [${c.session.title} (${c.session.id})]: ${res.status} — ${summaryText}`;
+        const projList = projectOutcomes.get(c.session.projectId) ?? [];
+        projList.push(line);
+        projectOutcomes.set(c.session.projectId, projList);
+
+        if (c.session.parentSessionId) {
+          const pList = tier1SummariesByKey.get(`sess:${c.session.parentSessionId}`) ?? [];
+          pList.push(line);
+          tier1SummariesByKey.set(`sess:${c.session.parentSessionId}`, pList);
+        }
+        if (c.session.goalId) {
+          const gList = tier1SummariesByKey.get(`goal:${c.session.goalId}`) ?? [];
+          gList.push(line);
+          tier1SummariesByKey.set(`goal:${c.session.goalId}`, gList);
+        }
+      };
+
+      // Group non-primary recovery into per-goal/parent units so unrelated goals resume in parallel
+      // without waiting on a slow leaf subagent in another goal.
+      const tier2UnitKeyBySessionId = new Map<string, string>();
+      const unitsMap = new Map<
+        string,
+        { children: RecoveryCandidate[]; parents: RecoveryCandidate[] }
+      >();
+      const ensureUnit = (key: string) => {
+        let unit = unitsMap.get(key);
+        if (!unit) {
+          unit = { children: [], parents: [] };
+          unitsMap.set(key, unit);
+        }
+        return unit;
+      };
+
+      for (const c of tier2) {
+        const key = c.session.goalId ? `goal:${c.session.goalId}` : `sess:${c.session.id}`;
+        tier2UnitKeyBySessionId.set(c.session.id, key);
+        ensureUnit(key).parents.push(c);
+      }
+
+      for (const c of tier1) {
+        const key =
+          (c.session.parentSessionId && tier2UnitKeyBySessionId.get(c.session.parentSessionId)) ||
+          (c.session.goalId
+            ? `goal:${c.session.goalId}`
+            : c.session.parentSessionId
+              ? `sess:${c.session.parentSessionId}`
+              : `solo:${c.session.id}`);
+        ensureUnit(key).children.push(c);
+      }
+
+      await Promise.all(
+        Array.from(unitsMap.values()).map(async (unit) => {
+          if (unit.children.length > 0) {
+            await Promise.all(
+              unit.children.map((c) =>
+                runWithLimit(async () => {
+                  if (this.disposed) return;
+                  const res = await this.resumeSessionTurn(c.session.id, {
+                    interruptedRunId: c.run.id,
+                    recoveryAttempt: c.nextAttempt,
+                    isAutoResume: true,
+                    isGracefulShutdown: c.isGraceful,
+                  });
+                  recordOutcome(c, res);
+                })
+              )
+            );
+          }
+
+          if (unit.parents.length > 0 && !this.disposed) {
+            await Promise.all(
+              unit.parents.map((c) =>
+                runWithLimit(async () => {
+                  if (this.disposed) return;
+                  const childNotes = [
+                    ...(tier1SummariesByKey.get(`sess:${c.session.id}`) ?? []),
+                    ...(c.session.goalId
+                      ? tier1SummariesByKey.get(`goal:${c.session.goalId}`) ?? []
+                      : []),
+                  ];
+                  const uniqueNotes = Array.from(new Set(childNotes));
+                  const extraProgressNote =
+                    uniqueNotes.length > 0
+                      ? `[服务重启续跑 · 子任务最新进展]\n${uniqueNotes.join('\n')}`
+                      : undefined;
+                  const res = await this.resumeSessionTurn(c.session.id, {
+                    interruptedRunId: c.run.id,
+                    recoveryAttempt: c.nextAttempt,
+                    isAutoResume: true,
+                    isGracefulShutdown: c.isGraceful,
+                    extraProgressNote,
+                  });
+                  recordOutcome(c, res);
+                })
+              )
+            );
+          }
+        })
+      );
+
+      // Tier 3: Primary PMO sessions resume last with consolidated child progress
+      for (const c of tier3) {
+        if (this.disposed) break;
+        const notes = projectOutcomes.get(c.session.projectId) ?? [];
+        const extraProgressNote =
+          notes.length > 0
+            ? `[服务重启续跑 · 已续跑任务最新进展]\n${notes.join('\n')}`
+            : undefined;
+        const res = await this.resumeSessionTurn(c.session.id, {
+          interruptedRunId: c.run.id,
+          recoveryAttempt: c.nextAttempt,
+          isAutoResume: true,
+          isGracefulShutdown: c.isGraceful,
+          extraProgressNote,
+        });
+        if (res.status !== 'skipped') {
+          resumedSessionIds.push(c.session.id);
+        }
+      }
+
+      return { resumedSessionIds, skippedSessionIds, exhaustedSessionIds };
+    } finally {
+      this.recoveryRunning = false;
+    }
+  }
+
   rotatePrimaryPmo(projectId: string): {
     previous: Session | null;
     current: Session;
@@ -1577,6 +2821,7 @@ export class PmoOrchestrator {
           capsuleMode,
           extraContextNote: `[Subagent 隔离配置] parentSessionId=${parent.id}, spawnDepth=${nextDepth}, contextMode=${contextMode}, workspaceMode=${workspaceMode}`,
           streamToChat: true,
+          originKind: 'subagent_spawn',
         });
 
         this.saveRoleReplyMessage({
@@ -1604,6 +2849,45 @@ export class PmoOrchestrator {
               parentSessionId: parent.id,
             },
           });
+        } else if (input.wait === false && parent.pmoRole === 'task_overview') {
+          const brief = (res.handoffSummary || res.finalText).replace(/\s+/g, ' ').trim().slice(0, 140);
+          this.insertMessage({
+            sessionId: parent.id,
+            senderType: 'system',
+            roleId: resolvedRole.id,
+            content: `✅ **${resolvedRole.name}**（\`${childId}\`）已完成：${brief || '已输出结论'}`,
+            metadata: {
+              kind: 'subagent_visibility_receipt',
+              childSessionId: childId,
+              parentSessionId: parent.id,
+            },
+          });
+        }
+
+        const primary = this.getPrimaryPmoSession(project.id);
+        const shouldWake = input.wait === false;
+        const blocker = detectGenieBlockerReport(res.finalText, res.trace);
+        if (blocker.blocked) {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId: effectiveGoalId,
+            sessionId: childId,
+            runId: res.run.id,
+            roleId: resolvedRole.id,
+            roleName: resolvedRole.name,
+            severity: 'blocker',
+            category: 'self_reported_blocker',
+            summary: blocker.reason || 'Subagent 汇报遇到阻断，任务未完成',
+            detail: res.handoffSummary,
+            wakePmo: shouldWake,
+          });
+        } else if (input.wait === false && parent.pmoRole === 'primary' && primary) {
+          const brief = (res.handoffSummary || res.finalText).replace(/\s+/g, ' ').trim().slice(0, 140);
+          this.notifyPrimaryPmo(
+            project.id,
+            `✅ **${resolvedRole.name}**（\`${childId}\`）已完成异步任务：${brief || '已输出结论'}`,
+            { goalId: effectiveGoalId, sourceSessionId: childId, event: 'subagent_async_completed' }
+          );
         }
 
         const latestChild = this.getSessionOrThrow(childId);
@@ -1637,6 +2921,32 @@ export class PmoOrchestrator {
               childSessionId: childId,
               parentSessionId: parent.id,
             },
+          });
+        } else if (input.wait === false && parent.pmoRole === 'task_overview') {
+          this.insertMessage({
+            sessionId: parent.id,
+            senderType: 'system',
+            roleId: resolvedRole.id,
+            content: `⚠️ **${resolvedRole.name}**（\`${childId}\`）执行失败：${errMsg}`,
+            metadata: {
+              kind: 'subagent_visibility_receipt',
+              childSessionId: childId,
+              parentSessionId: parent.id,
+            },
+          });
+        }
+        if (!/aborted/i.test(errMsg)) {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId: effectiveGoalId,
+            sessionId: childId,
+            roleId: resolvedRole.id,
+            roleName: resolvedRole.name,
+            severity: 'error',
+            category: 'runtime_error',
+            summary: `Subagent 执行失败：${errMsg.slice(0, 200)}`,
+            detail: errMsg,
+            wakePmo: input.wait === false,
           });
         }
         return {
@@ -1716,6 +3026,7 @@ export class PmoOrchestrator {
           resumeSessionId: child.externalSessionId,
           useWorktree: Boolean(child.worktreeId) && role.permission !== 'read_only',
           streamToChat: true,
+          originKind: 'subagent_send',
         });
 
         this.saveRoleReplyMessage({
@@ -1728,6 +3039,23 @@ export class PmoOrchestrator {
             degradedNotice: res.degradedNotice,
           },
         });
+
+        const blocker = detectGenieBlockerReport(res.finalText, res.trace);
+        if (blocker.blocked) {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId: child.goalId ?? null,
+            sessionId: childSessionId,
+            runId: res.run.id,
+            roleId: role.id,
+            roleName: role.name,
+            severity: 'blocker',
+            category: 'self_reported_blocker',
+            summary: blocker.reason || 'Subagent 汇报遇到阻断，任务未完成',
+            detail: res.handoffSummary,
+            wakePmo: input.wait === false,
+          });
+        }
 
         return {
           childSessionId,
@@ -1743,6 +3071,20 @@ export class PmoOrchestrator {
           content: `⚠️ Subagent 续接失败：${errMsg}`,
           metadata: { kind: 'subagent_error' },
         });
+        if (!/aborted/i.test(errMsg)) {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId: child.goalId ?? null,
+            sessionId: childSessionId,
+            roleId: role.id,
+            roleName: role.name,
+            severity: 'error',
+            category: 'runtime_error',
+            summary: `Subagent 续接失败：${errMsg.slice(0, 200)}`,
+            detail: errMsg,
+            wakePmo: input.wait === false,
+          });
+        }
         return {
           childSessionId,
           status: 'failed' as const,
@@ -1807,6 +3149,10 @@ export class PmoOrchestrator {
       },
     });
 
+    const primary = this.getPrimaryPmoSession(project.id);
+    const shouldWake =
+      input.wait === false || Boolean(primary && input.parentSessionId !== primary.id);
+
     const runLead = async () => {
       try {
         const res = await this.dispatchRoleTask({
@@ -1819,6 +3165,7 @@ export class PmoOrchestrator {
           resumeSessionId: overview.externalSessionId,
           useWorktree: leadRole.permission === 'worktree_write',
           streamToChat: true,
+          originKind: 'lead_dispatch',
         });
 
         this.saveRoleReplyMessage({
@@ -1831,6 +3178,30 @@ export class PmoOrchestrator {
             degradedNotice: res.degradedNotice,
           },
         });
+
+        const blocker = detectGenieBlockerReport(res.finalText, res.trace);
+        if (blocker.blocked) {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId,
+            sessionId: overview.id,
+            runId: res.run.id,
+            roleId: leadRole.id,
+            roleName: leadRole.name,
+            severity: 'blocker',
+            category: 'self_reported_blocker',
+            summary: blocker.reason || 'Task Lead 汇报遇到阻断，任务未完成',
+            detail: res.handoffSummary,
+            wakePmo: shouldWake,
+          });
+        } else if (input.wait === false) {
+          const brief = (res.handoffSummary || res.finalText).replace(/\s+/g, ' ').trim().slice(0, 140);
+          this.notifyPrimaryPmo(
+            project.id,
+            `✅ Task Lead **${leadRole.name}**（任务「${overview.title}」）已完成本轮执行：${brief || '已输出结论'}`,
+            { goalId, sourceSessionId: overview.id, event: 'lead_async_completed' }
+          );
+        }
 
         return {
           goalId,
@@ -1848,6 +3219,20 @@ export class PmoOrchestrator {
           content: `⚠️ Task Lead 调度失败：${errMsg}`,
           metadata: { kind: 'chat_error', roleId: leadRole.id },
         });
+        if (!/aborted/i.test(errMsg)) {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId,
+            sessionId: overview.id,
+            roleId: leadRole.id,
+            roleName: leadRole.name,
+            severity: 'error',
+            category: 'runtime_error',
+            summary: `Task Lead 调度失败：${errMsg.slice(0, 200)}`,
+            detail: errMsg,
+            wakePmo: shouldWake,
+          });
+        }
         return {
           goalId,
           overviewSessionId: overview.id,
@@ -2146,9 +3531,15 @@ export class PmoOrchestrator {
     }
 
     const project = this.getProjectOrThrow(session.projectId);
+    this.clearPendingRecoveryForSession(sessionId);
+    if (session.pmoRole === 'primary') {
+      this.autoWakeTimestamps.delete(project.id);
+    }
     const roles = this.listRoles();
     const mentionedRoles = parseRoleMentions(input.content, roles);
-    const scannedSkills = scanSkills(project.repoPath);
+    const scannedSkills = scanSkills(project.repoPath, {
+      policyMap: getSkillPolicyMap(this.db),
+    });
     const invokedSkills = parseSkillMentions(input.content, scannedSkills.skills);
 
     const userMessage = this.insertMessage({
@@ -2269,7 +3660,38 @@ export class PmoOrchestrator {
             degradedNotice: res.degradedNotice,
           },
         });
-        if (savedDirect) assistantMessages.push(savedDirect);
+        if (savedDirect) {
+          assistantMessages.push(savedDirect);
+          const blocker = detectGenieBlockerReport(res.finalText, res.trace);
+          if (blocker.blocked) {
+            this.reportIncidentToPmo({
+              projectId: project.id,
+              goalId: activeGoalId,
+              sessionId,
+              runId: res.run.id,
+              roleId: targetRole.id,
+              roleName: targetRole.name,
+              severity: 'blocker',
+              category: 'self_reported_blocker',
+              summary: blocker.reason || `${targetRole.name} 汇报遇到阻断，任务未完成`,
+              detail: res.handoffSummary,
+              wakePmo: false,
+            });
+          }
+        } else {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId: activeGoalId,
+            sessionId,
+            runId: res.run.id,
+            roleId: targetRole.id,
+            roleName: targetRole.name,
+            severity: 'error',
+            category: 'empty_reply',
+            summary: '本轮调用未返回有效文本输出',
+            wakePmo: false,
+          });
+        }
 
         // Append 1-line receipt back into the task's PMO Overview stream so PMO never loses sync
         const overview = this.ensureTaskOverviewSession(activeGoalId);
@@ -2296,17 +3718,32 @@ export class PmoOrchestrator {
 
       // Pure direct chat (force worktree isolation whenever a writable Genie operates inside a task)
       if (externalMentions.length === 0) {
+        const shownOpenIncidents =
+          session.pmoRole === 'primary' ? this.listOpenIncidents(project.id).slice(0, 8) : [];
+        const incidentSection =
+          session.pmoRole === 'primary'
+            ? this.buildOpenIncidentsPromptSection(project.id, shownOpenIncidents)
+            : '';
+        const boardSummary = this.buildCompactBoardSummary(project.id, {
+          includeIncidents: session.pmoRole !== 'primary',
+        });
         const prompt = session.externalSessionId
           ? [
-              `当前看板快照：\n${this.buildCompactBoardSummary(project.id)}`,
+              incidentSection,
+              `当前看板快照：\n${boardSummary}`,
               `用户消息：\n${promptInput.content}`,
-            ].join('\n\n')
+            ]
+              .filter(Boolean)
+              .join('\n\n')
           : [
               `项目：${project.name} (${project.repoPath})`,
               `第一性原理：\n${project.firstPrinciples}`,
-              `当前看板快照：\n${this.buildCompactBoardSummary(project.id)}`,
+              incidentSection,
+              `当前看板快照：\n${boardSummary}`,
               `用户消息：\n${promptInput.content}`,
-            ].join('\n\n');
+            ]
+              .filter(Boolean)
+              .join('\n\n');
 
         const forceTaskWorktree =
           Boolean(activeGoalId) &&
@@ -2334,7 +3771,43 @@ export class PmoOrchestrator {
           collapsedTrace: res.trace,
           metadata: res.degradedNotice ? { degradedNotice: res.degradedNotice } : null,
         });
-        if (saved) assistantMessages.push(saved);
+        if (saved) {
+          assistantMessages.push(saved);
+          if (session.pmoRole === 'primary' && shownOpenIncidents.length > 0) {
+            this.acknowledgeShownIncidents(project.id, shownOpenIncidents);
+          }
+          if (session.pmoRole !== 'primary') {
+            const blocker = detectGenieBlockerReport(res.finalText, res.trace);
+            if (blocker.blocked) {
+              this.reportIncidentToPmo({
+                projectId: project.id,
+                goalId: activeGoalId,
+                sessionId,
+                runId: res.run.id,
+                roleId: targetRole.id,
+                roleName: targetRole.name,
+                severity: 'blocker',
+                category: 'self_reported_blocker',
+                summary: blocker.reason || `${targetRole.name} 汇报遇到阻断，任务未完成`,
+                detail: res.handoffSummary,
+                wakePmo: false,
+              });
+            }
+          }
+        } else if (session.pmoRole !== 'primary') {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId: activeGoalId,
+            sessionId,
+            runId: res.run.id,
+            roleId: targetRole.id,
+            roleName: targetRole.name,
+            severity: 'error',
+            category: 'empty_reply',
+            summary: '本轮调用未返回有效文本输出',
+            wakePmo: false,
+          });
+        }
         return { userMessage, assistantMessages, runs };
       }
 
@@ -2517,6 +3990,24 @@ export class PmoOrchestrator {
           content: `⚠️ 本轮执行失败：${errMsg}`,
           metadata: { kind: 'chat_error', roleId: targetRole.id },
         });
+        if (
+          session.pmoRole !== 'primary' &&
+          session.mode !== 'side_ask' &&
+          session.pmoRole !== 'side_ask'
+        ) {
+          this.reportIncidentToPmo({
+            projectId: project.id,
+            goalId: activeGoalId,
+            sessionId,
+            roleId: targetRole.id,
+            roleName: targetRole.name,
+            severity: 'error',
+            category: 'runtime_error',
+            summary: `专才对话执行失败：${errMsg.slice(0, 200)}`,
+            detail: errMsg,
+            wakePmo: false,
+          });
+        }
       }
       throw err;
     } finally {
@@ -2527,6 +4018,9 @@ export class PmoOrchestrator {
         type: 'session:updated',
         payload: { session: this.getSessionOrThrow(sessionId) },
       });
+      if (session.pmoRole === 'primary' && this.pendingWakeProjects.delete(project.id)) {
+        this.schedulePrimaryPmoWake(project.id);
+      }
     }
   }
 

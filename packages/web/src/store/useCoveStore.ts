@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type {
+  AppUpdateState,
   ChatAttachment,
   ChatMessage,
   Decision,
@@ -11,6 +12,7 @@ import type {
   Idea,
   LoopJob,
   PlanItem,
+  PmoIncident,
   Project,
   ProjectRuleFile,
   QuotaWindowSummary,
@@ -19,6 +21,7 @@ import type {
   ServerWsEvent,
   Session,
   SkillDescriptor,
+  SkillTier,
   SubagentTraceInfo,
   TaskRun,
   TraceStep,
@@ -29,6 +32,14 @@ import { api } from '../lib/api';
 
 export type NavTab = 'chat' | 'board' | 'ideas' | 'roles' | 'skills' | 'engines' | 'delivery';
 export type RightPaneTab = 'overview' | 'review' | 'side_ask';
+
+function formatUpdateApiError(err: unknown, fallback: string): string {
+  const msg = err instanceof Error ? err.message : fallback;
+  if (/404/.test(msg)) {
+    return '当前运行的 Daemon 版本较旧，暂不支持自动更新接口，请重启本地 Daemon / CoveStack 后重试';
+  }
+  return msg;
+}
 
 export interface StreamingDraft {
   runId: string;
@@ -109,6 +120,7 @@ interface CoveState {
   decisions: Decision[];
   worktrees: WorktreeRecord[];
   activeRuns: TaskRun[];
+  openIncidents: PmoIncident[];
   deliveryRuns: DeliveryRun[];
   channels: RemoteChannelConfig[];
   loops: LoopJob[];
@@ -127,6 +139,9 @@ interface CoveState {
   editingRole: Role | null;
   creatingRole: boolean;
   setupWizardStep: 1 | 2 | null;
+  appUpdate: AppUpdateState | null;
+  pendingUpdateReload: boolean;
+  lastNotifiedRemoteCommit: string | null;
 
   setTheme: (t: 'dark' | 'light') => void;
   toggleTheme: () => void;
@@ -145,8 +160,17 @@ interface CoveState {
   selectProject: (projectId: string) => Promise<void>;
   refreshBoard: (projectId?: string) => Promise<void>;
   refreshSkills: (projectId?: string) => Promise<void>;
+  updateSkillPolicy: (skillName: string, tier: SkillTier) => Promise<void>;
+  resolveIncident: (incidentId: string) => Promise<void>;
   refreshEnginesAndQuota: () => Promise<void>;
   refreshRoles: () => Promise<void>;
+  refreshUpdateState: () => Promise<void>;
+  checkForUpdates: (silent?: boolean) => Promise<AppUpdateState | null>;
+  applyAppUpdate: (autoStash?: boolean) => Promise<AppUpdateState | null>;
+  updateAutoCheckConfig: (patch: {
+    autoCheckEnabled?: boolean;
+    checkIntervalMs?: number;
+  }) => Promise<AppUpdateState | null>;
   updateProject: (
     projectId: string,
     body: { name?: string; repoPath?: string; defaultBranch?: string }
@@ -218,6 +242,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   decisions: [],
   worktrees: [],
   activeRuns: [],
+  openIncidents: [],
   deliveryRuns: [],
   channels: [],
   loops: [],
@@ -236,6 +261,9 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   editingRole: null,
   creatingRole: false,
   setupWizardStep: null,
+  appUpdate: null,
+  pendingUpdateReload: false,
+  lastNotifiedRemoteCommit: null,
 
   setSetupWizardStep: (step) => set({ setupWizardStep: step }),
 
@@ -272,13 +300,14 @@ export const useCoveStore = create<CoveState>((set, get) => ({
     document.documentElement.setAttribute('data-theme', get().theme);
     set({ loading: true });
     try {
-      const [projects, roles, engines, quotas, workers, channels] = await Promise.all([
+      const [projects, roles, engines, quotas, workers, channels, appUpdate] = await Promise.all([
         api.getProjects(),
         api.getRoles(),
         api.getEngines(),
         api.getQuota(),
         api.getWorkers(),
         api.getChannels(),
+        api.getUpdateState().catch(() => null),
       ]);
       const currentId = get().activeProjectId;
       const savedId = localStorage.getItem('cove-active-project');
@@ -295,6 +324,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         quotas,
         workers,
         channels,
+        appUpdate,
         daemonOnline: true,
       });
       await get().selectProject(activeProjectId);
@@ -331,6 +361,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
       decisions: board.decisions,
       worktrees: board.worktrees,
       activeRuns: board.activeRuns,
+      openIncidents: board.openIncidents ?? [],
       deliveryRuns,
       sessions,
       skills: skillScan.skills,
@@ -367,6 +398,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
       decisions: board.decisions,
       worktrees: board.worktrees,
       activeRuns: board.activeRuns,
+      openIncidents: board.openIncidents ?? [],
     }));
   },
 
@@ -389,6 +421,22 @@ export const useCoveStore = create<CoveState>((set, get) => ({
     if (!pid) return;
     const res = await api.getSkills(pid);
     set({ skills: res.skills, ruleFiles: res.ruleFiles });
+  },
+
+  updateSkillPolicy: async (skillName, tier) => {
+    await api.updateSkillPolicy(skillName, tier);
+    await get().refreshSkills();
+    get().showToast(
+      tier === 'base'
+        ? `已将 /${skillName} 设为全局基础 Skill（所有 Genie 默认启用）`
+        : `已将 /${skillName} 改为特殊专才 Skill（按 Genie 单独选配）`
+    );
+  },
+
+  resolveIncident: async (incidentId) => {
+    await api.updateIncidentStatus(incidentId, 'resolved');
+    await get().refreshBoard();
+    get().showToast('已将该专才异常标记为已处理');
   },
 
   updateProject: async (projectId, body) => {
@@ -817,6 +865,72 @@ export const useCoveStore = create<CoveState>((set, get) => ({
     get().showToast('已停止当前任务');
   },
 
+  refreshUpdateState: async () => {
+    try {
+      const update = await api.getUpdateState();
+      set({ appUpdate: update });
+    } catch {
+      // ignore transient error
+    }
+  },
+
+  checkForUpdates: async (silent = false) => {
+    try {
+      const update = await api.checkForUpdates();
+      set({
+        appUpdate: update,
+        ...(update.hasUpdate && update.remoteCommit
+          ? { lastNotifiedRemoteCommit: update.remoteCommit }
+          : {}),
+      });
+      if (!silent) {
+        if (update.phase === 'available') {
+          get().showToast(`发现 GitHub 新版本（落后 ${update.behindCount} 个提交）`);
+        } else if (update.phase === 'up_to_date') {
+          get().showToast('当前已是最新版本');
+        } else if (update.phase === 'error') {
+          get().showToast(update.lastError || '检查更新失败');
+        } else if (update.phase === 'unsupported') {
+          get().showToast(update.lastError || '当前环境不支持自动更新');
+        }
+      }
+      return update;
+    } catch (err) {
+      if (!silent) {
+        get().showToast(formatUpdateApiError(err, '检查更新失败'));
+      }
+      return null;
+    }
+  },
+
+  applyAppUpdate: async (autoStash = false) => {
+    try {
+      const update = await api.applyUpdate({ autoStash });
+      set({
+        appUpdate: update,
+        ...(update.phase === 'restarting' ? { pendingUpdateReload: true } : {}),
+      });
+      return update;
+    } catch (err) {
+      get().showToast(formatUpdateApiError(err, '一键更新失败'));
+      return null;
+    }
+  },
+
+  updateAutoCheckConfig: async (patch) => {
+    try {
+      const update = await api.updateUpdaterConfig(patch);
+      set({ appUpdate: update });
+      get().showToast(
+        update.autoCheckEnabled ? '已开启定时检测更新' : '已暂停定时检测更新'
+      );
+      return update;
+    } catch (err) {
+      get().showToast(formatUpdateApiError(err, '更新配置失败'));
+      return null;
+    }
+  },
+
   connectWs: () => {
     let closed = false;
     let hasDisconnected = false;
@@ -832,15 +946,21 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         set({ daemonOnline: true });
         if (hasDisconnected) {
           hasDisconnected = false;
+          if (get().pendingUpdateReload) {
+            set({ pendingUpdateReload: false });
+            setTimeout(() => window.location.reload(), 250);
+            return;
+          }
           set({ streamingBySession: {}, sendingSessionIds: {} });
           void get().selectProject(get().activeProjectId);
+          void get().refreshUpdateState();
         }
       };
       ws.onclose = () => {
         if (!closed) {
           hasDisconnected = true;
           set({ daemonOnline: false });
-          reconnectTimer = setTimeout(connect, 2500);
+          reconnectTimer = setTimeout(connect, get().pendingUpdateReload ? 1200 : 2500);
         }
       };
 
@@ -1055,6 +1175,29 @@ export const useCoveStore = create<CoveState>((set, get) => ({
             case 'loop:updated':
               void api.getLoops().then((loops) => set({ loops })).catch(() => {});
               break;
+            case 'system:update': {
+              const update = event.payload.update;
+              const prevNotified = get().lastNotifiedRemoteCommit;
+              set({
+                appUpdate: update,
+                ...(update.phase === 'restarting' ? { pendingUpdateReload: true } : {}),
+                ...(update.hasUpdate && update.remoteCommit
+                  ? { lastNotifiedRemoteCommit: update.remoteCommit }
+                  : {}),
+              });
+              if (
+                update.hasUpdate &&
+                update.remoteCommit &&
+                update.remoteCommit !== prevNotified
+              ) {
+                get().showToast(
+                  `检测到 GitHub 新版本（${update.remoteShortCommit || '新提交'}，落后 ${update.behindCount} 个提交）`
+                );
+              } else if (update.phase === 'updated') {
+                get().showToast('CoveStack 已更新至最新版本');
+              }
+              break;
+            }
             case 'run:status': {
               const run = event.payload.run;
               if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') {

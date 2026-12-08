@@ -197,6 +197,24 @@ export interface DeliveryProfile {
   healthcheckUrl?: string;
 }
 
+export type GhCliStatus = 'authed' | 'unauthenticated' | 'not_installed' | 'error';
+
+export interface DeliveryDiagnostics {
+  projectName: string;
+  repoPath: string;
+  repoExists: boolean;
+  isGitRepo: boolean;
+  currentBranch: string | null;
+  remoteName: string | null;
+  remoteUrl: string | null;
+  detectedGithubRepo: string | null;
+  githubRepoMismatch: boolean;
+  ghCliInstalled: boolean;
+  ghCliAuthed: boolean;
+  ghCliStatus: GhCliStatus;
+  ghCliMessage: string;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -370,6 +388,15 @@ export type TaskRunStatus =
   | 'failed'
   | 'cancelled';
 
+export type TaskRunRecoveryStatus = 'pending' | 'resumed' | 'skipped' | 'exhausted';
+export type TaskRunOriginKind =
+  | 'chat'
+  | 'lead_dispatch'
+  | 'subagent_spawn'
+  | 'subagent_send'
+  | 'pmo_wake'
+  | 'auto_resume';
+
 export interface TaskRun {
   id: string;
   sessionId: string;
@@ -381,6 +408,9 @@ export interface TaskRun {
   model?: string | null;
   worktreeId?: string | null;
   status: TaskRunStatus;
+  originKind?: TaskRunOriginKind;
+  recoveryStatus?: TaskRunRecoveryStatus | null;
+  recoveryAttempt?: number;
   startedAt: number;
   lastHeartbeatAt: number;
   finishedAt?: number | null;
@@ -422,6 +452,7 @@ export interface ProjectBoardSnapshot {
   decisions: Decision[];
   worktrees: WorktreeRecord[];
   activeRuns: TaskRun[];
+  openIncidents?: PmoIncident[];
 }
 
 export interface DbGuardFinding {
@@ -478,14 +509,44 @@ export interface RemoteChannelConfig {
 }
 
 export type SkillScope = 'global' | 'project';
+export type SkillTier = 'base' | 'specialized';
 
 export interface SkillDescriptor {
   name: string;
   description: string;
   scope: SkillScope;
+  tier?: SkillTier;
   source: string;
   filePath: string;
   dirPath: string;
+}
+
+export type PmoIncidentSeverity = 'info' | 'warning' | 'blocker' | 'error';
+export type PmoIncidentStatus = 'open' | 'acknowledged' | 'resolved';
+export type PmoIncidentCategory =
+  | 'runtime_error'
+  | 'stalled'
+  | 'empty_reply'
+  | 'self_reported_blocker'
+  | 'mcp_escalation';
+
+export interface PmoIncident {
+  id: string;
+  projectId: string;
+  goalId?: string | null;
+  sessionId?: string | null;
+  runId?: string | null;
+  roleId?: string | null;
+  roleName: string;
+  severity: PmoIncidentSeverity;
+  category: PmoIncidentCategory;
+  summary: string;
+  detail?: string | null;
+  status: PmoIncidentStatus;
+  pmoNotifiedAt?: number | null;
+  pmoWokenAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface ProjectRuleFile {
@@ -517,4 +578,71 @@ export interface ChatAttachment {
   mimeType: string;
   size: number;
   isImage: boolean;
+}
+
+export type AppUpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'updating'
+  | 'restarting'
+  | 'updated'
+  | 'error'
+  | 'unsupported';
+
+export type AppUpdateStep =
+  | 'fetching'
+  | 'stashing'
+  | 'pulling'
+  | 'installing'
+  | 'building'
+  | 'unstashing'
+  | 'restarting';
+
+export interface AppUpdateCommit {
+  sha: string;
+  shortSha: string;
+  subject: string;
+  author: string;
+  date: string;
+}
+
+export interface AppUpdateState {
+  phase: AppUpdatePhase;
+  supported: boolean;
+  repoDir: string | null;
+  repoSlug: string | null;
+  repoUrl: string | null;
+  compareUrl: string | null;
+  remoteName: string;
+  branch: string;
+  currentVersion: string;
+  localCommit: string | null;
+  localShortCommit: string | null;
+  localCommitSubject: string | null;
+  localCommitDate: string | null;
+  remoteCommit: string | null;
+  remoteShortCommit: string | null;
+  remoteCommitSubject: string | null;
+  remoteCommitDate: string | null;
+  behindCount: number;
+  aheadCount: number;
+  hasUpdate: boolean;
+  pendingCommits: AppUpdateCommit[];
+  dirtyWorkingTree: boolean;
+  dirtyFileCount: number;
+  needsInstall: boolean;
+  needsDesktopRebuild: boolean;
+  autoCheckEnabled: boolean;
+  checkIntervalMs: number;
+  lastCheckedAt: number | null;
+  nextCheckAt: number | null;
+  step: AppUpdateStep | null;
+  stepLabel: string | null;
+  lastUpdatedAt: number | null;
+  lastError: string | null;
+  lastOutputTail: string | null;
+  stashRef: string | null;
+  restartRequired: boolean;
 }

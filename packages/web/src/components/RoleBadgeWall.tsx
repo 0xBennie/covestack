@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { ChevronDown, ChevronRight, Eye, Plus, Shield, Sparkles, Terminal, X } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Check, ChevronDown, ChevronRight, Eye, Globe, Plus, Shield, Sparkles, Terminal, X } from 'lucide-react';
 import type {
   CliInjectionPreview,
   EngineConfig,
@@ -17,6 +17,7 @@ export const RoleBadgeWall: React.FC = () => {
   const {
     roles,
     engines,
+    skills,
     activeRuns,
     editingRole,
     setEditingRole,
@@ -29,6 +30,10 @@ export const RoleBadgeWall: React.FC = () => {
 
   const engineMap = new Map(engines.map((e) => [e.id, e]));
   const busyRoleIds = new Set(activeRuns.map((r) => r.roleId));
+  const baseSkillNames = useMemo(
+    () => new Set(skills.filter((s) => s.tier === 'base').map((s) => s.name)),
+    [skills]
+  );
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -65,6 +70,10 @@ export const RoleBadgeWall: React.FC = () => {
           {roles.map((role) => {
             const eng = engineMap.get(role.primaryEngineId);
             const isBusy = busyRoleIds.has(role.id);
+            const baseCount = baseSkillNames.size;
+            const specialCount = (role.skillNames ?? []).filter(
+              (n) => !baseSkillNames.has(n)
+            ).length;
             return (
               <div
                 key={role.id}
@@ -140,9 +149,11 @@ export const RoleBadgeWall: React.FC = () => {
                           总控
                         </span>
                       )}
-                      {(role.skillNames?.length ?? 0) > 0 && (
+                      {(baseCount > 0 || specialCount > 0) && (
                         <span className="rounded-md bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-400">
-                          {role.skillNames.length} skills
+                          {specialCount > 0
+                            ? `基础${baseCount}+专配${specialCount}`
+                            : `基础 ${baseCount} skills`}
                         </span>
                       )}
                     </div>
@@ -218,6 +229,18 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
 }) => {
   const { skills, activeProjectId, showToast } = useCoveStore();
   const isNew = !role;
+  const baseSkills = useMemo(
+    () => skills.filter((s) => s.tier === 'base'),
+    [skills]
+  );
+  const specializedSkills = useMemo(
+    () => skills.filter((s) => s.tier !== 'base'),
+    [skills]
+  );
+  const baseNameSet = useMemo(
+    () => new Set(baseSkills.map((s) => s.name)),
+    [baseSkills]
+  );
   const [name, setName] = useState(role?.name || '');
   const [slug, setSlug] = useState(role?.slug || '');
   const [title, setTitle] = useState(role?.title || '');
@@ -230,7 +253,9 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
   const [primaryModel, setPrimaryModel] = useState(role?.primaryModel || 'gemini-4-neon-medium');
   const [primaryEffort, setPrimaryEffort] = useState(role?.primaryEffort || 'medium');
   const [fallbackChain, setFallbackChain] = useState<FallbackTarget[]>(role?.fallbackChain || []);
-  const [skillNames, setSkillNames] = useState<string[]>(role?.skillNames || []);
+  const [skillNames, setSkillNames] = useState<string[]>(() =>
+    (role?.skillNames || []).filter((n) => !baseNameSet.has(n))
+  );
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [injectionPreview, setInjectionPreview] = useState<CliInjectionPreview | null>(null);
@@ -586,44 +611,75 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
             />
           </div>
 
-          {/* Skills Binding */}
-          <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] p-3">
-            <div className="mb-2 flex items-center justify-between">
+          {/* Two-Tier Skills Binding */}
+          <div className="space-y-3 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 font-medium text-[var(--cw-text)]">
-                <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-                绑定 Skills（渐进式索引注入，{skillNames.length} 已选）
+                <Globe className="h-3.5 w-3.5 text-emerald-400" />
+                全局基础 Skills（全员默认生效 · {baseSkills.length} 项）
               </span>
               <span className="text-[10.5px] text-[var(--cw-text-faint)]">
-                仅传名称与 SKILL.md 路径，省 Token
+                所有 Genie 自动注入，可在「设置 → 技能库」调整全局基础项
               </span>
             </div>
-            {skills.length === 0 ? (
+            {baseSkills.length === 0 ? (
               <p className="text-[11px] text-[var(--cw-text-faint)]">
-                暂未发现可用 CLI Skill；仍可在聊天中使用 /skill-name 触发。
+                当前未设置全局基础 Skill。
               </p>
             ) : (
               <div className="flex flex-wrap gap-1.5">
-                {skills.map((sk) => {
-                  const selected = skillNames.includes(sk.name);
-                  return (
-                    <button
-                      key={`${sk.source}:${sk.name}`}
-                      type="button"
-                      onClick={() => toggleSkill(sk.name)}
-                      title={sk.description}
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] transition ${
-                        selected
-                          ? 'border-amber-400/60 bg-amber-500/15 text-[var(--cw-text)]'
-                          : 'border-[var(--cw-border)] bg-[var(--cw-bg)]/40 text-[var(--cw-text-muted)] hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]'
-                      }`}
-                    >
-                      <span>/{sk.name}</span>
-                      <span className="text-[9.5px] opacity-65">{sk.source}</span>
-                    </button>
-                  );
-                })}
+                {baseSkills.map((sk) => (
+                  <span
+                    key={`base:${sk.name}`}
+                    title={sk.description}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2 py-1 font-mono text-[11px] text-[var(--cw-text)]"
+                  >
+                    <Check className="h-3 w-3 text-emerald-400" />
+                    <span>/{sk.name}</span>
+                    <span className="text-[9.5px] text-emerald-400/80">全员默认</span>
+                  </span>
+                ))}
               </div>
             )}
+
+            <div className="border-t border-[var(--cw-border)]/70 pt-2.5">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="flex items-center gap-1.5 font-medium text-[var(--cw-text)]">
+                  <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                  专才特殊 Skills（当前 Genie 选配 · {skillNames.length} 已选）
+                </span>
+                <span className="text-[10.5px] text-[var(--cw-text-faint)]">
+                  仅传名称与 SKILL.md 路径，省 Token
+                </span>
+              </div>
+              {specializedSkills.length === 0 ? (
+                <p className="text-[11px] text-[var(--cw-text-faint)]">
+                  暂无额外的特殊专才 Skill；仍可在聊天中使用 /skill-name 触发。
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {specializedSkills.map((sk) => {
+                    const selected = skillNames.includes(sk.name);
+                    return (
+                      <button
+                        key={`${sk.source}:${sk.name}`}
+                        type="button"
+                        onClick={() => toggleSkill(sk.name)}
+                        title={sk.description}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] transition ${
+                          selected
+                            ? 'border-amber-400/60 bg-amber-500/15 text-[var(--cw-text)]'
+                            : 'border-[var(--cw-border)] bg-[var(--cw-bg)]/40 text-[var(--cw-text-muted)] hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]'
+                        }`}
+                      >
+                        <span>/{sk.name}</span>
+                        <span className="text-[9.5px] opacity-65">{sk.source}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* CLI Injection Preview Drawer */}

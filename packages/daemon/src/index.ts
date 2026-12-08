@@ -1,5 +1,6 @@
-import { ensureDaemonDirectories, getDaemonPaths } from './config.js';
+import { buildEnrichedEnv, ensureDaemonDirectories, getDaemonPaths } from './config.js';
 import { createDaemonRuntime } from './api/server.js';
+import { spawnDetachedDaemonRestart } from './updater/auto-updater.js';
 
 async function main() {
   const paths = getDaemonPaths();
@@ -9,6 +10,21 @@ async function main() {
     paths,
     defaultRepoPath: process.env.COVE_DEFAULT_REPO || process.cwd(),
   });
+
+  const isDevEntry = Boolean(process.argv[1]?.endsWith('.ts'));
+  if (!isDevEntry && process.env.COVE_DEV_MODE !== '1') {
+    runtime.autoUpdater.setRestartHandler(async ({ repoDir, dataDir }) => {
+      console.log('[CoveWorker Daemon] restarting after auto-update...');
+      spawnDetachedDaemonRestart({
+        oldPid: process.pid,
+        repoDir,
+        dataDir,
+        env: buildEnrichedEnv(),
+      });
+      await runtime.close();
+      process.exit(0);
+    });
+  }
 
   // Loopback by default: the daemon can run commands, so it is only reachable
   // from the network if COVE_HOST is set explicitly (e.g. COVE_HOST=0.0.0.0).

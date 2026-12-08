@@ -3,10 +3,15 @@ import {
   Activity,
   AlertTriangle,
   Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Compass,
   Download,
   Edit3,
+  Eye,
+  EyeOff,
   FileText,
   GitBranch,
   KanbanSquare,
@@ -112,6 +117,34 @@ function getStageIndex(status: GoalStatus): number {
     default:
       return 0;
   }
+}
+
+function getGoalUrgencyRank(g: Goal): number {
+  if (g.status === 'done') return 3;
+  if (g.status === 'needs_decision' || g.runtimeHealth === 'stalled') return 0;
+  if (
+    g.status === 'developing' ||
+    g.status === 'testing' ||
+    g.status === 'awaiting_test' ||
+    g.status === 'awaiting_acceptance' ||
+    g.runtimeHealth === 'active'
+  ) {
+    return 1;
+  }
+  return 2; // not_started
+}
+
+function isGoalInProgress(g: Goal): boolean {
+  return (
+    g.status !== 'done' &&
+    (g.status === 'developing' ||
+      g.status === 'testing' ||
+      g.status === 'awaiting_test' ||
+      g.status === 'awaiting_acceptance' ||
+      g.status === 'needs_decision' ||
+      g.runtimeHealth === 'active' ||
+      g.runtimeHealth === 'stalled')
+  );
 }
 
 function formatAge(ts?: number | null): string {
@@ -239,9 +272,12 @@ export const ProjectBoard: React.FC = () => {
   const [newDepFromId, setNewDepFromId] = useState('');
   const [newDepKind, setNewDepKind] = useState<GoalDependencyKind>('blocks');
   const [editingPrinciples, setEditingPrinciples] = useState(false);
+  const [principlesExpanded, setPrinciplesExpanded] = useState(false);
   const [principlesDraft, setPrinciplesDraft] = useState('');
   const [horizonFilter, setHorizonFilter] = useState<'all' | GoalHorizon>('all');
   const [onlyStalled, setOnlyStalled] = useState(false);
+  const [showDone, setShowDone] = useState(false);
+  const [expandedDoneSections, setExpandedDoneSections] = useState<Record<string, boolean>>({});
   const [runningDeliveryGoalId, setRunningDeliveryGoalId] = useState<string | null>(null);
 
   const [addingGoal, setAddingGoal] = useState(false);
@@ -323,6 +359,15 @@ export const ProjectBoard: React.FC = () => {
     if (onlyStalled && g.runtimeHealth !== 'stalled') return false;
     return true;
   });
+  const totalDoneCount = filteredGoals.filter((g) => g.status === 'done').length;
+
+  const toggleShowDone = () => {
+    setShowDone((prev) => {
+      const next = !prev;
+      setExpandedDoneSections({});
+      return next;
+    });
+  };
 
   const handleSavePrinciples = async () => {
     if (!project) return;
@@ -355,20 +400,37 @@ export const ProjectBoard: React.FC = () => {
     showToast('新目标已加入看板');
   };
 
-  const handleRunDeliveryGate = async (goal: Goal) => {
+  const handleRunDeliveryGate = async (
+    goal: Goal,
+    dryRun = true,
+    onStarted?: () => void
+  ) => {
+    if (!dryRun) {
+      const confirmed = window.confirm(
+        `确认对目标「${goal.title}」执行正式交付？\n\n通过 DB 拦截与红队审查后，将按项目配置执行 PR 推送/合并、发布与冒烟检查。`
+      );
+      if (!confirmed) return;
+    }
+    onStarted?.();
     setRunningDeliveryGoalId(goal.id);
     try {
       const run = await api.triggerDeliveryRun(goal.projectId, {
         goalId: goal.id,
         worktreeId: goal.worktreeId || undefined,
-        dryRun: true,
+        dryRun,
       });
       await refreshBoard();
-      showToast(
-        run.stage === 'blocked'
-          ? '交付门禁拦截到风险项，已生成拍板卡片'
-          : `交付门禁完成（阶段：${run.stage}）`
-      );
+      if (run.stage === 'blocked') {
+        showToast('交付门禁拦截到风险项，已生成拍板卡片');
+      } else if (run.stage === 'failed') {
+        showToast(run.smokeStatus || '交付门禁执行失败');
+      } else {
+        showToast(
+          dryRun
+            ? `门禁预检完成（阶段：${run.stage}）`
+            : `正式交付完成（阶段：${run.stage}）`
+        );
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : '门禁执行失败');
     } finally {
@@ -491,8 +553,26 @@ export const ProjectBoard: React.FC = () => {
               className="w-full rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-bg)]/60 p-2.5 text-xs leading-relaxed outline-none"
             />
           ) : (
-            <div className="whitespace-pre-wrap text-xs leading-relaxed text-[var(--cw-text-muted)]">
-              {project?.firstPrinciples || '尚未填写项目第一性原理，点击右上角编辑。'}
+            <div>
+              <div
+                className={`relative whitespace-pre-wrap text-xs leading-relaxed text-[var(--cw-text-muted)] ${
+                  principlesExpanded ? 'max-h-[50vh] overflow-y-auto pr-1' : 'max-h-[3.6em] overflow-hidden'
+                }`}
+              >
+                {project?.firstPrinciples || '尚未填写项目第一性原理，点击右上角编辑。'}
+                {!principlesExpanded && (project?.firstPrinciples?.length ?? 0) > 120 && (
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-5 bg-gradient-to-t from-[var(--cw-surface)] to-transparent" />
+                )}
+              </div>
+              {(project?.firstPrinciples?.length ?? 0) > 120 && (
+                <button
+                  type="button"
+                  onClick={() => setPrinciplesExpanded((v) => !v)}
+                  className="mt-1 inline-flex items-center gap-0.5 text-[11px] text-blue-400 hover:underline"
+                >
+                  {principlesExpanded ? '收起' : '展开全文'}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -519,17 +599,38 @@ export const ProjectBoard: React.FC = () => {
               {h.label}
             </button>
           ))}
-          <button
-            onClick={() => setOnlyStalled((v) => !v)}
-            className={`ml-auto inline-flex items-center gap-1 rounded-full px-3 py-1 transition ${
-              onlyStalled
-                ? 'bg-amber-500/20 text-amber-500 ring-1 ring-amber-400/40'
-                : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]'
-            }`}
-          >
-            <AlertTriangle className="h-3 w-3" />
-            仅看停滞告警
-          </button>
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            {totalDoneCount > 0 && (
+              <button
+                type="button"
+                onClick={toggleShowDone}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 transition ${
+                  showDone
+                    ? 'bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/35'
+                    : 'bg-[var(--cw-surface)] text-[var(--cw-text-muted)] ring-1 ring-[var(--cw-border)] hover:text-[var(--cw-text)]'
+                }`}
+              >
+                {showDone ? (
+                  <Eye className="h-3 w-3" />
+                ) : (
+                  <EyeOff className="h-3 w-3 opacity-75" />
+                )}
+                <span>{showDone ? `显示已完成 (${totalDoneCount})` : `已收起已完成 (${totalDoneCount})`}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setOnlyStalled((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-full px-3 py-1 transition ${
+                onlyStalled
+                  ? 'bg-amber-500/20 text-amber-500 ring-1 ring-amber-400/40'
+                  : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]'
+              }`}
+            >
+              <AlertTriangle className="h-3 w-3" />
+              仅看停滞告警
+            </button>
+          </div>
         </div>
       </div>
 
@@ -542,6 +643,13 @@ export const ProjectBoard: React.FC = () => {
             ).map((sec) => {
               const secGoals = filteredGoals.filter((g) => g.horizon === sec.id);
               const doneCount = secGoals.filter((g) => g.status === 'done').length;
+              const sectionDoneOpen = showDone || Boolean(expandedDoneSections[sec.id]);
+              const sortedSecGoals = [...secGoals].sort(
+                (a, b) => getGoalUrgencyRank(a) - getGoalUrgencyRank(b)
+              );
+              const visibleSecGoals = sectionDoneOpen
+                ? sortedSecGoals
+                : sortedSecGoals.filter((g) => g.status !== 'done');
               return (
                 <section key={sec.id} className="relative pl-6">
                   {/* Vertical Timeline Spine */}
@@ -580,7 +688,8 @@ export const ProjectBoard: React.FC = () => {
                     </div>
                   ) : (
                     <div className="space-y-3">
-                      {secGoals.map((g) => {
+                      {visibleSecGoals.map((g) => {
+                        const isDone = g.status === 'done';
                         const assigned = g.assignedRoleId ? roleMap.get(g.assignedRoleId) : undefined;
                         const dec = pendingDecisionsByGoal.get(g.id);
                         const stageIdx = getStageIndex(g.status);
@@ -609,7 +718,9 @@ export const ProjectBoard: React.FC = () => {
                             key={g.id}
                             onClick={() => void openTaskCabin(g.id)}
                             title="点击直接进入该任务的 Lead 协作会话"
-                            className="cw-glass cursor-pointer rounded-2xl p-3.5 transition hover:border-[var(--cw-border-strong)]"
+                            className={`cw-glass cursor-pointer rounded-2xl p-3.5 transition hover:border-[var(--cw-border-strong)] ${
+                              isDone ? 'opacity-55 saturate-50 hover:opacity-90' : ''
+                            }`}
                           >
                             <div className="flex flex-wrap items-start justify-between gap-3">
                               <div className="flex min-w-0 flex-1 items-start gap-3">
@@ -775,9 +886,9 @@ export const ProjectBoard: React.FC = () => {
                                   disabled={runningDeliveryGoalId === g.id}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    void handleRunDeliveryGate(g);
+                                    void handleRunDeliveryGate(g, true);
                                   }}
-                                  title="运行 DB 破坏性扫描与红队审查门禁"
+                                  title="运行 DB 破坏性扫描与红队审查预检"
                                   className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2.5 py-1.5 text-[11px] text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
                                 >
                                   <Rocket
@@ -792,6 +903,26 @@ export const ProjectBoard: React.FC = () => {
                           </div>
                         );
                       })}
+                      {!showDone && doneCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedDoneSections((prev) => ({
+                              ...prev,
+                              [sec.id]: !prev[sec.id],
+                            }))
+                          }
+                          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--cw-border)] py-2 text-[11px] text-[var(--cw-text-faint)] transition hover:text-[var(--cw-text-muted)]"
+                        >
+                          {sectionDoneOpen ? (
+                            <ChevronDown className="h-3 w-3" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3" />
+                          )}
+                          <CheckCircle2 className="h-3 w-3 text-emerald-400/70" />
+                          {sectionDoneOpen ? '收起已完成' : `展开 ${doneCount} 项已完成`}
+                        </button>
+                      )}
                     </div>
                   )}
                 </section>
@@ -807,6 +938,20 @@ export const ProjectBoard: React.FC = () => {
           <div className="grid min-w-[1260px] grid-cols-6 gap-3.5">
             {LANES.map((lane) => {
               const laneGoals = filteredGoals.filter((g) => lane.statuses.includes(g.status));
+              if (lane.id === 'done' && !showDone) {
+                return (
+                  <button
+                    key={lane.id}
+                    type="button"
+                    onClick={toggleShowDone}
+                    className="cw-glass flex flex-col items-center gap-2 rounded-2xl p-3 text-[11px] text-[var(--cw-text-faint)] opacity-70 transition hover:opacity-100"
+                  >
+                    <CheckCircle2 className="h-4 w-4 text-emerald-400/70" />
+                    <span>已完成 {laneGoals.length}</span>
+                    <span>点击展开</span>
+                  </button>
+                );
+              }
               return (
                 <div
                   key={lane.id}
@@ -833,7 +978,9 @@ export const ProjectBoard: React.FC = () => {
                             key={g.id}
                             onClick={() => void openTaskCabin(g.id)}
                             title="点击直达该任务的 Lead 会话"
-                            className="cursor-pointer rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/45 p-3 transition hover:border-[var(--cw-border-strong)]"
+                            className={`cursor-pointer rounded-xl border border-[var(--cw-border)] bg-[var(--cw-bg)]/45 p-3 transition hover:border-[var(--cw-border-strong)] ${
+                              g.status === 'done' ? 'opacity-55 saturate-50 hover:opacity-90' : ''
+                            }`}
                           >
                             <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 text-[10px]">
                               <span className="whitespace-nowrap rounded bg-[var(--cw-surface-hover)] px-1.5 py-0.5 text-[var(--cw-text-muted)]">
@@ -904,7 +1051,7 @@ export const ProjectBoard: React.FC = () => {
       {/* VIEW 3: WAVE DAG & GENIE SWIMLANE TOPOLOGY VIEW */}
       {boardView === 'topology' && (
         <DependencyWaveView
-          goals={filteredGoals}
+          goals={showDone ? filteredGoals : filteredGoals.filter((g) => g.status !== 'done')}
           dependencies={dependencies}
           roles={roles}
           onOpenTaskCabin={(goalId) => void openTaskCabin(goalId)}
@@ -1428,14 +1575,26 @@ export const ProjectBoard: React.FC = () => {
                 </button>
                 <button
                   onClick={() => {
-                    void handleRunDeliveryGate(selectedGoal);
+                    void handleRunDeliveryGate(selectedGoal, true);
                     setSelectedGoal(null);
                     setActiveNav('delivery');
                   }}
                   className="inline-flex items-center gap-1 rounded-xl border border-[var(--cw-border)] px-3 py-1.5 text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]"
                 >
                   <Rocket className="h-3.5 w-3.5" />
-                  走交付门禁
+                  门禁预检
+                </button>
+                <button
+                  onClick={() => {
+                    void handleRunDeliveryGate(selectedGoal, false, () => {
+                      setSelectedGoal(null);
+                      setActiveNav('delivery');
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-indigo-300 hover:bg-indigo-500/25"
+                >
+                  <Rocket className="h-3.5 w-3.5" />
+                  正式交付
                 </button>
               </div>
               {selectedGoal.status !== 'done' && (

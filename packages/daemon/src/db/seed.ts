@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DbHandle } from './database.js';
+import { DEFAULT_BASE_SKILL_NAMES } from '../skills/scanner.js';
 
 export interface SeedOptions {
   defaultRepoPath?: string;
@@ -371,6 +372,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     }
   }
 
+  const insertSkillPolicyStmt = db.prepare(
+    `INSERT OR IGNORE INTO skill_policies (skill_name, tier, updated_at) VALUES (?, 'base', ?)`
+  );
+  for (const baseName of DEFAULT_BASE_SKILL_NAMES) {
+    insertSkillPolicyStmt.run(baseName, now);
+  }
+
   const projectCount = db.prepare('SELECT COUNT(*) as c FROM projects').get() as { c: number };
   if (projectCount.c === 0) {
     const projectId = 'proj-coveworker';
@@ -711,14 +719,6 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
 
   db.prepare(
     `UPDATE roles
-     SET primary_engine_id = 'gemini',
-         primary_model = 'gemini-4-neon-medium',
-         primary_effort = 'medium'
-     WHERE primary_engine_id = 'claude'`
-  ).run();
-
-  db.prepare(
-    `UPDATE roles
      SET primary_model = 'gemini-4-neon-medium'
      WHERE primary_engine_id = 'gemini' AND primary_model = 'gemini-4-neon'`
   ).run();
@@ -744,7 +744,6 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       const cleaned = parsedChain
         .filter(
           (item) =>
-            item.engineId !== 'claude' &&
             item.engineId !== 'deepseek-generic' &&
             item.engineId !== r.primary_engine_id
         )
@@ -786,7 +785,7 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     }
   }
 
-  for (const legacyId of ['claude', 'deepseek-generic']) {
+  for (const legacyId of ['deepseek-generic']) {
     const refRuns = (
       db.prepare('SELECT COUNT(*) as c FROM task_runs WHERE engine_id = ?').get(legacyId) as { c: number }
     ).c;

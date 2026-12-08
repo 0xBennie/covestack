@@ -19,6 +19,15 @@ function buildRoleReply(options: AdapterRunOptions): string {
   const slug = options.roleSlug || 'pmo';
   const prompt = options.prompt.trim();
 
+  if (prompt.includes('[BLOCKER_TEST]')) {
+    return [
+      '结论：本轮阻塞在浏览器接入，端到端验收未完成。',
+      '',
+      '阻断复现',
+      '对 wave1-e2e-qa 调用 tabbit_diagnose，工具返回 interactive approval is unavailable in exec mode。',
+    ].join('\n');
+  }
+
   if (slug === 'idea-king') {
     return [
       '### 独立方案（未参考主控草稿）',
@@ -90,6 +99,10 @@ export class MockAdapter implements CliAdapter {
   }
 
   async run(options: AdapterRunOptions): Promise<string> {
+    if (options.prompt.includes('[FAIL_TEST]')) {
+      throw new Error('Simulated specialist runtime failure');
+    }
+
     if (options.prompt.includes('[RATE_LIMIT_TEST]')) {
       options.onEvent({
         type: 'rate_limit',

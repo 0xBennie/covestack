@@ -20,8 +20,14 @@ import {
 } from '../db/database.js';
 import { createDecisionRecord } from '../orchestrator/decisions.js';
 import type { PmoOrchestrator } from '../orchestrator/pmo.js';
-import { archiveAndRemoveWorktree, getWorktreeDiff, isGitRepo } from '../workers/worktree.js';
+import {
+  archiveAndRemoveWorktree,
+  collectRepoWorkspaceDiff,
+  commitWorktreeChangesIfDirty,
+  getWorktreeDiff,
+} from '../workers/worktree.js';
 import { scanDestructiveDbChanges } from './db-guard.js';
+import { normalizeGithubRepoSlug, type DeliveryCommandRunner } from './diagnostics.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -39,8 +45,25 @@ export class DeliveryEngine {
     private readonly paths: DaemonPaths,
     private readonly pmo: PmoOrchestrator,
     private readonly broadcast: (event: ServerWsEvent) => void,
-    private readonly onDecisionCreated?: (decision: Decision) => void
+    private readonly onDecisionCreated?: (decision: Decision) => void,
+    private readonly commandRunner?: DeliveryCommandRunner
   ) {}
+
+  private async runCommand(
+    cmd: string,
+    args: string[],
+    opts: { cwd?: string; env: NodeJS.ProcessEnv; timeout: number }
+  ): Promise<{ stdout: string; stderr: string }> {
+    if (this.commandRunner) {
+      return this.commandRunner(cmd, args, opts);
+    }
+    return execFileAsync(cmd, args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      timeout: opts.timeout,
+      maxBuffer: 5 * 1024 * 1024,
+    });
+  }
 
   listRuns(projectId: string): DeliveryRun[] {
     const rows = this.db
@@ -103,7 +126,7 @@ export class DeliveryEngine {
     project: Project,
     worktreeId?: string | null,
     diffOverride?: string
-  ): Promise<{ diffText: string; worktreeBranch?: string }> {
+  ): Promise<{ diffText: string; worktreeBranch?: string; worktreePath?: string }> {
     if (diffOverride !== undefined) {
       return { diffText: diffOverride };
     }
@@ -114,21 +137,10 @@ export class DeliveryEngine {
       if (wtRow) {
         const wt = mapWorktreeRow(wtRow);
         const diff = await getWorktreeDiff(wt);
-        return { diffText: diff.diffText, worktreeBranch: wt.branchName };
+        return { diffText: diff.diffText, worktreeBranch: wt.branchName, worktreePath: wt.path };
       }
     }
-    if (await isGitRepo(project.repoPath)) {
-      try {
-        const { stdout } = await execFileAsync('git', ['diff', 'HEAD'], {
-          cwd: project.repoPath,
-          maxBuffer: 5 * 1024 * 1024,
-        });
-        return { diffText: stdout };
-      } catch {
-        return { diffText: '' };
-      }
-    }
-    return { diffText: '' };
+    return { diffText: await collectRepoWorkspaceDiff(project.repoPath) };
   }
 
   private createReviewerSession(projectId: string, goalId?: string | null) {
@@ -158,7 +170,7 @@ export class DeliveryEngine {
       )
       .run(runId, project.id, input.goalId ?? null, input.worktreeId ?? null, maxRounds, now, now);
 
-    const { diffText, worktreeBranch } = await this.collectDiffText(
+    const { diffText, worktreeBranch, worktreePath } = await this.collectDiffText(
       project,
       input.worktreeId,
       input.diffOverride
@@ -238,35 +250,50 @@ export class DeliveryEngine {
       let reviewPassed = false;
       let lastReviewText = '';
 
-      for (let round = 1; round <= maxRounds; round++) {
-        currentRun = this.updateRun(runId, { stage: 'review_gate', reviewRound: round });
-        const reviewPrompt = [
-          `请对项目「${project.name}」的本次变更做第 ${round}/${maxRounds} 轮红队审查。`,
-          '只拦截算错钱、丢数据、越权、并发破坏等严重问题；若无阻断项，请明确写出「阻断项（0 条）」并准许合并。',
-          '',
-          diffText ? `变更 Diff（截断前 6000 字符）：\n${diffText.slice(0, 6000)}` : '（当前工作区暂无未提交代码 Diff，仅校验流程配置）',
-        ].join('\n');
+      try {
+        for (let round = 1; round <= maxRounds; round++) {
+          currentRun = this.updateRun(runId, { stage: 'review_gate', reviewRound: round });
+          const reviewPrompt = [
+            `请对项目「${project.name}」的本次变更做第 ${round}/${maxRounds} 轮红队审查。`,
+            '只拦截算错钱、丢数据、越权、并发破坏等严重问题；若无阻断项，请明确写出「阻断项（0 条）」并准许合并。',
+            '',
+            diffText ? `变更 Diff（截断前 6000 字符）：\n${diffText.slice(0, 6000)}` : '（当前工作区暂无未提交代码 Diff，仅校验流程配置）',
+          ].join('\n');
 
-        const res = await this.pmo.dispatchRoleTask({
-          session: sessionObj,
-          project,
-          role: reviewer,
-          prompt: reviewPrompt,
-          goalId: input.goalId,
-          permissionPreset: 'read_only',
-          useWorktree: false,
-          streamToChat: false,
-        });
-        lastReviewText = res.finalText;
+          const res = await this.pmo.dispatchRoleTask({
+            session: sessionObj,
+            project,
+            role: reviewer,
+            prompt: reviewPrompt,
+            goalId: input.goalId,
+            permissionPreset: 'read_only',
+            useWorktree: false,
+            streamToChat: false,
+          });
+          lastReviewText = res.finalText;
 
-        const hasBlocker =
-          /\[BLOCKER\]/i.test(lastReviewText) ||
-          (/阻断项/.test(lastReviewText) && !/阻断项[：:\s]*（?\s*0/.test(lastReviewText) && !/无阻断/.test(lastReviewText));
+          if (res.run.status !== 'completed' || !lastReviewText.trim()) {
+            return this.updateRun(runId, {
+              stage: 'failed',
+              reviewSummary:
+                lastReviewText.trim() || res.run.error || '审查官未返回有效审查结果',
+              smokeStatus: '红队审查执行异常，交付门禁已中止',
+            });
+          }
 
-        if (!hasBlocker) {
-          reviewPassed = true;
-          break;
+          const hasBlocker =
+            /\[BLOCKER\]/i.test(lastReviewText) ||
+            (/阻断项/.test(lastReviewText) && !/阻断项[：:\s]*（?\s*0/.test(lastReviewText) && !/无阻断/.test(lastReviewText));
+
+          if (!hasBlocker) {
+            reviewPassed = true;
+            break;
+          }
         }
+      } finally {
+        this.db
+          .prepare('UPDATE sessions SET archived = 1, updated_at = ? WHERE id = ?')
+          .run(Date.now(), reviewSessionId);
       }
 
       if (!reviewPassed) {
@@ -308,52 +335,96 @@ export class DeliveryEngine {
 
     // 3. PR / Merge / Worktree Auto-Cleanup / Deploy / Smoke Verification
     let prUrl: string | null = null;
-    if (!input.dryRun && project.deliveryProfile.autoCreatePr && worktreeBranch && input.worktreeId) {
-      currentRun = this.updateRun(runId, { stage: 'pr_create' });
-      try {
-        const env = buildEnrichedEnv();
-        await execFileAsync('git', ['push', '-u', 'origin', worktreeBranch], {
-          cwd: project.repoPath,
-          env,
-          timeout: 20_000,
-        });
-        const { stdout: prOut } = await execFileAsync(
-          'gh',
-          ['pr', 'create', '--head', worktreeBranch, '--base', project.defaultBranch, '--fill'],
-          { cwd: project.repoPath, env, timeout: 20_000 }
-        );
-        prUrl = prOut.trim().split('\n').pop() || null;
+    let prNote: string | null = null;
+    if (!input.dryRun && project.deliveryProfile.autoCreatePr) {
+      if (worktreeBranch && input.worktreeId) {
+        currentRun = this.updateRun(runId, { stage: 'pr_create' });
+        try {
+          const env = buildEnrichedEnv();
+          if (worktreePath && fs.existsSync(worktreePath)) {
+            await commitWorktreeChangesIfDirty(
+              worktreePath,
+              `chore(cove): delivery checkpoint ${worktreeBranch}`
+            );
+          }
 
-        if (project.deliveryProfile.autoMergeLowRisk && prUrl) {
-          currentRun = this.updateRun(runId, { stage: 'merge', prUrl });
-          await execFileAsync('gh', ['pr', 'merge', prUrl, '--squash', '--delete-branch'], {
+          const { stdout: aheadOut } = await this.runCommand(
+            'git',
+            ['rev-list', '--count', `${project.defaultBranch}..${worktreeBranch}`],
+            { cwd: project.repoPath, env, timeout: 10_000 }
+          );
+          const aheadCount = Number(aheadOut.trim());
+          if (!Number.isFinite(aheadCount) || aheadCount <= 0) {
+            throw new Error('当前工作树分支相对主干无新增提交，无法创建 PR');
+          }
+
+          await this.runCommand('git', ['push', '-u', 'origin', worktreeBranch], {
             cwd: project.repoPath,
             env,
             timeout: 20_000,
           });
-          if (project.deliveryProfile.autoCleanupWorktree) {
-            await archiveAndRemoveWorktree({
-              db: this.db,
-              snapshotRoot: this.paths.snapshotRoot,
-              worktreeId: input.worktreeId,
-              repoPath: project.repoPath,
-              deleteBranch: true,
-              reason: 'pr_merged',
+
+          const targetRepo = normalizeGithubRepoSlug(project.deliveryProfile.githubRepo);
+          const prCreateArgs = [
+            'pr',
+            'create',
+            '--head',
+            worktreeBranch,
+            '--base',
+            project.defaultBranch,
+            '--fill',
+            ...(targetRepo ? ['--repo', targetRepo] : []),
+          ];
+          const { stdout: prOut } = await this.runCommand('gh', prCreateArgs, {
+            cwd: project.repoPath,
+            env,
+            timeout: 20_000,
+          });
+          prUrl = prOut.trim().split('\n').pop() || null;
+
+          if (project.deliveryProfile.autoMergeLowRisk && prUrl) {
+            currentRun = this.updateRun(runId, { stage: 'merge', prUrl });
+            const prMergeArgs = [
+              'pr',
+              'merge',
+              prUrl,
+              '--squash',
+              '--delete-branch',
+              ...(targetRepo ? ['--repo', targetRepo] : []),
+            ];
+            await this.runCommand('gh', prMergeArgs, {
+              cwd: project.repoPath,
+              env,
+              timeout: 20_000,
             });
+            if (project.deliveryProfile.autoCleanupWorktree) {
+              await archiveAndRemoveWorktree({
+                db: this.db,
+                snapshotRoot: this.paths.snapshotRoot,
+                worktreeId: input.worktreeId,
+                repoPath: project.repoPath,
+                deleteBranch: true,
+                reason: 'pr_merged',
+              });
+            }
           }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return this.updateRun(runId, {
+            stage: 'failed',
+            prUrl,
+            smokeStatus: `GitHub PR/合并阶段失败：${msg.slice(0, 220)}`,
+          });
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        currentRun = this.updateRun(runId, {
-          smokeStatus: `GitHub PR 阶段跳过/未配置远端：${msg.slice(0, 120)}`,
-        });
+      } else {
+        prNote = '未关联隔离 Worktree，已跳过分支推送与 PR 创建';
       }
     }
 
     if (!input.dryRun && project.deliveryProfile.deployCommand?.trim()) {
       currentRun = this.updateRun(runId, { stage: 'deploy', prUrl });
       try {
-        await execFileAsync('/bin/sh', ['-c', project.deliveryProfile.deployCommand], {
+        await this.runCommand('/bin/sh', ['-c', project.deliveryProfile.deployCommand], {
           cwd: fs.existsSync(project.repoPath) ? project.repoPath : process.cwd(),
           env: buildEnrichedEnv(),
           timeout: 60_000,
@@ -367,7 +438,9 @@ export class DeliveryEngine {
       }
     }
 
-    let smokeStatus = currentRun.smokeStatus || '门禁审查通过';
+    let smokeStatus = input.dryRun
+      ? '试跑预检通过（仅执行 DB 拦截与红队审查，未推送 PR 或部署）'
+      : prNote || currentRun.smokeStatus || '门禁审查与交付通过';
     if (!input.dryRun && project.deliveryProfile.healthcheckUrl?.trim()) {
       currentRun = this.updateRun(runId, { stage: 'smoke_verify' });
       try {
@@ -388,7 +461,7 @@ export class DeliveryEngine {
       }
     }
 
-    if (input.goalId) {
+    if (!input.dryRun && input.goalId) {
       const goalRow = this.db
         .prepare('SELECT * FROM goals WHERE id = ?')
         .get(input.goalId) as Record<string, unknown> | undefined;

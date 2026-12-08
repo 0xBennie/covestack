@@ -1,4 +1,5 @@
 import type {
+  AppUpdateState,
   Decision,
   DeliveryRun,
   EngineConfig,
@@ -126,5 +127,11 @@ export type ServerWsEvent =
         projectId: string;
         sessionId: string;
         loopJob?: LoopJob;
+      };
+    }
+  | {
+      type: 'system:update';
+      payload: {
+        update: AppUpdateState;
       };
     };

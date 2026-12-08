@@ -24,6 +24,7 @@ description: Subagent 派遣、物理工作区并发、异步扇出、上下文�
   - 子任务完成后，先用 `worktree_diff(worktreeId)` 核查分支改动，验收通过再按序调 `worktree_merge(worktreeId)` 合回本地主干（冲突会自动回滚，破坏性 DB 变更需先 `decision_create` 获批）；需要走红队审查与发布门禁时可调 `delivery_trigger`。
 - **GUI 操作严禁并发**：使用 macOS `desktop_*` 操控原生桌面应用时，屏幕鼠标/键盘焦点为全局独占资源，**必须单线程串行执行**，禁止并行派多个桌面操作 Subagent。
 
-## 4. 多轮续聊与递归深度
+## 4. 多轮续聊、阻断上报与递归深度
 - 对未完成或需要追问细节的 Subagent，直接用 `subagent_send(childSessionId, content)` 继续对话，避免重复 `spawn` 丢失历史。
+- Subagent 或专才如遇工具权限被拒、环境依赖缺失或关键外部阻断导致任务无法继续，立即调用 `pmo_report(severity="blocker", summary=..., detail=...)` 主动同步 PMO，禁止静默失败。
 - Subagent 嵌套深度上限为 `3`（`spawnDepth <= 3`），越接近底层越应快速收敛并回传结构化事实结论。

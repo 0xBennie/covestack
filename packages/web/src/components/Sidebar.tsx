@@ -22,6 +22,7 @@ import {
 import type { Goal } from '@coveworker/shared';
 import { api } from '../lib/api';
 import { useCoveStore, type NavTab } from '../store/useCoveStore';
+import { AutoUpdateControl } from './AutoUpdateControl';
 import { MascotAvatar } from './MascotAvatar';
 import { GlassSelect } from './ui/GlassSelect';
 
@@ -56,6 +57,7 @@ export const Sidebar: React.FC = () => {
     goals,
     ideas,
     decisions,
+    openIncidents,
     showToast,
   } = useCoveStore();
 
@@ -276,6 +278,7 @@ export const Sidebar: React.FC = () => {
       activeSession?.goalId === goal.id &&
       activeSession?.pmoRole !== 'task_genie';
     const hasStale = (goal.staleStages?.length ?? 0) > 0;
+    const hasOpenIncident = openIncidents.some((inc) => inc.goalId === goal.id);
 
     const stageGenieId =
       goal.assignedRoleId || goal.stageAssignments?.develop || 'role-pmo';
@@ -325,10 +328,18 @@ export const Sidebar: React.FC = () => {
 
           <span className="min-w-0 flex-1 truncate">{goal.title}</span>
 
-          {(goal.runtimeHealth === 'stalled' || goal.status === 'needs_decision') && (
+          {(goal.runtimeHealth === 'stalled' ||
+            goal.status === 'needs_decision' ||
+            hasOpenIncident) && (
             <span
-              title="需要拍板或已停滞"
-              className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-amber-400"
+              title={
+                hasOpenIncident
+                  ? '该任务有专才异常/阻断待 PMO 关注'
+                  : '需要拍板或已停滞'
+              }
+              className={`h-1.5 w-1.5 shrink-0 animate-pulse rounded-full ${
+                hasOpenIncident ? 'bg-rose-400' : 'bg-amber-400'
+              }`}
             />
           )}
           {hasStale && (
@@ -648,18 +659,28 @@ export const Sidebar: React.FC = () => {
             <MascotAvatar avatarKey="pmo" size={19} interactive />
             <span>PMO 指挥台</span>
           </span>
-          <button
-            type="button"
-            title="换班"
-            onClick={(e) => {
-              e.stopPropagation();
-              void rotatePrimaryPmo();
-            }}
-            className="hidden items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface)] hover:text-[var(--cw-text)] group-hover:inline-flex"
-          >
-            <RotateCw className="h-2.5 w-2.5" />
-            换班
-          </button>
+          <span className="flex items-center gap-1">
+            {openIncidents.length > 0 && (
+              <span
+                title={`有 ${openIncidents.length} 条专才异常/阻断待 PMO 关注`}
+                className="inline-flex min-w-[18px] animate-pulse items-center justify-center rounded-full bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-400"
+              >
+                {openIncidents.length}
+              </span>
+            )}
+            <button
+              type="button"
+              title="换班"
+              onClick={(e) => {
+                e.stopPropagation();
+                void rotatePrimaryPmo();
+              }}
+              className="hidden items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface)] hover:text-[var(--cw-text)] group-hover:inline-flex"
+            >
+              <RotateCw className="h-2.5 w-2.5" />
+              换班
+            </button>
+          </span>
         </div>
 
         {navItems.map((item) => {
@@ -990,6 +1011,9 @@ export const Sidebar: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Bottom-Left Auto-Update Trigger */}
+      <AutoUpdateControl />
 
       {/* Bottom-Left Settings Trigger */}
       <div className="mx-2.5 mb-2.5">

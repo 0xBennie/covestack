@@ -97,6 +97,7 @@ export const ChatWorkspace: React.FC = () => {
     setActiveDecisionModal,
     selectSession,
     openPmoConsole,
+    openTaskCabin,
     startDraftTask,
     setDraftTaskTrack,
     submitDraftTask,
@@ -506,6 +507,11 @@ export const ChatWorkspace: React.FC = () => {
     }
   };
 
+  const isPendingQuestionCard = (msg: ChatMessage) =>
+    msg.senderType === 'system' &&
+    msg.metadata?.kind === 'ask_question' &&
+    (msg.metadata.questionCard as QuestionPromptCard | undefined)?.status !== 'answered';
+
   const renderSystemChip = (msg: ChatMessage) => {
     const qCard =
       msg.metadata?.kind === 'ask_question'
@@ -516,7 +522,7 @@ export const ChatWorkspace: React.FC = () => {
       const draftAnswers = questionDrafts[qCard.id] || {};
       const isAnswered = qCard.status === 'answered';
       return (
-        <div key={msg.id} className="mx-auto w-full max-w-2xl">
+        <div key={msg.id} className="w-full">
           <div className="cw-glass rounded-2xl border border-sky-500/25 p-4 text-xs shadow-sm">
             <div className="mb-3 flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 font-semibold text-sky-400">
@@ -626,6 +632,64 @@ export const ChatWorkspace: React.FC = () => {
               <MarkdownContent content={msg.content} className="text-xs" />
             </div>
           )}
+        </div>
+      );
+    }
+
+    if (msg.metadata?.kind === 'pmo_escalation') {
+      const severity = String(msg.metadata?.severity || 'blocker');
+      const goalId = typeof msg.metadata?.goalId === 'string' ? msg.metadata.goalId : '';
+      const sourceSessionId =
+        typeof msg.metadata?.sourceSessionId === 'string' ? msg.metadata.sourceSessionId : '';
+      const isError = severity === 'error';
+      return (
+        <div key={msg.id} className="flex justify-center">
+          <div
+            className={`w-full max-w-2xl rounded-2xl border px-4 py-3 text-xs ${
+              isError
+                ? 'border-rose-500/35 bg-rose-500/10 text-[var(--cw-text)]'
+                : 'border-amber-500/35 bg-amber-500/10 text-[var(--cw-text)]'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 items-start gap-2">
+                <AlertTriangle
+                  className={`mt-0.5 h-4 w-4 shrink-0 ${
+                    isError ? 'text-rose-400' : 'text-amber-400'
+                  }`}
+                />
+                <div className="min-w-0 flex-1 leading-relaxed">
+                  <MarkdownContent content={msg.content} className="text-xs" />
+                </div>
+              </div>
+              {(goalId || sourceSessionId) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (goalId) {
+                      void openTaskCabin(goalId);
+                    } else if (sourceSessionId) {
+                      void selectSession(sourceSessionId);
+                    }
+                  }}
+                  className="shrink-0 rounded-full border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
+                >
+                  进入该任务舱 →
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (msg.metadata?.kind === 'auto_resume_notice') {
+      return (
+        <div key={msg.id} className="flex justify-center">
+          <div className="inline-flex max-w-2xl items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-3.5 py-1 text-[11.5px] text-sky-300">
+            <RotateCw className="h-3 w-3 shrink-0 text-sky-400" />
+            <MarkdownContent content={msg.content} className="text-[11.5px]" />
+          </div>
         </div>
       );
     }
@@ -1505,6 +1569,8 @@ export const ChatWorkspace: React.FC = () => {
           <div className="flex-1 overflow-y-auto px-6 py-4">
             <div className="mx-auto max-w-3xl space-y-5">
               {messages.map((msg) => {
+                // Pending question cards are pinned to the bottom (see below) so they never get buried above later replies
+                if (isPendingQuestionCard(msg)) return null;
                 if (msg.senderType === 'user') {
                   const msgAttachments = Array.isArray(msg.metadata?.attachments)
                     ? (msg.metadata.attachments as ChatAttachment[])
@@ -1931,6 +1997,7 @@ export const ChatWorkspace: React.FC = () => {
                   </span>
                 </div>
               )}
+              {messages.filter(isPendingQuestionCard).map((msg) => renderSystemChip(msg))}
               <div ref={scrollEndRef} />
             </div>
           </div>
