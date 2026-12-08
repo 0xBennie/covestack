@@ -331,7 +331,7 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
 
   // Ensure key coordinator/lead presets discover CoveWorker recommended routing & subagent skills by default
   const defaultRoleSkills: Record<string, string[]> = {
-    'role-pmo': ['cove-routing', 'cove-subagents'],
+    'role-pmo': ['cove-routing', 'cove-subagents', 'cove-tabbit'],
     'role-frontend': ['cove-subagents'],
     'role-backend': ['cove-subagents'],
     'role-tester': ['cove-subagents'],

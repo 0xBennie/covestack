@@ -61,6 +61,18 @@ import {
   type DbHandle,
 } from '../db/database.js';
 import { seedDatabase } from '../db/seed.js';
+import {
+  isComputerUseEnabled,
+  openDesktopApp,
+  runDesktopHelper,
+  takeDesktopScreenshot,
+} from '../computer/desktop.js';
+import {
+  runTabbitDiagnose,
+  runTabbitFinish,
+  runTabbitNodejs,
+  runTabbitOpen,
+} from '../computer/tabbit.js';
 import { DeliveryEngine } from '../delivery/engine.js';
 import { createCoveMcpServer } from '../mcp/tools.js';
 import { exportProjectBoardMarkdown } from '../orchestrator/board-export.js';
@@ -1572,6 +1584,253 @@ export function createDaemonRuntime(options: {
       return res.status(404).json({ error: 'Attachment not found' });
     }
     res.sendFile(filePath);
+  });
+
+  // Tabbit Browser Automation (/api/tabbit/*)
+  app.post('/api/tabbit/diagnose', async (req, res) => {
+    const taskName = typeof req.body?.taskName === 'string' ? req.body.taskName : undefined;
+    const instanceId = typeof req.body?.instanceId === 'string' ? req.body.instanceId : undefined;
+    const result = await runTabbitDiagnose({ taskName, instanceId });
+    res.status(result.ok ? 200 : 502).json(result);
+  });
+
+  app.post('/api/tabbit/open', async (req, res) => {
+    const result = await runTabbitOpen({
+      url: typeof req.body?.url === 'string' ? req.body.url : undefined,
+      taskName: typeof req.body?.taskName === 'string' ? req.body.taskName : undefined,
+      claimTabId: typeof req.body?.claimTabId === 'number' ? req.body.claimTabId : undefined,
+      observe: typeof req.body?.observe === 'boolean' ? req.body.observe : true,
+      maxChars: typeof req.body?.maxChars === 'number' ? req.body.maxChars : undefined,
+      group: Boolean(req.body?.group),
+      instanceId: typeof req.body?.instanceId === 'string' ? req.body.instanceId : undefined,
+    });
+    res.status(result.ok ? 200 : 502).json(result);
+  });
+
+  app.post('/api/tabbit/run', async (req, res) => {
+    const taskName = typeof req.body?.taskName === 'string' ? req.body.taskName.trim() : '';
+    const script = typeof req.body?.script === 'string' ? req.body.script : '';
+    if (!taskName || !script.trim()) {
+      return res.status(400).json({ error: 'taskName and script are required' });
+    }
+    const result = await runTabbitNodejs({
+      taskName,
+      script,
+      claimTabId: typeof req.body?.claimTabId === 'number' ? req.body.claimTabId : undefined,
+      group: Boolean(req.body?.group),
+      instanceId: typeof req.body?.instanceId === 'string' ? req.body.instanceId : undefined,
+      timeoutMs: typeof req.body?.timeoutMs === 'number' ? req.body.timeoutMs : undefined,
+    });
+    res.status(result.ok ? 200 : 502).json(result);
+  });
+
+  app.post('/api/tabbit/finish', async (req, res) => {
+    const taskName = typeof req.body?.taskName === 'string' ? req.body.taskName.trim() : '';
+    if (!taskName) {
+      return res.status(400).json({ error: 'taskName is required' });
+    }
+    const result = await runTabbitFinish({
+      taskName,
+      discard: Boolean(req.body?.discard),
+      instanceId: typeof req.body?.instanceId === 'string' ? req.body.instanceId : undefined,
+    });
+    res.status(result.ok ? 200 : 502).json(result);
+  });
+
+  // macOS Desktop Computer Use (/api/computer/*)
+  const screenshotDir = path.join(options.paths.dataDir, 'screenshots');
+  fs.mkdirSync(screenshotDir, { recursive: true });
+
+  const assertDesktopWriteAllowed = (
+    sessionId?: string
+  ): { ok: true } | { ok: false; status: number; error: string } => {
+    if (!isComputerUseEnabled()) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Computer Use 已被服务端环境变量 COVE_COMPUTER_USE=0 禁用。',
+      };
+    }
+    if (sessionId) {
+      const row = db
+        .prepare(
+          `SELECT r.permission FROM sessions s JOIN roles r ON s.role_id = r.id WHERE s.id = ?`
+        )
+        .get(sessionId) as { permission?: string } | undefined;
+      if (row?.permission === 'read_only') {
+        return {
+          ok: false,
+          status: 403,
+          error: '只读角色不允许执行桌面点击/输入操作',
+        };
+      }
+    }
+    return { ok: true };
+  };
+
+  app.get('/api/computer/status', async (_req, res) => {
+    if (!isComputerUseEnabled()) {
+      return res.json({ ok: false, enabled: false, error: 'COVE_COMPUTER_USE=0' });
+    }
+    try {
+      const status = await runDesktopHelper(options.paths.dataDir, ['status']);
+      res.json({ enabled: true, ...status });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        enabled: true,
+        error: err instanceof Error ? err.message : 'Desktop status check failed',
+      });
+    }
+  });
+
+  app.post('/api/computer/screenshot', async (req, res) => {
+    if (!isComputerUseEnabled()) {
+      return res.status(403).json({ error: 'COVE_COMPUTER_USE=0' });
+    }
+    try {
+      const r = req.body?.region as
+        | { x?: number; y?: number; width?: number; height?: number }
+        | undefined;
+      const region =
+        r &&
+        typeof r.x === 'number' &&
+        typeof r.y === 'number' &&
+        typeof r.width === 'number' &&
+        typeof r.height === 'number'
+          ? { x: r.x, y: r.y, width: r.width, height: r.height }
+          : undefined;
+      const result = await takeDesktopScreenshot(options.paths.dataDir, { region });
+      res.status(result.ok ? 200 : 500).json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Screenshot failed',
+      });
+    }
+  });
+
+  app.get('/api/screenshots/:fileName', (req, res) => {
+    const cleanName = path.basename(req.params.fileName);
+    const filePath = path.join(screenshotDir, cleanName);
+    if (!filePath.startsWith(screenshotDir + path.sep) || !fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Screenshot not found' });
+    }
+    res.sendFile(filePath);
+  });
+
+  app.post('/api/computer/click', async (req, res) => {
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
+    const guard = assertDesktopWriteAllowed(sessionId);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
+    const x = Number(req.body?.x);
+    const y = Number(req.body?.y);
+    const mode = req.body?.mode === 'right' || req.body?.mode === 'double' ? req.body.mode : 'left';
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return res.status(400).json({ error: 'x and y numbers are required' });
+    }
+    try {
+      const result = await runDesktopHelper(options.paths.dataDir, [
+        'click',
+        String(x),
+        String(y),
+        mode,
+      ]);
+      res.status(result.ok ? 200 : 403).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Click failed' });
+    }
+  });
+
+  app.post('/api/computer/move', async (req, res) => {
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
+    const guard = assertDesktopWriteAllowed(sessionId);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
+    const x = Number(req.body?.x);
+    const y = Number(req.body?.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return res.status(400).json({ error: 'x and y numbers are required' });
+    }
+    try {
+      const result = await runDesktopHelper(options.paths.dataDir, ['move', String(x), String(y)]);
+      res.status(result.ok ? 200 : 403).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Move failed' });
+    }
+  });
+
+  app.post('/api/computer/scroll', async (req, res) => {
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
+    const guard = assertDesktopWriteAllowed(sessionId);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
+    const x = Number(req.body?.x);
+    const y = Number(req.body?.y);
+    const dx = Number(req.body?.dx ?? 0);
+    const dy = Number(req.body?.dy ?? -120);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return res.status(400).json({ error: 'x and y numbers are required' });
+    }
+    try {
+      const result = await runDesktopHelper(options.paths.dataDir, [
+        'scroll',
+        String(x),
+        String(y),
+        String(Math.round(dx)),
+        String(Math.round(dy)),
+      ]);
+      res.status(result.ok ? 200 : 403).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Scroll failed' });
+    }
+  });
+
+  app.post('/api/computer/type', async (req, res) => {
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
+    const guard = assertDesktopWriteAllowed(sessionId);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
+    const text = typeof req.body?.text === 'string' ? req.body.text : '';
+    if (!text) {
+      return res.status(400).json({ error: 'text is required' });
+    }
+    try {
+      const b64 = Buffer.from(text, 'utf8').toString('base64');
+      const result = await runDesktopHelper(options.paths.dataDir, ['type', b64]);
+      res.status(result.ok ? 200 : 403).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Type failed' });
+    }
+  });
+
+  app.post('/api/computer/key', async (req, res) => {
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
+    const guard = assertDesktopWriteAllowed(sessionId);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
+    const combo = typeof req.body?.combo === 'string' ? req.body.combo.trim() : '';
+    if (!combo) {
+      return res.status(400).json({ error: 'combo is required' });
+    }
+    try {
+      const result = await runDesktopHelper(options.paths.dataDir, ['key', combo]);
+      res.status(result.ok ? 200 : 403).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Key failed' });
+    }
+  });
+
+  app.post('/api/computer/open-app', async (req, res) => {
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
+    const guard = assertDesktopWriteAllowed(sessionId);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
+    const appName = typeof req.body?.appName === 'string' ? req.body.appName.trim() : '';
+    if (!appName) {
+      return res.status(400).json({ error: 'appName is required' });
+    }
+    try {
+      const result = await openDesktopApp(appName);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Open app failed' });
+    }
   });
 
   // Questions (/grill-me) & Loop Scheduler (/loop)

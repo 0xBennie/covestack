@@ -2216,4 +2216,180 @@ echo '{"type":"text","text":"done dsh"}'
       await runtime.close();
     }
   });
+
+  it('exposes tabbit_* and desktop_* MCP tools and runs Tabbit diagnose/run via COVE_TABBIT_CLI', async () => {
+    const tmpRoot = makeTempDir('cove-tabbit-mcp-');
+    const mockTabbit = path.join(tmpRoot, 'tabbit-cli');
+    fs.writeFileSync(
+      mockTabbit,
+      `#!/bin/sh
+echo "TABBIT_PLAYWRIGHT_INSTANCE=ABCDEF0123456789" >&2
+if [ "$1" = "diagnose" ]; then
+  echo '{"ok":true,"controller":"running","available":{"tabs":[{"tabId":42,"title":"Mock Tab","url":"https://example.com"}],"groups":[]}}'
+  exit 0
+fi
+if [ "$1" = "nodejs" ]; then
+  cat >/dev/null
+  echo '{"title":"Example","url":"https://example.com","instance":"'$TABBIT_PLAYWRIGHT_INSTANCE'"}'
+  exit 0
+fi
+if [ "$1" = "finish" ]; then
+  echo '{"ok":true}'
+  exit 0
+fi
+`,
+      { mode: 0o755 }
+    );
+
+    const prevTabbit = process.env.COVE_TABBIT_CLI;
+    process.env.COVE_TABBIT_CLI = mockTabbit;
+
+    const paths: DaemonPaths = {
+      port: 0,
+      dataDir: tmpRoot,
+      dbPath: path.join(tmpRoot, 'test.db'),
+      worktreeRoot: path.join(tmpRoot, 'worktrees'),
+      snapshotRoot: path.join(tmpRoot, 'snapshots'),
+      mcpConfigRoot: path.join(tmpRoot, 'mcp'),
+      stallThresholdMs: 90_000,
+      heartbeatIntervalMs: 30_000,
+    };
+    const runtime = createDaemonRuntime({
+      paths,
+      defaultRepoPath: tmpRoot,
+      skipInitialHealthCheck: true,
+    });
+    await new Promise<void>((resolve) => runtime.server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = runtime.server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const mcpRes = await fetch(`${base}/mcp?projectId=proj-coveworker`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      });
+      expect(mcpRes.status).toBe(200);
+      const raw = await mcpRes.text();
+      for (const toolName of [
+        'tabbit_diagnose',
+        'tabbit_open',
+        'tabbit_run',
+        'tabbit_finish',
+        'desktop_status',
+        'desktop_screenshot',
+        'desktop_click',
+        'desktop_scroll',
+        'desktop_type',
+        'desktop_key',
+        'desktop_open_app',
+      ]) {
+        expect(raw).toContain(toolName);
+      }
+
+      const diagRes = await fetch(`${base}/api/tabbit/diagnose`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(diagRes.status).toBe(200);
+      const diagJson = (await diagRes.json()) as {
+        ok: boolean;
+        instanceId?: string;
+        data?: { available?: { tabs?: Array<{ tabId: number }> } };
+      };
+      expect(diagJson.ok).toBe(true);
+      expect(diagJson.instanceId).toBe('ABCDEF0123456789');
+      expect(diagJson.data?.available?.tabs?.[0]?.tabId).toBe(42);
+
+      const runRes = await fetch(`${base}/api/tabbit/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          taskName: 'Verify Tabbit',
+          script: 'return { ok: true };',
+        }),
+      });
+      expect(runRes.status).toBe(200);
+      const runJson = (await runRes.json()) as {
+        ok: boolean;
+        output?: { instance?: string };
+      };
+      expect(runJson.ok).toBe(true);
+      expect(runJson.output?.instance).toBe('ABCDEF0123456789');
+    } finally {
+      if (prevTabbit === undefined) {
+        delete process.env.COVE_TABBIT_CLI;
+      } else {
+        process.env.COVE_TABBIT_CLI = prevTabbit;
+      }
+      await runtime.close();
+    }
+  });
+
+  it('guards desktop write actions when COVE_COMPUTER_USE=0 or session role is read_only', async () => {
+    const tmpRoot = makeTempDir('cove-computer-guard-');
+    const paths: DaemonPaths = {
+      port: 0,
+      dataDir: tmpRoot,
+      dbPath: path.join(tmpRoot, 'test.db'),
+      worktreeRoot: path.join(tmpRoot, 'worktrees'),
+      snapshotRoot: path.join(tmpRoot, 'snapshots'),
+      mcpConfigRoot: path.join(tmpRoot, 'mcp'),
+      stallThresholdMs: 90_000,
+      heartbeatIntervalMs: 30_000,
+    };
+    const runtime = createDaemonRuntime({
+      paths,
+      defaultRepoPath: tmpRoot,
+      skipInitialHealthCheck: true,
+    });
+    await new Promise<void>((resolve) => runtime.server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = runtime.server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+    const prevFlag = process.env.COVE_COMPUTER_USE;
+
+    try {
+      const roSessRes = await fetch(`${base}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: 'proj-coveworker',
+          title: 'ReadOnly Reviewer',
+          roleId: 'role-reviewer',
+          mode: 'pmo_chat',
+        }),
+      });
+      expect(roSessRes.status).toBe(201);
+      const roSess = (await roSessRes.json()) as { id: string };
+
+      const roClick = await fetch(`${base}/api/computer/click`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ x: 100, y: 100, sessionId: roSess.id }),
+      });
+      expect(roClick.status).toBe(403);
+
+      process.env.COVE_COMPUTER_USE = '0';
+      const disabledClick = await fetch(`${base}/api/computer/click`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ x: 100, y: 100 }),
+      });
+      expect(disabledClick.status).toBe(403);
+
+      const disabledStatus = await (await fetch(`${base}/api/computer/status`)).json();
+      expect((disabledStatus as { enabled?: boolean }).enabled).toBe(false);
+    } finally {
+      if (prevFlag === undefined) {
+        delete process.env.COVE_COMPUTER_USE;
+      } else {
+        process.env.COVE_COMPUTER_USE = prevFlag;
+      }
+      await runtime.close();
+    }
+  });
 });

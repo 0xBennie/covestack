@@ -566,5 +566,194 @@ export function createCoveMcpServer(context: CoveMcpContext): McpServer {
     }
   );
 
+  // Tabbit Browser Automation MCP Tools
+  server.tool(
+    'tabbit_diagnose',
+    '检查本机 Tabbit 浏览器连接状态，并列出当前打开的所有标签页（tabId/title/url）与标签组。',
+    {
+      taskName: z.string().optional().describe('可选：查看指定任务当前已接管的标签页'),
+      instanceId: z.string().optional().describe('可选：指定 TABBIT_PLAYWRIGHT_INSTANCE ID'),
+    },
+    async ({ taskName, instanceId }) => {
+      const data = await api('/api/tabbit/diagnose', {
+        method: 'POST',
+        body: JSON.stringify({ taskName, instanceId }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'tabbit_open',
+    '在 Tabbit 浏览器中打开 URL（或接管已有 tabId），并返回页面标题、真实 URL 与可读文本快照（保留登录态）。',
+    {
+      url: z.string().optional().describe('要打开的网页 URL；如只观察已接管标签页可留空'),
+      taskName: z.string().optional().describe('Tabbit 任务名（建议同一任务复用），默认 "CoveStack Browse"'),
+      claimTabId: z.number().int().optional().describe('可选：接管 diagnose 返回的已有 tabId'),
+      observe: z.boolean().optional().describe('是否附带抓取页面结构文本快照，默认 true'),
+      maxChars: z.number().int().optional().describe('快照最大字符数，默认 4000'),
+      group: z.boolean().optional().describe('是否自动归入新建标签组'),
+      instanceId: z.string().optional().describe('可选：指定 TABBIT_PLAYWRIGHT_INSTANCE ID'),
+    },
+    async (args) => {
+      const data = await api('/api/tabbit/open', {
+        method: 'POST',
+        body: JSON.stringify(args),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'tabbit_run',
+    '在 Tabbit 浏览器的持久化 Playwright 上下文中执行自定义脚本（可使用 page / context / tabbit.observe），适合点击、填表与多步页面交互。',
+    {
+      taskName: z.string().min(1).describe('任务名称，同一工作流保持一致以复用标签页状态'),
+      script: z.string().min(1).describe('Playwright JS 代码体，支持 await 与 return'),
+      claimTabId: z.number().int().optional().describe('可选：先接管指定 tabId 再作为当前 page'),
+      group: z.boolean().optional().describe('是否将新开标签页自动分组'),
+      instanceId: z.string().optional().describe('可选：指定 TABBIT_PLAYWRIGHT_INSTANCE ID'),
+      timeoutMs: z.number().int().optional().describe('超时毫秒数（3000..120000，默认 45000）'),
+    },
+    async (args) => {
+      const data = await api('/api/tabbit/run', {
+        method: 'POST',
+        body: JSON.stringify(args),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'tabbit_finish',
+    '结束指定 Tabbit 任务并释放标签页句柄（默认保留用户标签页，仅释放占锁）。',
+    {
+      taskName: z.string().min(1).describe('要结束的 Tabbit 任务名称'),
+      discard: z.boolean().optional().describe('为 true 时关闭本任务新建的临时标签页'),
+      instanceId: z.string().optional().describe('可选：指定 TABBIT_PLAYWRIGHT_INSTANCE ID'),
+    },
+    async (args) => {
+      const data = await api('/api/tabbit/finish', {
+        method: 'POST',
+        body: JSON.stringify(args),
+      });
+      return okJson(data);
+    }
+  );
+
+  // macOS Native Desktop Computer Use MCP Tools
+  server.tool(
+    'desktop_status',
+    '获取本机桌面 Computer Use 状态：辅助功能授权、屏幕逻辑分辨率、缩放比与当前前台应用名称。',
+    {},
+    async () => {
+      const data = await api('/api/computer/status');
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'desktop_screenshot',
+    '截取本机屏幕 PNG 并返回本地路径（可用 read_file 看图定位桌面控件坐标）及屏幕逻辑宽高。',
+    {
+      region: z
+        .object({
+          x: z.number(),
+          y: z.number(),
+          width: z.number(),
+          height: z.number(),
+        })
+        .optional()
+        .describe('可选：仅截取指定逻辑矩形区域'),
+    },
+    async ({ region }) => {
+      const data = await api('/api/computer/screenshot', {
+        method: 'POST',
+        body: JSON.stringify({ region }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'desktop_click',
+    '在桌面逻辑像素坐标 (x, y) 执行鼠标左键/右键/双击（需授予辅助功能权限，只读角色禁止调用）。',
+    {
+      x: z.number().describe('屏幕逻辑 X 坐标'),
+      y: z.number().describe('屏幕逻辑 Y 坐标'),
+      mode: z.enum(['left', 'right', 'double']).optional().describe('点击类型，默认 left'),
+    },
+    async ({ x, y, mode }) => {
+      const data = await api('/api/computer/click', {
+        method: 'POST',
+        body: JSON.stringify({ x, y, mode, sessionId: context.defaultSessionId }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'desktop_scroll',
+    '在桌面坐标 (x, y) 执行滚轮滚动（dy 负值向下滚动，正值向上滚动）。',
+    {
+      x: z.number().describe('屏幕逻辑 X 坐标'),
+      y: z.number().describe('屏幕逻辑 Y 坐标'),
+      dx: z.number().default(0).describe('水平像素偏移'),
+      dy: z.number().default(-120).describe('垂直像素偏移（负值向下）'),
+    },
+    async ({ x, y, dx, dy }) => {
+      const data = await api('/api/computer/scroll', {
+        method: 'POST',
+        body: JSON.stringify({ x, y, dx, dy, sessionId: context.defaultSessionId }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'desktop_type',
+    '向当前焦点窗口输入中英文文本（通过 Unicode CGEvent 发送）。',
+    {
+      text: z.string().min(1).describe('要输入的文本内容'),
+    },
+    async ({ text }) => {
+      const data = await api('/api/computer/type', {
+        method: 'POST',
+        body: JSON.stringify({ text, sessionId: context.defaultSessionId }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'desktop_key',
+    '向当前焦点窗口发送快捷键或控制键，如 "enter"、"escape"、"tab"、"cmd+c"、"cmd+v"、"cmd+space"。',
+    {
+      combo: z.string().min(1).describe('按键或组合键，如 "cmd+v" 或 "enter"'),
+    },
+    async ({ combo }) => {
+      const data = await api('/api/computer/key', {
+        method: 'POST',
+        body: JSON.stringify({ combo, sessionId: context.defaultSessionId }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'desktop_open_app',
+    '打开或切到前台指定 macOS 应用（相当于 open -a），如 "Tabbit"、"Finder"、"Notes"。',
+    {
+      appName: z.string().min(1).describe('应用名称'),
+    },
+    async ({ appName }) => {
+      const data = await api('/api/computer/open-app', {
+        method: 'POST',
+        body: JSON.stringify({ appName, sessionId: context.defaultSessionId }),
+      });
+      return okJson(data);
+    }
+  );
+
   return server;
 }
