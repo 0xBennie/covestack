@@ -1,7 +1,10 @@
 import React, { useState } from 'react';
 import {
   AlertCircle,
+  ArrowUpRight,
+  Check,
   CheckCircle2,
+  Copy,
   GitBranch,
   Globe,
   KeyRound,
@@ -10,7 +13,6 @@ import {
   Plus,
   RefreshCw,
   Server,
-  Terminal,
   Trash2,
   Users,
   X,
@@ -18,6 +20,7 @@ import {
 import type { ApiWireFormat, EngineConfig, ExecNode, NodeProbeResult } from '@coveworker/shared';
 import { api } from '../lib/api';
 import { useCoveStore } from '../store/useCoveStore';
+import { EngineBrandIcon, resolveEngineVendor } from './ui/EngineBrandIcon';
 
 const ENGINE_CAPABILITIES: Record<string, string[]> = {
   claude: ['订阅 CLI', 'MCP', '多轮会话续接'],
@@ -164,6 +167,20 @@ function formatCapabilityName(cap: string): string {
   return cap;
 }
 
+function formatCleanVersion(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const match = raw.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
+  if (match) return `v${match[0]}`;
+  const cleaned = raw.replace(/\([^)]*\)/g, '').trim();
+  return cleaned || null;
+}
+
+const CLI_LOGIN_COMMANDS: Record<string, string> = {
+  claude: 'claude auth login',
+  codex: 'codex login',
+  gemini: 'agy auth login',
+};
+
 export const EngineQuotaView: React.FC = () => {
   const {
     engines,
@@ -225,10 +242,19 @@ export const EngineQuotaView: React.FC = () => {
   const [probedSignature, setProbedSignature] = useState('');
   const [savingNode, setSavingNode] = useState(false);
   const [probingNodeId, setProbingNodeId] = useState<string | null>(null);
+  const [copiedCliCmdId, setCopiedCliCmdId] = useState<string | null>(null);
 
   const quotaMap = new Map(quotas.map((q) => [q.engineId, q]));
   const apiEngines = engines.filter((e) => e.type === 'api');
   const cliEngines = engines.filter((e) => e.id !== 'mock' && e.type !== 'api');
+  const readyCliEngines = cliEngines.filter((e) => e.healthStatus === 'ok');
+  const pendingCliEngines = cliEngines
+    .filter((e) => e.healthStatus !== 'ok')
+    .sort((a, b) => {
+      const rank = (s: EngineConfig['healthStatus']) =>
+        s === 'signedout' ? 0 : s === 'rate_limited' || s === 'broken' ? 1 : 2;
+      return rank(a.healthStatus) - rank(b.healthStatus);
+    });
 
   const currentDraftSignature = `${sshHost.trim()}::${repoPath.trim()}`;
   const canSaveNode =
@@ -615,9 +641,19 @@ export const EngineQuotaView: React.FC = () => {
                       key={preset.key}
                       type="button"
                       onClick={() => openCreateApiModal(preset.key)}
-                      className="rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
                     >
-                      + {preset.label}
+                      <EngineBrandIcon
+                        vendor={resolveEngineVendor({
+                          id: preset.key,
+                          name: preset.label,
+                          baseUrl: preset.baseUrl,
+                          type: 'api',
+                        })}
+                        size={13}
+                        className="text-[var(--cw-text-muted)]"
+                      />
+                      <span>+ {preset.label}</span>
                     </button>
                   ))}
                 </div>
@@ -640,8 +676,16 @@ export const EngineQuotaView: React.FC = () => {
                       className="flex items-center justify-between gap-4 px-5 py-3.5 text-xs transition hover:bg-[var(--cw-surface-hover)]/45"
                     >
                       <div className="flex min-w-0 items-start gap-3.5">
-                        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)]">
-                          <Globe className="h-4 w-4" strokeWidth={1.75} />
+                        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[var(--cw-text)]">
+                          <EngineBrandIcon
+                            vendor={resolveEngineVendor({
+                              id: eng.id,
+                              type: eng.type,
+                              name: eng.name,
+                              baseUrl: eng.envVars?.COVE_API_BASE_URL,
+                            })}
+                            size={17}
+                          />
                         </div>
 
                         <div className="min-w-0">
@@ -866,122 +910,239 @@ export const EngineQuotaView: React.FC = () => {
             </div>
           </section>
 
-          {/* Section 3: Local CLI Engines (macOS System Settings Inset Group) */}
-          <section className="space-y-2.5">
+          {/* Section 3: Local CLI Engines (2-Column Apple Bento Cards + Status Tiering) */}
+          <section className="space-y-3">
             <div className="flex items-center justify-between px-1">
-              <div className="flex items-baseline gap-2">
+              <div className="flex flex-wrap items-baseline gap-2">
                 <h2 className="text-[13px] font-semibold text-[var(--cw-text)]">本机 CLI 引擎</h2>
                 <span className="text-xs text-[var(--cw-text-faint)]">
-                  直接复用本机已登录订阅与命令行凭证，零 OAuth 导出
+                  已就绪 {readyCliEngines.length} / {cliEngines.length} · 直接复用本机已登录订阅，零 OAuth 导出
                 </span>
               </div>
               <button
                 type="button"
                 onClick={() => setAddingCli(true)}
-                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>挂载自定义 CLI</span>
               </button>
             </div>
 
-            <div className="cw-glass divide-y divide-[var(--cw-border)] overflow-hidden rounded-2xl">
-              {cliEngines.map((eng) => {
-                const rawHealth = HEALTH_LABEL[eng.healthStatus] || HEALTH_LABEL.missing;
-                const health =
-                  eng.healthStatus === 'signedout'
-                    ? { label: '未登录', tone: 'warn' as const }
-                    : rawHealth;
-                const q = quotaMap.get(eng.id);
-                const hasUsage =
-                  Boolean(q) && (q!.window3hUsedTokens > 0 || q!.window7dUsedTokens > 0);
-                const caps = ENGINE_CAPABILITIES[eng.id] || ENGINE_CAPABILITIES[eng.type] || [];
-                const isRemovable = !BUILTIN_IDS.has(eng.id);
+            {readyCliEngines.length > 0 && (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {readyCliEngines.map((eng) => {
+                  const vendor = resolveEngineVendor({
+                    id: eng.id,
+                    type: eng.type,
+                    name: eng.name,
+                    baseUrl: eng.binaryPath,
+                  });
+                  const cleanVer = formatCleanVersion(eng.version);
+                  const q = quotaMap.get(eng.id);
+                  const used3h = q ? (q.window3hUsedTokens / 1000).toFixed(1) : '0.0';
+                  const used7d = q ? (q.window7dUsedTokens / 1000).toFixed(1) : '0.0';
+                  const caps = ENGINE_CAPABILITIES[eng.id] || ENGINE_CAPABILITIES[eng.type] || [];
+                  const isRemovable = !BUILTIN_IDS.has(eng.id);
 
-                return (
-                  <div
-                    key={eng.id}
-                    className="flex items-center justify-between gap-4 px-5 py-3.5 text-xs transition hover:bg-[var(--cw-surface-hover)]/45"
-                  >
-                    <div className="flex min-w-0 items-start gap-3.5">
-                      <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)]">
-                        <Terminal className="h-4 w-4" strokeWidth={1.75} />
-                      </div>
-
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[13.5px] font-medium text-[var(--cw-text)]">
-                            {eng.name}
-                          </span>
-                          <span
-                            className={`rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${toneBadgeClass(
-                              health.tone
-                            )}`}
-                          >
-                            {health.label}
-                          </span>
-                          {eng.version && (
-                            <span className="font-mono text-[11px] text-[var(--cw-text-faint)]">
-                              {eng.version}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--cw-text-muted)]">
-                          <span
-                            title={eng.binaryPath}
-                            className="font-mono text-[var(--cw-text-faint)]"
-                          >
-                            {formatCompactPath(eng.binaryPath)}
-                          </span>
-                          {eng.healthStatus !== 'ok' && eng.fixHint && (
-                            <>
-                              <span className="text-[var(--cw-text-faint)]">·</span>
-                              <span className="text-[var(--cw-text-muted)]">{eng.fixHint}</span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-2">
-                      <div className="flex flex-col items-end gap-1.5">
-                        {caps.length > 0 && (
-                          <div className="flex flex-wrap justify-end gap-1">
-                            {caps.map((cap) => (
-                              <span
-                                key={cap}
-                                className="rounded-md border border-[var(--cw-border)] bg-[var(--cw-card-soft)] px-2 py-0.5 text-[10.5px] text-[var(--cw-text-muted)]"
-                              >
-                                {cap}
-                              </span>
-                            ))}
+                  return (
+                    <div
+                      key={eng.id}
+                      className="cw-glass group flex min-w-0 flex-col justify-between rounded-2xl p-4 text-xs transition hover:border-[var(--cw-border-strong)]"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex min-w-0 items-start gap-3">
+                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[var(--cw-text)]">
+                            <EngineBrandIcon vendor={vendor} size={19} />
                           </div>
-                        )}
 
-                        {hasUsage && q && (
-                          <span className="font-mono text-[11px] tabular-nums text-[var(--cw-text-muted)]">
-                            3h {(q.window3hUsedTokens / 1000).toFixed(1)}k · 7d{' '}
-                            {(q.window7dUsedTokens / 1000).toFixed(1)}k
-                          </span>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--cw-text)]">
+                                {eng.name}
+                              </span>
+                              <span
+                                className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${toneBadgeClass(
+                                  'ready'
+                                )}`}
+                              >
+                                就绪
+                              </span>
+                              {cleanVer && (
+                                <span className="font-mono text-[10.5px] text-[var(--cw-text-faint)]">
+                                  {cleanVer}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="mt-1 flex items-center gap-1.5 truncate text-[11px] text-[var(--cw-text-muted)]">
+                              <span className="truncate font-mono text-[var(--cw-text-muted)]">
+                                默认 {eng.defaultModel}
+                              </span>
+                              <span className="text-[var(--cw-text-faint)]">·</span>
+                              <span
+                                title={eng.binaryPath}
+                                className="truncate font-mono text-[var(--cw-text-faint)]"
+                              >
+                                {formatCompactPath(eng.binaryPath)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {isRemovable && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteCustomEngine(eng)}
+                            title="移除自定义 CLI"
+                            className="shrink-0 rounded-lg p-1.5 text-[var(--cw-text-faint)] opacity-0 transition group-hover:opacity-100 hover:bg-rose-500/12 hover:text-rose-500"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
                         )}
                       </div>
 
-                      {isRemovable && (
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteCustomEngine(eng)}
-                          title="移除自定义 CLI"
-                          className="rounded-lg p-1.5 text-[var(--cw-text-faint)] transition hover:bg-rose-500/12 hover:text-rose-500"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
+                      <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-[var(--cw-border)] pt-2.5 text-[11px]">
+                        <div className="flex min-w-0 flex-wrap items-center gap-1">
+                          {caps.slice(0, 3).map((cap) => (
+                            <span
+                              key={cap}
+                              className="rounded-md bg-[var(--cw-card-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--cw-text-muted)]"
+                            >
+                              {cap}
+                            </span>
+                          ))}
+                        </div>
+
+                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--cw-text-faint)]">
+                          3h {used3h}k · 7d {used7d}k
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {pendingCliEngines.length > 0 && (
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[11.5px] font-medium text-[var(--cw-text-faint)]">
+                    待登录或未安装 ({pendingCliEngines.length})
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                  {pendingCliEngines.map((eng) => {
+                    const vendor = resolveEngineVendor({
+                      id: eng.id,
+                      type: eng.type,
+                      name: eng.name,
+                      baseUrl: eng.binaryPath,
+                    });
+                    const rawHealth = HEALTH_LABEL[eng.healthStatus] || HEALTH_LABEL.missing;
+                    const health =
+                      eng.healthStatus === 'signedout'
+                        ? { label: '未登录', tone: 'warn' as const }
+                        : rawHealth;
+                    const cleanVer = formatCleanVersion(eng.version);
+                    const loginCmd =
+                      eng.healthStatus === 'signedout' ? CLI_LOGIN_COMMANDS[eng.id] : undefined;
+                    const isRemovable = !BUILTIN_IDS.has(eng.id);
+
+                    return (
+                      <div
+                        key={eng.id}
+                        className="group flex min-w-0 flex-col justify-between gap-2.5 rounded-2xl border border-dashed border-[var(--cw-border-strong)] bg-[var(--cw-card-soft)]/50 p-3.5 text-xs transition hover:bg-[var(--cw-surface)]/80"
+                      >
+                        <div className="flex items-center justify-between gap-2.5">
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <div className="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)]">
+                              <EngineBrandIcon vendor={vendor} size={16} />
+                            </div>
+
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="truncate text-[13px] font-medium text-[var(--cw-text)]/85">
+                                  {eng.name}
+                                </span>
+                                <span
+                                  className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${toneBadgeClass(
+                                    health.tone
+                                  )}`}
+                                >
+                                  {health.label}
+                                </span>
+                                {cleanVer && (
+                                  <span className="font-mono text-[10.5px] text-[var(--cw-text-faint)]">
+                                    {cleanVer}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {loginCmd ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard?.writeText(loginCmd);
+                                  setCopiedCliCmdId(eng.id);
+                                  showToast(`已复制「${loginCmd}」，在终端执行后点击重新检测`);
+                                  setTimeout(() => setCopiedCliCmdId(null), 1800);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
+                              >
+                                {copiedCliCmdId === eng.id ? (
+                                  <Check className="h-3 w-3 text-emerald-500" />
+                                ) : (
+                                  <Copy className="h-3 w-3 text-[var(--cw-text-muted)]" />
+                                )}
+                                <span>{copiedCliCmdId === eng.id ? '已复制' : '复制登录命令'}</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setSetupWizardStep(1)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
+                              >
+                                <span>配置指引</span>
+                                <ArrowUpRight className="h-3 w-3" />
+                              </button>
+                            )}
+
+                            {isRemovable && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteCustomEngine(eng)}
+                                title="移除自定义 CLI"
+                                className="rounded-lg p-1.5 text-[var(--cw-text-faint)] transition hover:bg-rose-500/12 hover:text-rose-500"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div
+                          title={eng.binaryPath}
+                          className="truncate text-[11px] text-[var(--cw-text-faint)]"
+                        >
+                          {loginCmd ? (
+                            <>
+                              在终端运行 <code className="rounded bg-[var(--cw-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--cw-text-muted)]">{loginCmd}</code> 完成授权，或改用上方直连 API / 远程节点
+                            </>
+                          ) : (
+                            eng.fixHint || `未检测到 ${formatCompactPath(eng.binaryPath)}，按需安装或挂载路径`
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </section>
         </div>
       </div>

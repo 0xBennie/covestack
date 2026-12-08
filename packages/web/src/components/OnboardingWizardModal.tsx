@@ -16,6 +16,7 @@ import type { EngineConfig } from '@coveworker/shared';
 import { api } from '../lib/api';
 import { useCoveStore } from '../store/useCoveStore';
 import { MascotAvatar } from './MascotAvatar';
+import { EngineBrandIcon, resolveEngineVendor } from './ui/EngineBrandIcon';
 
 const INSTALL_HINTS: Record<string, { command: string; canAutoInstall: boolean; note: string }> = {
   claude: {
@@ -245,40 +246,53 @@ export const OnboardingWizardModal: React.FC = () => {
                       className="cw-soft-card flex flex-col justify-between gap-2.5 rounded-2xl p-4"
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-semibold">{eng.name}</span>
-                            <span
-                              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                                isOk
-                                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                                  : isWarn
-                                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                                    : 'bg-[var(--cw-surface-strong)] text-[var(--cw-text-muted)]'
-                              }`}
-                            >
-                              {isOk ? (
-                                <CheckCircle2 className="h-3 w-3" />
-                              ) : (
-                                <AlertTriangle className="h-3 w-3" />
-                              )}
-                              {isOk
-                                ? '已就绪'
-                                : eng.healthStatus === 'signedout'
-                                  ? '未登录'
-                                  : eng.healthStatus === 'rate_limited'
-                                    ? '限流冷却'
-                                    : eng.healthStatus === 'broken'
-                                      ? '环境异常'
-                                      : '未安装'}
-                            </span>
+                        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text)]">
+                            <EngineBrandIcon
+                              vendor={resolveEngineVendor({
+                                id: eng.id,
+                                type: eng.type,
+                                name: eng.name,
+                                baseUrl: eng.binaryPath,
+                              })}
+                              size={15}
+                            />
                           </div>
-                          <div
-                            title={eng.binaryPath}
-                            className="mt-1 truncate font-mono text-[11px] text-[var(--cw-text-faint)]"
-                          >
-                            {eng.binaryPath}
-                            {eng.version ? ` · ${eng.version}` : ''}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-semibold">{eng.name}</span>
+                              <span
+                                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                                  isOk
+                                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                    : isWarn
+                                      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                      : 'bg-[var(--cw-surface-strong)] text-[var(--cw-text-muted)]'
+                                }`}
+                              >
+                                {isOk ? (
+                                  <CheckCircle2 className="h-3 w-3" />
+                                ) : (
+                                  <AlertTriangle className="h-3 w-3" />
+                                )}
+                                {isOk
+                                  ? '已就绪'
+                                  : eng.healthStatus === 'signedout'
+                                    ? '未登录'
+                                    : eng.healthStatus === 'rate_limited'
+                                      ? '限流冷却'
+                                      : eng.healthStatus === 'broken'
+                                        ? '环境异常'
+                                        : '未安装'}
+                              </span>
+                            </div>
+                            <div
+                              title={eng.binaryPath}
+                              className="mt-1 truncate font-mono text-[11px] text-[var(--cw-text-faint)]"
+                            >
+                              {eng.binaryPath}
+                              {eng.version ? ` · ${eng.version}` : ''}
+                            </div>
                           </div>
                         </div>
                       </div>
