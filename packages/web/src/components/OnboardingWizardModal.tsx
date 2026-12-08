@@ -53,7 +53,7 @@ export const OnboardingWizardModal: React.FC = () => {
     setSetupWizardStep,
     engines,
     refreshEnginesAndQuota,
-    bootstrap,
+    refreshRoles,
     showToast,
   } = useCoveStore();
 
@@ -135,7 +135,7 @@ export const OnboardingWizardModal: React.FC = () => {
           fallbackChain: a.fallbackChain,
         }))
       );
-      await bootstrap();
+      await refreshRoles();
       localStorage.setItem('covestack-onboarding-done', '1');
       setSetupWizardStep(null);
       showToast(`已应用「${preset.name}」并更新全部 Genie 模型配置`);

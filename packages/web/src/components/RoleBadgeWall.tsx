@@ -23,7 +23,7 @@ export const RoleBadgeWall: React.FC = () => {
     creatingRole,
     setCreatingRole,
     setSetupWizardStep,
-    bootstrap,
+    refreshRoles,
     showToast,
   } = useCoveStore();
 
@@ -182,7 +182,7 @@ export const RoleBadgeWall: React.FC = () => {
           onSaved={async () => {
             setEditingRole(null);
             setCreatingRole(false);
-            await bootstrap();
+            await refreshRoles();
             showToast('Genie 工牌配置已保存并立即生效');
           }}
         />

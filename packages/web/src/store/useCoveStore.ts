@@ -106,6 +106,7 @@ interface CoveState {
   refreshBoard: (projectId?: string) => Promise<void>;
   refreshSkills: (projectId?: string) => Promise<void>;
   refreshEnginesAndQuota: () => Promise<void>;
+  refreshRoles: () => Promise<void>;
   updateProject: (
     projectId: string,
     body: { name?: string; repoPath?: string; defaultBranch?: string }
@@ -238,7 +239,13 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         api.getWorkers(),
         api.getChannels(),
       ]);
-      const activeProjectId = projects[0]?.id || 'proj-coveworker';
+      const currentId = get().activeProjectId;
+      const savedId = localStorage.getItem('cove-active-project');
+      const activeProjectId =
+        (currentId && projects.some((p) => p.id === currentId) ? currentId : null) ||
+        (savedId && projects.some((p) => p.id === savedId) ? savedId : null) ||
+        projects[0]?.id ||
+        'proj-coveworker';
       set({
         projects,
         activeProjectId,
@@ -259,6 +266,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   },
 
   selectProject: async (projectId) => {
+    localStorage.setItem('cove-active-project', projectId);
     set({ activeProjectId: projectId });
     const [board, sessions, deliveryRuns, skillScan, loops] = await Promise.all([
       api.getBoard(projectId),
@@ -326,6 +334,11 @@ export const useCoveStore = create<CoveState>((set, get) => ({
       api.getWorkers(),
     ]);
     set({ engines, quotas, workers });
+  },
+
+  refreshRoles: async () => {
+    const roles = await api.getRoles();
+    set({ roles });
   },
 
   refreshSkills: async (projectId) => {
