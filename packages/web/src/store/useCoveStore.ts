@@ -6,6 +6,7 @@ import type {
   DeliveryRun,
   EngineConfig,
   Goal,
+  GoalDependency,
   GoalTrack,
   Idea,
   LoopJob,
@@ -18,6 +19,7 @@ import type {
   ServerWsEvent,
   Session,
   SkillDescriptor,
+  SubagentTraceInfo,
   TaskRun,
   TraceStep,
   WorkerNodeInfo,
@@ -34,8 +36,45 @@ export interface StreamingDraft {
   roleId: string;
   text: string;
   steps: TraceStep[];
+  subagents: SubagentTraceInfo[];
   startedAt: number;
   tokensPerSec: number;
+}
+
+function upsertSubagentTrace(
+  list: SubagentTraceInfo[],
+  incoming: SubagentTraceInfo
+): SubagentTraceInfo[] {
+  const idx =
+    incoming.status === 'running'
+      ? list.findIndex((item) =>
+          incoming.id
+            ? item.id === incoming.id
+            : !item.id &&
+              item.role === incoming.role &&
+              item.task === incoming.task &&
+              item.status === 'running'
+        )
+      : list.findIndex((item) => {
+          if (incoming.id && item.id === incoming.id) return true;
+          if (item.status === 'running' && item.role === incoming.role) return true;
+          return (
+            item.role === incoming.role && (!incoming.task || item.task === incoming.task)
+          );
+        });
+
+  if (idx === -1) {
+    return [...list, incoming];
+  }
+
+  const prev = list[idx];
+  const merged: SubagentTraceInfo = {
+    ...prev,
+    ...incoming,
+    task: prev.task || incoming.task,
+    typeName: prev.typeName || incoming.typeName,
+  };
+  return list.map((item, i) => (i === idx ? merged : item));
 }
 
 export interface GoalActivityEntry {
@@ -65,6 +104,7 @@ interface CoveState {
   ruleFiles: ProjectRuleFile[];
 
   goals: Goal[];
+  dependencies: GoalDependency[];
   ideas: Idea[];
   decisions: Decision[];
   worktrees: WorktreeRecord[];
@@ -173,6 +213,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   ruleFiles: [],
 
   goals: [],
+  dependencies: [],
   ideas: [],
   decisions: [],
   worktrees: [],
@@ -285,6 +326,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
     set((s) => ({
       projects: s.projects.map((p) => (p.id === board.project.id ? board.project : p)),
       goals: board.goals,
+      dependencies: board.dependencies ?? [],
       ideas: board.ideas,
       decisions: board.decisions,
       worktrees: board.worktrees,
@@ -320,6 +362,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
     set((s) => ({
       projects: s.projects.map((p) => (p.id === board.project.id ? board.project : p)),
       goals: board.goals,
+      dependencies: board.dependencies ?? [],
       ideas: board.ideas,
       decisions: board.decisions,
       worktrees: board.worktrees,
@@ -711,13 +754,19 @@ export const useCoveStore = create<CoveState>((set, get) => ({
               timestamp: now,
             },
           ],
+          subagents: [],
           startedAt: now,
           tokensPerSec: 0,
         },
       },
     }));
+    let asyncAccepted = false;
     try {
-      await api.sendChat(sessionId, payload);
+      const res = await api.sendChat(sessionId, { ...payload, async: true });
+      if ('accepted' in res && res.accepted) {
+        asyncAccepted = true;
+        return;
+      }
       const [msgs, sessions] = await Promise.all([
         api.getMessages(sessionId),
         api.getSessions(get().activeProjectId),
@@ -741,9 +790,11 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         streamingBySession: { ...s.streamingBySession, [sessionId]: null },
       }));
     } finally {
-      set((s) => ({
-        sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: false },
-      }));
+      if (!asyncAccepted) {
+        set((s) => ({
+          sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: false },
+        }));
+      }
     }
   },
 
@@ -829,6 +880,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
                       roleId,
                       text,
                       steps: prev && prev.runId === runId ? prev.steps : [],
+                      subagents: prev && prev.runId === runId ? prev.subagents : [],
                       startedAt,
                       tokensPerSec,
                     },
@@ -852,9 +904,13 @@ export const useCoveStore = create<CoveState>((set, get) => ({
                         roleId,
                         text: '',
                         steps: [],
+                        subagents: [],
                         startedAt: isPending && prev ? prev.startedAt : Date.now(),
                         tokensPerSec: 0,
                       };
+                const nextSubagents = step.subagent
+                  ? upsertSubagentTrace(base.subagents, step.subagent)
+                  : base.subagents;
                 const nextGoalActivity = goalId
                   ? {
                       ...s.goalActivityByGoalId,
@@ -873,6 +929,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
                     [sessionId]: {
                       ...base,
                       steps: [...base.steps, step],
+                      subagents: nextSubagents,
                     },
                   },
                 };
@@ -918,6 +975,10 @@ export const useCoveStore = create<CoveState>((set, get) => ({
             case 'session:updated': {
               const updated = event.payload.session;
               if (updated.projectId !== get().activeProjectId) break;
+              const wasRunning =
+                Boolean(get().sendingSessionIds[updated.id]) ||
+                Boolean(get().streamingBySession[updated.id]) ||
+                get().sessions.some((x) => x.id === updated.id && x.status === 'running');
               set((s) => ({
                 sessions: s.sessions.some((x) => x.id === updated.id)
                   ? s.sessions.map((x) => (x.id === updated.id ? updated : x))
@@ -929,6 +990,23 @@ export const useCoveStore = create<CoveState>((set, get) => ({
                     }
                   : {}),
               }));
+              if (updated.status !== 'running' && wasRunning) {
+                if (
+                  updated.id === get().activeSessionId ||
+                  updated.id === get().sideAskSessionId
+                ) {
+                  void api
+                    .getMessages(updated.id)
+                    .then((msgs) => {
+                      set((s) => ({
+                        messagesBySession: { ...s.messagesBySession, [updated.id]: msgs },
+                      }));
+                    })
+                    .catch(() => {});
+                }
+                void get().refreshBoard();
+                void get().refreshEnginesAndQuota();
+              }
               break;
             }
             case 'decision:created': {

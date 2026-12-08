@@ -1,3 +1,4 @@
+import type { SubagentTraceInfo } from '@coveworker/shared';
 import {
   detectRateLimitMessage,
   resolveBinary,
@@ -109,6 +110,7 @@ export class ClaudeAdapter implements CliAdapter {
     let resultText = '';
     let resultError: string | null = null;
     const stderrLines: string[] = [];
+    const spawnedSubagents = new Map<string, SubagentTraceInfo>();
 
     const code = await spawnLineBuffered({
       binary: bin,
@@ -184,12 +186,45 @@ export class ClaudeAdapter implements CliAdapter {
                   }
                 }
               }
-              options.onEvent({
-                type: 'trace_step',
-                kind: 'tool',
-                label: `调用工具 ${toolName}`,
-                detail: JSON.stringify(b.input ?? {}).slice(0, 240),
-              });
+              if (toolName === 'Task' || toolName === 'Agent') {
+                const inp =
+                  b.input && typeof b.input === 'object'
+                    ? (b.input as Record<string, unknown>)
+                    : {};
+                const typeName = String(inp.subagent_type || inp.type || '').trim();
+                const description = String(inp.description || inp.name || '')
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                const prompt = String(inp.prompt || '')
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                const role = description || typeName || '子 Agent';
+                const taskRaw = prompt || description;
+                const task = taskRaw.length > 180 ? `${taskRaw.slice(0, 177)}…` : taskRaw;
+                const toolId = typeof b.id === 'string' && b.id ? b.id : undefined;
+                const subagent: SubagentTraceInfo = {
+                  ...(toolId ? { id: toolId } : {}),
+                  role,
+                  ...(typeName ? { typeName } : {}),
+                  ...(task ? { task } : {}),
+                  status: 'running',
+                };
+                if (toolId) spawnedSubagents.set(toolId, subagent);
+                options.onEvent({
+                  type: 'trace_step',
+                  kind: 'subagent',
+                  label: typeName ? `派出子 Agent · ${role} (${typeName})` : `派出子 Agent · ${role}`,
+                  ...(task ? { detail: task } : {}),
+                  subagent: { ...subagent },
+                });
+              } else {
+                options.onEvent({
+                  type: 'trace_step',
+                  kind: 'tool',
+                  label: `调用工具 ${toolName}`,
+                  detail: JSON.stringify(b.input ?? {}).slice(0, 240),
+                });
+              }
             } else if (b.type === 'text' && typeof b.text === 'string' && !accumulated) {
               accumulated = b.text;
               options.onEvent({ type: 'text_delta', delta: b.text });
@@ -202,11 +237,25 @@ export class ClaudeAdapter implements CliAdapter {
             if (!block || typeof block !== 'object') continue;
             const b = block as Record<string, unknown>;
             if (b.type === 'tool_result') {
+              const toolUseId = String(b.tool_use_id || '');
+              const matchedSub = toolUseId ? spawnedSubagents.get(toolUseId) : undefined;
               const raw =
                 typeof b.content === 'string' ? b.content : JSON.stringify(b.content ?? '');
+              if (matchedSub) {
+                const nextStatus = b.is_error ? 'failed' : 'completed';
+                matchedSub.status = nextStatus;
+                const brief = raw.replace(/\s+/g, ' ').trim().slice(0, 140);
+                options.onEvent({
+                  type: 'trace_step',
+                  kind: 'subagent',
+                  label: `${nextStatus === 'failed' ? '子 Agent 执行失败' : '子 Agent 已回报'} · ${matchedSub.role}`,
+                  ...(brief ? { detail: brief } : {}),
+                  subagent: { ...matchedSub, status: nextStatus },
+                });
+              }
               options.onEvent({
                 type: 'tool_output',
-                toolName: String(b.tool_use_id || 'tool_result'),
+                toolName: toolUseId || 'tool_result',
                 rawOutput: raw,
               });
             }

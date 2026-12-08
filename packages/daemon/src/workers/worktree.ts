@@ -123,8 +123,17 @@ export async function getWorktreeDiff(worktree: WorktreeRecord): Promise<Worktre
   }
 
   const { stdout: statusOut } = await runGit(worktree.path, ['status', '--short']);
-  const { stdout: numstatOut } = await runGit(worktree.path, ['diff', 'HEAD', '--numstat']);
-  const { stdout: diffOut } = await runGit(worktree.path, ['diff', 'HEAD']);
+  let diffBase = 'HEAD';
+  if (worktree.baseBranch) {
+    try {
+      await runGit(worktree.path, ['rev-parse', '--verify', worktree.baseBranch]);
+      diffBase = worktree.baseBranch;
+    } catch {
+      diffBase = 'HEAD';
+    }
+  }
+  const { stdout: numstatOut } = await runGit(worktree.path, ['diff', diffBase, '--numstat']);
+  const { stdout: diffOut } = await runGit(worktree.path, ['diff', diffBase]);
   const { stdout: untrackedOut } = await runGit(worktree.path, [
     'ls-files',
     '--others',
@@ -147,7 +156,28 @@ export async function getWorktreeDiff(worktree: WorktreeRecord): Promise<Worktre
 
   let fullDiff = diffOut;
   if (untrackedFiles.length > 0) {
-    fullDiff += `\n# 未跟踪新文件:\n${untrackedFiles.map((f) => `+ ${f}`).join('\n')}\n`;
+    fullDiff += `\n# 未跟踪新文件:\n`;
+    for (const rel of untrackedFiles) {
+      fullDiff += `+++ b/${rel}\n`;
+      try {
+        const abs = path.join(worktree.path, rel);
+        const stat = fs.statSync(abs);
+        if (stat.isFile() && stat.size <= 32_768) {
+          const buf = fs.readFileSync(abs);
+          // Skip binary files containing NUL bytes
+          if (!buf.includes(0)) {
+            const lines = buf.toString('utf8').split('\n');
+            for (const line of lines) {
+              fullDiff += `+${line}\n`;
+            }
+            continue;
+          }
+        }
+      } catch {
+        // Fallback to filename entry if unreadable
+      }
+      fullDiff += `+ ${rel}\n`;
+    }
   }
 
   const MAX_DIFF_CHARS = 48_000;

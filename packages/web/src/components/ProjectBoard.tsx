@@ -8,17 +8,21 @@ import {
   Download,
   Edit3,
   FileText,
+  GitBranch,
   KanbanSquare,
   ListTree,
   MessageSquarePlus,
   Plus,
   Rocket,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
   AcceptanceMode,
   Goal,
+  GoalCheckpointStatus,
+  GoalDependencyKind,
   GoalHorizon,
   GoalStageKey,
   GoalStatus,
@@ -26,6 +30,7 @@ import type {
 } from '@coveworker/shared';
 import { api } from '../lib/api';
 import { useCoveStore } from '../store/useCoveStore';
+import { DependencyWaveView } from './DependencyWaveView';
 import { MascotAvatar } from './MascotAvatar';
 import { GlassSelect } from './ui/GlassSelect';
 
@@ -214,6 +219,7 @@ export const ProjectBoard: React.FC = () => {
     projects,
     activeProjectId,
     goals,
+    dependencies,
     decisions,
     sessions,
     activeRuns,
@@ -229,7 +235,9 @@ export const ProjectBoard: React.FC = () => {
   } = useCoveStore();
 
   const project = projects.find((p) => p.id === activeProjectId);
-  const [boardView, setBoardView] = useState<'timeline' | 'kanban'>('timeline');
+  const [boardView, setBoardView] = useState<'timeline' | 'kanban' | 'topology'>('timeline');
+  const [newDepFromId, setNewDepFromId] = useState('');
+  const [newDepKind, setNewDepKind] = useState<GoalDependencyKind>('blocks');
   const [editingPrinciples, setEditingPrinciples] = useState(false);
   const [principlesDraft, setPrinciplesDraft] = useState('');
   const [horizonFilter, setHorizonFilter] = useState<'all' | GoalHorizon>('all');
@@ -381,11 +389,11 @@ export const ProjectBoard: React.FC = () => {
               </span>
             </div>
             <p className="mt-0.5 text-xs text-[var(--cw-text-muted)]">
-              运行态与实时信息流由 Daemon 心跳自动驱动，支持按「时间轴」与「阶段」双视角巡检
+              运行态与实时信息流由 Daemon 心跳自动驱动，支持按「时间轴」「阶段」与「依赖拓扑」三视角巡检
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {/* Dual View Switcher */}
+            {/* Triple View Switcher */}
             <div className="flex items-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] p-0.5 text-xs">
               <button
                 type="button"
@@ -410,6 +418,18 @@ export const ProjectBoard: React.FC = () => {
               >
                 <KanbanSquare className="h-3.5 w-3.5" />
                 阶段看板
+              </button>
+              <button
+                type="button"
+                onClick={() => setBoardView('topology')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 transition ${
+                  boardView === 'topology'
+                    ? 'bg-blue-600 font-medium text-white shadow-xs'
+                    : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
+                }`}
+              >
+                <GitBranch className="h-3.5 w-3.5" />
+                依赖拓扑
               </button>
             </div>
 
@@ -881,6 +901,20 @@ export const ProjectBoard: React.FC = () => {
         </div>
       )}
 
+      {/* VIEW 3: WAVE DAG & GENIE SWIMLANE TOPOLOGY VIEW */}
+      {boardView === 'topology' && (
+        <DependencyWaveView
+          goals={filteredGoals}
+          dependencies={dependencies}
+          roles={roles}
+          onOpenTaskCabin={(goalId) => void openTaskCabin(goalId)}
+          onOpenTaskSheet={(goal) => {
+            setNewDepFromId('');
+            setSelectedGoal(goal);
+          }}
+        />
+      )}
+
       {/* New Goal Modal */}
       {addingGoal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm">
@@ -1066,6 +1100,216 @@ export const ProjectBoard: React.FC = () => {
                   )}
                 </div>
               )}
+            {/* Assessment, Deliverables, Acceptance Criteria & Checkpoints */}
+            {(selectedGoal.assessment ||
+              (selectedGoal.deliverables?.length ?? 0) > 0 ||
+              (selectedGoal.acceptanceCriteria?.length ?? 0) > 0 ||
+              (selectedGoal.checkpoints?.length ?? 0) > 0) && (
+              <div className="mb-4 space-y-2.5 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-[var(--cw-text-muted)]">
+                  <span>任务契约与验收标准</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="rounded bg-[var(--cw-surface-hover)] px-1.5 py-0.5 font-mono text-[10px]">
+                      P{selectedGoal.priority}
+                    </span>
+                    {selectedGoal.assessment?.complexity && (
+                      <span className="rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[10px] text-blue-400">
+                        体量 {selectedGoal.assessment.complexity}
+                      </span>
+                    )}
+                    {selectedGoal.assessment?.collabMode && (
+                      <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-400">
+                        {selectedGoal.assessment.collabMode}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {selectedGoal.assessment?.priorityReason && (
+                  <div className="text-[11px] text-[var(--cw-text-muted)]">
+                    优先级依据：{selectedGoal.assessment.priorityReason}
+                  </div>
+                )}
+
+                {(selectedGoal.deliverables?.length ?? 0) > 0 && (
+                  <div>
+                    <div className="mb-1 text-[10.5px] font-medium text-[var(--cw-text-faint)]">
+                      交付目标
+                    </div>
+                    <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
+                      {selectedGoal.deliverables!.map((d, idx) => (
+                        <li key={idx}>{d}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {(selectedGoal.acceptanceCriteria?.length ?? 0) > 0 && (
+                  <div>
+                    <div className="mb-1 text-[10.5px] font-medium text-[var(--cw-text-faint)]">
+                      验收标准
+                    </div>
+                    <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-emerald-400/90">
+                      {selectedGoal.acceptanceCriteria!.map((c, idx) => (
+                        <li key={idx}>{c}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {(selectedGoal.checkpoints?.length ?? 0) > 0 && (
+                  <div>
+                    <div className="mb-1 text-[10.5px] font-medium text-[var(--cw-text-faint)]">
+                      检查点（点击切换状态）
+                    </div>
+                    <div className="space-y-1">
+                      {selectedGoal.checkpoints!.map((cp) => (
+                        <button
+                          key={cp.id}
+                          type="button"
+                          onClick={async () => {
+                            const nextStatus: GoalCheckpointStatus =
+                              cp.status === 'passed' ? 'pending' : 'passed';
+                            const nextCheckpoints = (selectedGoal.checkpoints || []).map((item) =>
+                              item.id === cp.id ? { ...item, status: nextStatus } : item
+                            );
+                            const updated = await api.updateGoal(selectedGoal.id, {
+                              checkpoints: nextCheckpoints,
+                            });
+                            setSelectedGoal(updated);
+                            await refreshBoard();
+                          }}
+                          className="flex w-full items-center justify-between rounded-lg border border-[var(--cw-border)] bg-[var(--cw-bg)]/40 px-2.5 py-1 text-left text-[11px] hover:border-[var(--cw-border-strong)]"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <span
+                              className={`inline-block h-2 w-2 rounded-full ${
+                                cp.status === 'passed'
+                                  ? 'bg-emerald-400'
+                                  : cp.status === 'blocked'
+                                    ? 'bg-rose-400'
+                                    : 'bg-slate-400'
+                              }`}
+                            />
+                            <span className={cp.status === 'passed' ? 'line-through opacity-70' : ''}>
+                              {cp.label}
+                            </span>
+                          </span>
+                          <span className="text-[10px] text-[var(--cw-text-faint)]">
+                            {cp.stage || cp.status}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Upstream & Downstream Dependencies */}
+            {(() => {
+              const goalTitleMap = new Map(goals.map((g) => [g.id, g.title]));
+              const upstream = dependencies.filter((d) => d.toGoalId === selectedGoal.id);
+              const downstream = dependencies.filter((d) => d.fromGoalId === selectedGoal.id);
+              const candidateGoals = goals.filter(
+                (g) =>
+                  g.id !== selectedGoal.id &&
+                  !upstream.some((d) => d.fromGoalId === g.id)
+              );
+
+              return (
+                <div className="mb-4 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] p-3">
+                  <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-[var(--cw-text-muted)]">
+                    <span>前置 / 下游依赖关系</span>
+                    <span className="text-[10px] text-[var(--cw-text-faint)]">
+                      前置 {upstream.length} · 下游 {downstream.length}
+                    </span>
+                  </div>
+
+                  {upstream.length > 0 && (
+                    <div className="mb-2 space-y-1">
+                      {upstream.map((dep) => (
+                        <div
+                          key={dep.id}
+                          className="flex items-center justify-between rounded-lg bg-[var(--cw-bg)]/45 px-2.5 py-1 text-[11px]"
+                        >
+                          <span className="truncate">
+                            <span className="mr-1.5 rounded bg-rose-500/15 px-1 py-0.5 text-[9.5px] text-rose-400">
+                              {dep.kind === 'blocks' ? '前置阻塞' : '关联'}
+                            </span>
+                            {goalTitleMap.get(dep.fromGoalId) || dep.fromGoalId}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api.deleteDependency(dep.id);
+                              await refreshBoard();
+                              showToast('已移除依赖');
+                            }}
+                            className="ml-2 shrink-0 text-[var(--cw-text-faint)] hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {candidateGoals.length > 0 && (
+                    <div className="flex items-center gap-1.5">
+                      <GlassSelect
+                        className="min-w-0 flex-1"
+                        size="sm"
+                        value={newDepFromId}
+                        onChange={setNewDepFromId}
+                        placeholder="选择前置依赖任务..."
+                        options={[
+                          { value: '', label: '选择前置依赖任务...' },
+                          ...candidateGoals.map((cg) => ({
+                            value: cg.id,
+                            label: cg.title,
+                          })),
+                        ]}
+                      />
+                      <GlassSelect
+                        className="w-24 shrink-0"
+                        size="sm"
+                        value={newDepKind}
+                        onChange={(v) => setNewDepKind(v as GoalDependencyKind)}
+                        options={[
+                          { value: 'blocks', label: '阻塞' },
+                          { value: 'relates', label: '关联' },
+                        ]}
+                      />
+                      <button
+                        type="button"
+                        disabled={!newDepFromId}
+                        onClick={async () => {
+                          if (!newDepFromId) return;
+                          try {
+                            await api.createDependency({
+                              projectId: selectedGoal.projectId,
+                              fromGoalId: newDepFromId,
+                              toGoalId: selectedGoal.id,
+                              kind: newDepKind,
+                            });
+                            setNewDepFromId('');
+                            await refreshBoard();
+                            showToast('已添加前置依赖');
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : '添加依赖失败');
+                          }
+                        }}
+                        className="shrink-0 rounded-lg bg-blue-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-blue-500 disabled:opacity-40"
+                      >
+                        添加
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="mb-1 block text-[var(--cw-text-muted)]">当前阶段状态</label>

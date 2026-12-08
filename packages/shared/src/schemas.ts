@@ -71,6 +71,32 @@ export const StageAssignmentsSchema = z
 
 export const GoalTrackSchema = z.enum(['main', 'side', 'watcher']);
 
+export const GoalCheckpointSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  stage: GoalStageKeySchema.optional(),
+  status: z.enum(['pending', 'passed', 'blocked']).default('pending'),
+  gateType: z.enum(['auto', 'human_decision']).optional(),
+  note: z.string().optional(),
+});
+
+export const GoalAssessmentSchema = z.object({
+  complexity: z.enum(['S', 'M', 'L']).optional(),
+  priorityReason: z.string().optional(),
+  collabMode: z.enum(['single', 'relay', 'parallel_worktree', 'blind_review']).optional(),
+  estimatedEffort: z.string().optional(),
+  risks: z.array(z.string()).optional(),
+});
+
+export const GoalDependencyKindSchema = z.enum(['blocks', 'relates']);
+
+export const CreateGoalDependencySchema = z.object({
+  projectId: z.string().min(1),
+  fromGoalId: z.string().min(1),
+  toGoalId: z.string().min(1),
+  kind: GoalDependencyKindSchema.default('blocks'),
+});
+
 export const CreateGoalSchema = z.object({
   projectId: z.string().min(1),
   title: z.string().min(1).max(160),
@@ -93,6 +119,10 @@ export const CreateGoalSchema = z.object({
   assignedRoleId: z.string().nullable().optional(),
   stageAssignments: StageAssignmentsSchema,
   staleStages: z.array(GoalStageKeySchema).optional(),
+  deliverables: z.array(z.string()).optional(),
+  acceptanceCriteria: z.array(z.string()).optional(),
+  checkpoints: z.array(GoalCheckpointSchema).optional(),
+  assessment: GoalAssessmentSchema.nullable().optional(),
   priority: z.number().int().min(1).max(5).default(3),
 });
 
@@ -282,6 +312,7 @@ export const ChatRequestSchema = z.object({
   permissionPreset: z.enum(['auto', 'skip_confirm', 'read_only']).optional(),
   goalId: z.string().optional(),
   attachments: z.array(ChatAttachmentSchema).max(10).optional(),
+  async: z.boolean().optional(),
 });
 
 export const CreateGenericEngineSchema = z.object({
@@ -320,6 +351,7 @@ export const TriggerDeliverySchema = z.object({
   goalId: z.string().optional(),
   worktreeId: z.string().optional(),
   dryRun: z.boolean().default(false),
+  sessionId: z.string().optional(),
 });
 
 export const UpdateChannelSchema = z.object({

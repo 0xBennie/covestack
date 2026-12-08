@@ -79,6 +79,7 @@ export class LocalWorkerNode implements WorkerNode {
                 kind: event.kind || 'info',
                 label: event.label,
                 detail: event.detail,
+                ...(event.subagent ? { subagent: event.subagent } : {}),
                 timestamp: Date.now(),
               };
               steps.push(step);

@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS goals (
   assigned_role_id TEXT,
   stage_assignments TEXT NOT NULL DEFAULT '{}',
   stale_stages TEXT NOT NULL DEFAULT '[]',
+  deliverables TEXT NOT NULL DEFAULT '[]',
+  acceptance_criteria TEXT NOT NULL DEFAULT '[]',
+  checkpoints TEXT NOT NULL DEFAULT '[]',
+  assessment TEXT,
   active_run_id TEXT,
   runtime_health TEXT NOT NULL DEFAULT 'idle',
   last_heartbeat_at INTEGER,
@@ -254,7 +258,21 @@ CREATE TABLE IF NOT EXISTS loop_jobs (
   FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS goal_dependencies (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  from_goal_id TEXT NOT NULL,
+  to_goal_id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'blocks',
+  created_at INTEGER NOT NULL,
+  UNIQUE (from_goal_id, to_goal_id),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (from_goal_id) REFERENCES goals(id) ON DELETE CASCADE,
+  FOREIGN KEY (to_goal_id) REFERENCES goals(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_goals_project ON goals(project_id);
+CREATE INDEX IF NOT EXISTS idx_goal_deps_project ON goal_dependencies(project_id);
 CREATE INDEX IF NOT EXISTS idx_ideas_project ON ideas(project_id);
 CREATE INDEX IF NOT EXISTS idx_decisions_project ON decisions(project_id);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);

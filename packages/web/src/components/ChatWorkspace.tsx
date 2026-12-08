@@ -27,6 +27,7 @@ import {
   Sun,
   Terminal,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import type { ChatAttachment, ChatMessage, QuestionPromptCard, Role } from '@coveworker/shared';
@@ -202,7 +203,9 @@ export const ChatWorkspace: React.FC = () => {
   const isSending = draftTask
     ? Boolean(sendingSessionIds.__draft__)
     : activeSessionId
-      ? Boolean(sendingSessionIds[activeSessionId])
+      ? Boolean(sendingSessionIds[activeSessionId]) ||
+        session?.status === 'running' ||
+        Boolean(streaming)
       : false;
 
   useEffect(() => {
@@ -1614,6 +1617,8 @@ export const ChatWorkspace: React.FC = () => {
                                   <div className="flex min-w-0 items-start gap-2">
                                     {step.kind === 'thinking' ? (
                                       <Sparkles className="mt-0.5 h-3 w-3 shrink-0 text-sky-400/80" />
+                                    ) : step.kind === 'subagent' ? (
+                                      <Users className="mt-0.5 h-3 w-3 shrink-0 text-sky-400" />
                                     ) : step.kind === 'tool' ? (
                                       <Terminal className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400/85" />
                                     ) : step.kind === 'warning' ? (
@@ -1692,23 +1697,30 @@ export const ChatWorkspace: React.FC = () => {
                 );
               })}
 
-              {/* Live Streaming Draft (Antigravity-style Collapsed Shimmer by Default) */}
+              {/* Live Streaming Draft (Antigravity-style Collapsed Shimmer + Subagent Activity Card) */}
               {streaming && (() => {
                 const latestStep = streaming.steps[streaming.steps.length - 1];
+                const subagents = streaming.subagents || [];
+                const activeSubagents = subagents.filter((sa) => sa.status === 'running');
+                const completedSubagents = subagents.filter((sa) => sa.status === 'completed');
+
                 const activeActionLabel = (() => {
-                  if (streaming.text) {
-                    return `已思考 ${liveElapsedSec}s`;
+                  if (activeSubagents.length === 1) {
+                    return `等待子 Agent · ${activeSubagents[0].role} · ${liveElapsedSec}s`;
+                  }
+                  if (activeSubagents.length > 1) {
+                    return `并行执行 ${activeSubagents.length} 个子 Agent 中 · ${liveElapsedSec}s`;
                   }
                   if (!latestStep) {
                     return `思考中 · ${liveElapsedSec}s`;
                   }
                   if (latestStep.kind === 'tool' && latestStep.detail) {
-                    const brief = latestStep.detail.replace(/\s+/g, ' ').trim().slice(0, 36);
-                    return `${latestStep.label} · ${brief}${latestStep.detail.length > 36 ? '…' : ''}`;
+                    const brief = latestStep.detail.replace(/\s+/g, ' ').trim().slice(0, 32);
+                    return `${latestStep.label} · ${brief}${latestStep.detail.length > 32 ? '…' : ''} · ${liveElapsedSec}s`;
                   }
                   if (latestStep.kind === 'thinking' && latestStep.detail) {
-                    const brief = latestStep.detail.replace(/\s+/g, ' ').trim().slice(0, 40);
-                    return `${brief}${latestStep.detail.length > 40 ? '…' : ''}`;
+                    const brief = latestStep.detail.replace(/\s+/g, ' ').trim().slice(0, 36);
+                    return `${brief}${latestStep.detail.length > 36 ? '…' : ''} · ${liveElapsedSec}s`;
                   }
                   return `${latestStep.label} · ${liveElapsedSec}s`;
                 })();
@@ -1733,26 +1745,91 @@ export const ChatWorkspace: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setStreamingStepsCollapsed((v) => !v)}
-                        className="inline-flex max-w-md items-center gap-1.5 rounded-full px-2 py-0.5 text-[12px] transition hover:bg-[var(--cw-surface-hover)]"
+                        className="inline-flex max-w-lg items-center gap-1.5 rounded-full px-2 py-0.5 text-[12px] transition hover:bg-[var(--cw-surface-hover)]"
                       >
-                        <span
-                          className={`truncate ${
-                            !streaming.text
-                              ? 'cw-shimmer-text font-medium'
-                              : 'text-[var(--cw-text-faint)]'
-                          }`}
-                        >
+                        <span className="cw-shimmer-text truncate font-medium">
                           {activeActionLabel}
                         </span>
                         {streaming.steps.length > 0 && (
-                          <ChevronRight
-                            className={`h-3 w-3 shrink-0 text-[var(--cw-text-faint)] transition-transform duration-200 ${
-                              !streamingStepsCollapsed ? 'rotate-90' : ''
-                            }`}
-                          />
+                          <>
+                            <span className="shrink-0 font-mono text-[10.5px] text-[var(--cw-text-faint)]">
+                              · {streaming.steps.length} 步
+                            </span>
+                            <ChevronRight
+                              className={`h-3 w-3 shrink-0 text-[var(--cw-text-faint)] transition-transform duration-200 ${
+                                !streamingStepsCollapsed ? 'rotate-90' : ''
+                              }`}
+                            />
+                          </>
                         )}
                       </button>
                     </div>
+
+                    {subagents.length > 0 && (
+                      <div className="cw-soft-card cw-step-enter border border-sky-500/20 px-3.5 py-2.5 text-xs">
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-medium text-sky-400">
+                            <Users className="h-3.5 w-3.5" />
+                            <span>并行子 Agent</span>
+                          </span>
+                          <span className="font-mono text-[11px] text-[var(--cw-text-muted)]">
+                            {activeSubagents.length > 0
+                              ? `${activeSubagents.length} 个执行中 · 已完成 ${completedSubagents.length}/${subagents.length}`
+                              : `已完成 ${completedSubagents.length}/${subagents.length}`}
+                          </span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {subagents.map((sa, idx) => (
+                            <div
+                              key={sa.id || `${sa.role}-${idx}`}
+                              className="flex items-center justify-between gap-3 rounded-xl bg-[var(--cw-surface)]/55 px-2.5 py-1.5"
+                            >
+                              <div className="flex min-w-0 flex-1 items-center gap-2">
+                                {sa.status === 'running' ? (
+                                  <span className="cw-thinking-dot h-2 w-2 shrink-0 rounded-full bg-sky-400" />
+                                ) : sa.status === 'completed' ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                                ) : (
+                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="truncate font-medium text-[var(--cw-text)]">
+                                      {sa.role}
+                                    </span>
+                                    {sa.typeName && (
+                                      <span className="shrink-0 rounded-full bg-[var(--cw-card-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--cw-text-faint)]">
+                                        {sa.typeName}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {sa.task && (
+                                    <div className="line-clamp-1 text-[11px] text-[var(--cw-text-muted)]">
+                                      {sa.task}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              <span
+                                className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                                  sa.status === 'running'
+                                    ? 'bg-sky-500/15 text-sky-400'
+                                    : sa.status === 'completed'
+                                      ? 'bg-emerald-500/15 text-emerald-400'
+                                      : 'bg-amber-500/15 text-amber-400'
+                                }`}
+                              >
+                                {sa.status === 'running'
+                                  ? '执行中…'
+                                  : sa.status === 'completed'
+                                    ? '已回报'
+                                    : '失败'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     {streaming.steps.length > 0 && (
                       <div
@@ -1761,15 +1838,11 @@ export const ChatWorkspace: React.FC = () => {
                       >
                         <div>
                           <div className="relative ml-2.5 pl-4">
-                            <div
-                              className={`absolute top-1.5 bottom-1.5 left-0 w-[1.5px] rounded-full bg-[var(--cw-border-strong)] ${
-                                !streaming.text ? 'cw-rail-glint' : ''
-                              }`}
-                            />
+                            <div className="cw-rail-glint absolute top-1.5 bottom-1.5 left-0 w-[1.5px] rounded-full bg-[var(--cw-border-strong)]" />
                             <div className="space-y-2.5 py-1 text-[11.5px] text-[var(--cw-text-muted)]">
                               {streaming.steps.map((step, idx) => {
                                 const isLatest = idx === streaming.steps.length - 1;
-                                const isActive = isLatest && !streaming.text;
+                                const isActive = isLatest;
                                 return (
                                   <div
                                     key={step.id}
@@ -1780,6 +1853,8 @@ export const ChatWorkspace: React.FC = () => {
                                         <span className="cw-thinking-dot mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />
                                       ) : step.kind === 'thinking' ? (
                                         <Sparkles className="mt-0.5 h-3 w-3 shrink-0 text-sky-400/75" />
+                                      ) : step.kind === 'subagent' ? (
+                                        <Users className="mt-0.5 h-3 w-3 shrink-0 text-sky-400" />
                                       ) : step.kind === 'tool' ? (
                                         <Terminal className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400/85" />
                                       ) : step.kind === 'warning' ? (
@@ -1836,6 +1911,26 @@ export const ChatWorkspace: React.FC = () => {
                   </div>
                 );
               })()}
+
+              {!streaming && session?.status === 'running' && (
+                <div className="cw-step-enter flex items-center gap-2 text-xs">
+                  {activeRole && (
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <MascotAvatar
+                        avatarKey={activeRole.avatarKey}
+                        accentColor={activeRole.accentColor}
+                        size={20}
+                        working
+                      />
+                      <span>{activeRole.name}</span>
+                    </span>
+                  )}
+                  <span className="cw-thinking-dot h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />
+                  <span className="cw-shimmer-text text-[12px] font-medium">
+                    后台任务执行中…
+                  </span>
+                </div>
+              )}
               <div ref={scrollEndRef} />
             </div>
           </div>

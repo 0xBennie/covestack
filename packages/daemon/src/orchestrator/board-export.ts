@@ -7,6 +7,7 @@ import {
   mapProjectRow,
   type DbHandle,
 } from '../db/database.js';
+import { listGoalDependencies } from './dependencies.js';
 
 export function exportProjectBoardMarkdown(db: DbHandle, projectId: string): string {
   const projRow = db
@@ -20,6 +21,8 @@ export function exportProjectBoardMarkdown(db: DbHandle, projectId: string): str
       .prepare('SELECT * FROM goals WHERE project_id = ? ORDER BY sort_order ASC, created_at ASC')
       .all(projectId) as Record<string, unknown>[]
   ).map(mapGoalRow);
+  const dependencies = listGoalDependencies(db, projectId);
+  const goalTitleById = new Map(goals.map((g) => [g.id, g.title]));
   const ideas = (
     db
       .prepare('SELECT * FROM ideas WHERE project_id = ? ORDER BY created_at DESC')
@@ -59,8 +62,29 @@ export function exportProjectBoardMarkdown(db: DbHandle, projectId: string): str
       for (const g of group) {
         const health = g.runtimeHealth === 'stalled' ? ' [已停滞]' : g.runtimeHealth === 'active' ? ' [活跃]' : '';
         const acc = g.acceptanceMode === 'ai_auto' ? 'AI自动验收' : '人工验收';
-        lines.push(`- **[${g.status}]${health}** ${g.title}（${acc}）`);
+        lines.push(`- **[${g.status}]${health}** ${g.title}（P${g.priority} · ${acc}）`);
         if (g.description) lines.push(`  - ${g.description}`);
+        if (g.assessment?.complexity) {
+          lines.push(
+            `  - 评估：体量 ${g.assessment.complexity}${g.assessment.collabMode ? ` · 协同 ${g.assessment.collabMode}` : ''}${g.assessment.priorityReason ? ` · ${g.assessment.priorityReason}` : ''}`
+          );
+        }
+        if (g.deliverables?.length) {
+          lines.push(`  - 交付物：${g.deliverables.join('；')}`);
+        }
+        if (g.acceptanceCriteria?.length) {
+          lines.push(`  - 验收标准：${g.acceptanceCriteria.join('；')}`);
+        }
+        if (g.checkpoints?.length) {
+          const cpText = g.checkpoints.map((c) => `[${c.status}] ${c.label}`).join(' / ');
+          lines.push(`  - 检查点：${cpText}`);
+        }
+        const blockedBy = dependencies.filter((d) => d.toGoalId === g.id && d.kind === 'blocks');
+        if (blockedBy.length > 0) {
+          lines.push(
+            `  - 前置依赖：${blockedBy.map((d) => goalTitleById.get(d.fromGoalId) || d.fromGoalId).join('、')}`
+          );
+        }
       }
     }
     lines.push('');

@@ -96,7 +96,7 @@ export function getDaemonPaths(): DaemonPaths {
     worktreeRoot: path.join(dataDir, 'worktrees'),
     snapshotRoot: path.join(dataDir, 'snapshots'),
     mcpConfigRoot: path.join(dataDir, 'mcp-configs'),
-    stallThresholdMs: Number(process.env.COVE_STALL_THRESHOLD_MS || 90_000),
+    stallThresholdMs: Number(process.env.COVE_STALL_THRESHOLD_MS || 300_000),
     heartbeatIntervalMs: Number(process.env.COVE_HEARTBEAT_INTERVAL_MS || 10_000),
   };
 }

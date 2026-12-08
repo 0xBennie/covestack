@@ -329,18 +329,46 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     insertRole.run(...r);
   }
 
-  // Ensure key coordinator/lead presets discover CoveWorker recommended routing & subagent skills by default
+  // Ensure key coordinator/lead presets discover CoveWorker recommended orchestrator, routing & tool skills by default
   const defaultRoleSkills: Record<string, string[]> = {
-    'role-pmo': ['cove-routing', 'cove-subagents', 'cove-tabbit'],
-    'role-frontend': ['cove-subagents'],
-    'role-backend': ['cove-subagents'],
-    'role-tester': ['cove-subagents'],
+    'role-pmo': [
+      'cove-task-orchestrator',
+      'cove-routing',
+      'cove-subagents',
+      'cove-grill-me',
+      'cove-loop',
+      'cove-tabbit',
+      'cove-computer-use',
+    ],
+    'role-frontend': ['cove-task-orchestrator', 'cove-subagents', 'cove-tabbit'],
+    'role-backend': ['cove-task-orchestrator', 'cove-subagents'],
+    'role-tester': ['cove-task-orchestrator', 'cove-subagents', 'cove-tabbit', 'cove-loop'],
+    'role-researcher': ['cove-task-orchestrator', 'cove-subagents', 'cove-tabbit'],
   };
   const bindStmt = db.prepare(
     `UPDATE roles SET skill_names = ? WHERE id = ? AND (skill_names IS NULL OR skill_names = '[]' OR skill_names = '')`
   );
   for (const [roleId, skills] of Object.entries(defaultRoleSkills)) {
     bindStmt.run(JSON.stringify(skills), roleId);
+  }
+  // Upgrade untouched legacy default skill lists without overwriting user customizations
+  const legacyDefaultSkills: Record<string, string[][]> = {
+    'role-pmo': [
+      ['cove-routing', 'cove-subagents', 'cove-tabbit'],
+      ['cove-task-orchestrator', 'cove-routing', 'cove-subagents', 'cove-tabbit'],
+    ],
+    'role-frontend': [['cove-subagents']],
+    'role-backend': [['cove-subagents']],
+    'role-tester': [['cove-subagents']],
+  };
+  const upgradeLegacyStmt = db.prepare(
+    `UPDATE roles SET skill_names = ? WHERE id = ? AND skill_names = ?`
+  );
+  for (const [roleId, legacyLists] of Object.entries(legacyDefaultSkills)) {
+    const nextSkills = JSON.stringify(defaultRoleSkills[roleId]);
+    for (const legacy of legacyLists) {
+      upgradeLegacyStmt.run(nextSkills, roleId, JSON.stringify(legacy));
+    }
   }
 
   const projectCount = db.prepare('SELECT COUNT(*) as c FROM projects').get() as { c: number };
@@ -388,13 +416,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     const g1Stages = JSON.stringify({
       plan: 'role-pmo',
       develop: 'role-backend',
-      test: 'role-qa',
+      test: 'role-tester',
       accept: 'role-reviewer',
     });
     const g2Stages = JSON.stringify({
       plan: 'role-product',
       develop: 'role-frontend',
-      test: 'role-qa',
+      test: 'role-tester',
       accept: 'role-reviewer',
     });
     const g3Stages = JSON.stringify({

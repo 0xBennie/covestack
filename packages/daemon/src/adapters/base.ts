@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { EngineConfig, EngineType, PlanItem, RolePermission } from '@coveworker/shared';
+import type { EngineConfig, EngineType, PlanItem, RolePermission, SubagentTraceInfo } from '@coveworker/shared';
 import { buildEnrichedEnv } from '../config.js';
 
 export interface AdapterHealthResult {
@@ -15,7 +15,13 @@ export interface AdapterHealthResult {
 export type AdapterEvent =
   | { type: 'session_id'; sessionId: string }
   | { type: 'text_delta'; delta: string }
-  | { type: 'trace_step'; label: string; detail?: string; kind?: 'thinking' | 'tool' | 'info' | 'warning' }
+  | {
+      type: 'trace_step';
+      label: string;
+      detail?: string;
+      kind?: 'thinking' | 'tool' | 'handoff' | 'info' | 'warning' | 'subagent';
+      subagent?: SubagentTraceInfo;
+    }
   | { type: 'plan_update'; items: PlanItem[] }
   | { type: 'tool_output'; toolName: string; rawOutput: string }
   | { type: 'usage'; inputTokens: number; outputTokens: number }

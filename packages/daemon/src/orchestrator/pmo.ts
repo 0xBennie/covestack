@@ -681,6 +681,9 @@ export class PmoOrchestrator {
 
     const skillScan = scanSkills(params.project.repoPath);
     const boundSkillSet = new Set(params.role.skillNames ?? []);
+    if (params.session.pmoRole === 'task_overview') {
+      boundSkillSet.add('cove-task-orchestrator');
+    }
     const boundSkills = skillScan.skills.filter((s) => boundSkillSet.has(s.name));
 
     const capsuleMode = params.capsuleMode ?? 'facts_only';
@@ -1947,7 +1950,7 @@ export class PmoOrchestrator {
     const stageAssignments: StageAssignments = {
       plan: 'role-pmo',
       develop: devRole.id,
-      test: 'role-qa',
+      test: 'role-tester',
       accept: 'role-reviewer',
     };
 
@@ -2040,7 +2043,7 @@ export class PmoOrchestrator {
     if (staleSet.has('test')) {
       stage = 'test';
       nextStatus = 'testing';
-      fallbackRoleId = 'role-qa';
+      fallbackRoleId = 'role-tester';
     } else if (staleSet.has('accept')) {
       stage = 'accept';
       nextStatus = 'awaiting_acceptance';
@@ -2052,7 +2055,7 @@ export class PmoOrchestrator {
     } else if (goal.status === 'developing' || goal.status === 'needs_decision') {
       stage = 'test';
       nextStatus = 'testing';
-      fallbackRoleId = 'role-qa';
+      fallbackRoleId = 'role-tester';
     } else if (goal.status === 'awaiting_test' || goal.status === 'testing') {
       stage = 'accept';
       nextStatus = 'awaiting_acceptance';

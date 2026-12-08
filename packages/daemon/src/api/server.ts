@@ -15,6 +15,7 @@ import {
   ClearGoalsSchema,
   CreateDecisionSchema,
   CreateGenericEngineSchema,
+  CreateGoalDependencySchema,
   CreateGoalSchema,
   CreateIdeaSchema,
   CreateLoopJobSchema,
@@ -73,11 +74,17 @@ import {
   runTabbitNodejs,
   runTabbitOpen,
 } from '../computer/tabbit.js';
+import { scanDestructiveDbChanges } from '../delivery/db-guard.js';
 import { DeliveryEngine } from '../delivery/engine.js';
 import { createCoveMcpServer } from '../mcp/tools.js';
 import { exportProjectBoardMarkdown } from '../orchestrator/board-export.js';
 import { ContextManager } from '../orchestrator/context.js';
 import { createDecisionRecord, resolveDecisionRecord } from '../orchestrator/decisions.js';
+import {
+  createGoalDependency,
+  deleteGoalDependency,
+  listGoalDependencies,
+} from '../orchestrator/dependencies.js';
 import { buildGenieRecommendations } from '../orchestrator/genie-recommender.js';
 import { HeartbeatWatchdog } from '../orchestrator/heartbeat.js';
 import { LoopScheduler } from '../orchestrator/loop-scheduler.js';
@@ -472,6 +479,7 @@ export function createDaemonRuntime(options: {
           .prepare('SELECT * FROM goals WHERE project_id = ? ORDER BY sort_order ASC, created_at ASC')
           .all(req.params.id) as Record<string, unknown>[]
       ).map(mapGoalRow),
+      dependencies: listGoalDependencies(db, req.params.id),
       ideas: (
         db
           .prepare('SELECT * FROM ideas WHERE project_id = ? ORDER BY created_at DESC')
@@ -610,12 +618,39 @@ export function createDaemonRuntime(options: {
     );
   });
 
+  function normalizeRoleRef(ref: string | null | undefined): string | null | undefined {
+    if (ref === undefined || ref === null) return ref;
+    const trimmed = ref.trim();
+    if (!trimmed) return null;
+    const roles = pmo.listRoles();
+    const lower = trimmed.toLowerCase();
+    const matched =
+      roles.find((r) => r.id === trimmed) ||
+      roles.find((r) => r.slug.toLowerCase() === lower) ||
+      roles.find((r) => `role-${r.slug.toLowerCase()}` === lower) ||
+      roles.find((r) => r.name === trimmed);
+    return matched ? matched.id : trimmed;
+  }
+
+  function normalizeStageAssignments(
+    stages: Record<string, string | null> | undefined
+  ): Record<string, string | null> | undefined {
+    if (stages === undefined) return undefined;
+    const out: Record<string, string | null> = {};
+    for (const [k, v] of Object.entries(stages)) {
+      out[k] = normalizeRoleRef(v) ?? null;
+    }
+    return out;
+  }
+
   // Goals
   app.post('/api/goals', (req, res) => {
     const parsed = CreateGoalSchema.safeParse(req.body);
     if (!parsed.success) return sendZodError(res, parsed.error);
     const id = `goal-${randomUUID().slice(0, 8)}`;
     const now = Date.now();
+    const assignedRoleId = normalizeRoleRef(parsed.data.assignedRoleId) ?? null;
+    const stageAssignments = normalizeStageAssignments(parsed.data.stageAssignments) ?? {};
     const maxSort = (
       db
         .prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM goals WHERE project_id = ?')
@@ -625,8 +660,9 @@ export function createDaemonRuntime(options: {
       `INSERT INTO goals (
         id, project_id, title, description, horizon, status, track, parent_goal_id,
         acceptance_mode, assigned_role_id, stage_assignments, stale_stages,
+        deliverables, acceptance_criteria, checkpoints, assessment,
         runtime_health, priority, sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?)`
     ).run(
       id,
       parsed.data.projectId,
@@ -637,9 +673,13 @@ export function createDaemonRuntime(options: {
       parsed.data.track,
       parsed.data.parentGoalId ?? null,
       parsed.data.acceptanceMode,
-      parsed.data.assignedRoleId ?? null,
-      JSON.stringify(parsed.data.stageAssignments ?? {}),
+      assignedRoleId,
+      JSON.stringify(stageAssignments),
       JSON.stringify(parsed.data.staleStages ?? []),
+      JSON.stringify(parsed.data.deliverables ?? []),
+      JSON.stringify(parsed.data.acceptanceCriteria ?? []),
+      JSON.stringify(parsed.data.checkpoints ?? []),
+      parsed.data.assessment ? JSON.stringify(parsed.data.assessment) : null,
       parsed.data.priority,
       maxSort + 1,
       now,
@@ -670,10 +710,17 @@ export function createDaemonRuntime(options: {
     const d = parsed.data;
     const now = Date.now();
     const nextTrack = d.track ?? prev.track;
+    const nextAssignedRoleId =
+      d.assignedRoleId !== undefined ? normalizeRoleRef(d.assignedRoleId) ?? null : prev.assignedRoleId ?? null;
+    const nextStageAssignments =
+      d.stageAssignments !== undefined
+        ? normalizeStageAssignments(d.stageAssignments) ?? {}
+        : prev.stageAssignments ?? {};
     db.prepare(
       `UPDATE goals SET
         title = ?, description = ?, horizon = ?, status = ?, track = ?, parent_goal_id = ?,
         acceptance_mode = ?, assigned_role_id = ?, stage_assignments = ?, stale_stages = ?,
+        deliverables = ?, acceptance_criteria = ?, checkpoints = ?, assessment = ?,
         worktree_id = ?, pr_url = ?, runtime_health = ?, priority = ?, updated_at = ?
        WHERE id = ?`
     ).run(
@@ -684,11 +731,21 @@ export function createDaemonRuntime(options: {
       nextTrack,
       d.parentGoalId !== undefined ? d.parentGoalId : prev.parentGoalId ?? null,
       d.acceptanceMode ?? prev.acceptanceMode,
-      d.assignedRoleId !== undefined ? d.assignedRoleId : prev.assignedRoleId ?? null,
-      JSON.stringify(
-        d.stageAssignments !== undefined ? d.stageAssignments : prev.stageAssignments ?? {}
-      ),
+      nextAssignedRoleId,
+      JSON.stringify(nextStageAssignments),
       JSON.stringify(d.staleStages !== undefined ? d.staleStages : prev.staleStages ?? []),
+      JSON.stringify(d.deliverables !== undefined ? d.deliverables : prev.deliverables ?? []),
+      JSON.stringify(
+        d.acceptanceCriteria !== undefined ? d.acceptanceCriteria : prev.acceptanceCriteria ?? []
+      ),
+      JSON.stringify(d.checkpoints !== undefined ? d.checkpoints : prev.checkpoints ?? []),
+      d.assessment !== undefined
+        ? d.assessment
+          ? JSON.stringify(d.assessment)
+          : null
+        : prev.assessment
+          ? JSON.stringify(prev.assessment)
+          : null,
       d.worktreeId !== undefined ? d.worktreeId : prev.worktreeId ?? null,
       d.prUrl !== undefined ? d.prUrl : prev.prUrl ?? null,
       d.runtimeHealth ?? prev.runtimeHealth,
@@ -711,11 +768,35 @@ export function createDaemonRuntime(options: {
     if (goal.status === 'done' && prev.status !== 'done') {
       pmo.archiveGoalChildSessions(goal.id);
     }
-    if (d.assignedRoleId && d.assignedRoleId !== prev.assignedRoleId) {
-      pmo.syncGoalLeadSession(goal.id, d.assignedRoleId);
+    if (nextAssignedRoleId && nextAssignedRoleId !== prev.assignedRoleId) {
+      pmo.syncGoalLeadSession(goal.id, nextAssignedRoleId);
     }
     broadcast({ type: 'board:updated', payload: { projectId: goal.projectId, goal } });
     res.json(goal);
+  });
+
+  // Goal Dependencies (DAG / Wave Topology)
+  app.get('/api/projects/:id/dependencies', (req, res) => {
+    res.json(listGoalDependencies(db, req.params.id));
+  });
+
+  app.post('/api/dependencies', (req, res) => {
+    const parsed = CreateGoalDependencySchema.safeParse(req.body);
+    if (!parsed.success) return sendZodError(res, parsed.error);
+    try {
+      const dep = createGoalDependency(db, parsed.data);
+      broadcast({ type: 'board:updated', payload: { projectId: dep.projectId } });
+      res.status(201).json(dep);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/dependencies/:id', (req, res) => {
+    const removed = deleteGoalDependency(db, req.params.id);
+    if (!removed) return res.status(404).json({ error: 'Dependency not found' });
+    broadcast({ type: 'board:updated', payload: { projectId: removed.projectId } });
+    res.json({ ok: true, id: removed.id });
   });
 
   app.get('/api/goals/:id/capsule', (req, res) => {
@@ -1009,16 +1090,27 @@ export function createDaemonRuntime(options: {
   app.post('/api/sessions/:id/chat', async (req: Request, res: Response) => {
     const parsed = ChatRequestSchema.safeParse(req.body);
     if (!parsed.success) return sendZodError(res, parsed.error);
+    const sessionId = String(req.params.id);
     const sessRow = db
-      .prepare('SELECT pmo_role FROM sessions WHERE id = ?')
-      .get(req.params.id) as { pmo_role?: string } | undefined;
+      .prepare('SELECT id, pmo_role FROM sessions WHERE id = ?')
+      .get(sessionId) as { id: string; pmo_role?: string } | undefined;
     if (sessRow?.pmo_role === 'archived_readonly') {
       return res.status(400).json({
         error: '该 PMO 班次已换班归档为只读，请切换到当前「PMO 指挥台」继续对话。',
       });
     }
+    const isAsync = parsed.data.async === true || req.query.async === '1';
+    if (isAsync) {
+      if (!sessRow) {
+        return res.status(404).json({ error: `Session not found: ${sessionId}` });
+      }
+      void pmo.handleChat(sessionId, parsed.data).catch((err) => {
+        console.error('[CoveWorker Daemon] async chat failed:', err);
+      });
+      return res.status(202).json({ accepted: true, sessionId });
+    }
     try {
-      const result = await pmo.handleChat(String(req.params.id), parsed.data);
+      const result = await pmo.handleChat(sessionId, parsed.data);
       res.json(result);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Chat execution failed' });
@@ -1288,14 +1380,48 @@ export function createDaemonRuntime(options: {
       .get(wt.projectId) as Record<string, unknown>;
     const project = mapProjectRow(projRow);
 
+    const body = (req.body || {}) as {
+      commitMessage?: string;
+      decisionId?: string;
+      sessionId?: string;
+    };
+    const isAgentActor = req.headers['x-cove-actor'] === 'agent';
+
+    if (body.sessionId) {
+      const roleRow = db
+        .prepare(
+          `SELECT r.permission FROM sessions s JOIN roles r ON s.role_id = r.id WHERE s.id = ?`
+        )
+        .get(body.sessionId) as { permission?: string } | undefined;
+      if (roleRow?.permission === 'read_only') {
+        return res.status(403).json({ error: '只读角色不允许合并 Worktree 分支' });
+      }
+    }
+
+    if (isAgentActor && project.deliveryProfile.blockDestructiveDb) {
+      const previewDiff = await getWorktreeDiff(wt);
+      const dbFindings = scanDestructiveDbChanges(previewDiff.diffText);
+      if (dbFindings.length > 0) {
+        const check = verifyApprovedDecision(db, project.id, body.decisionId);
+        if (!check.ok) {
+          return res.status(check.status).json({
+            error: `检测到 ${dbFindings.length} 处破坏性数据库变更，合并前须先通过 decision_create 取得人类批准的 decisionId。${check.error}`,
+            findings: dbFindings,
+          });
+        }
+      }
+    }
+
     try {
-      const result = await mergeWorktreeToLocal({
-        db,
-        snapshotRoot: options.paths.snapshotRoot,
-        worktreeId: wtId,
-        repoPath: project.repoPath,
-        commitMessage: typeof req.body?.commitMessage === 'string' ? req.body.commitMessage : undefined,
-      });
+      const result = await pmo.getWriteLock().withLock(`git-wt:${project.id}`, () =>
+        mergeWorktreeToLocal({
+          db,
+          snapshotRoot: options.paths.snapshotRoot,
+          worktreeId: wtId,
+          repoPath: project.repoPath,
+          commitMessage: typeof body.commitMessage === 'string' ? body.commitMessage : undefined,
+        })
+      );
       pmo.notifyPrimaryPmo(
         project.id,
         `✅ Worktree 分支 \`${result.mergedBranch}\` 已合并回本地 \`${result.targetBranch}\` (${result.commitSha})。`,
@@ -1483,6 +1609,18 @@ export function createDaemonRuntime(options: {
   app.post('/api/projects/:id/delivery/run', async (req, res) => {
     const parsed = TriggerDeliverySchema.safeParse(req.body || {});
     if (!parsed.success) return sendZodError(res, parsed.error);
+    if (!parsed.data.dryRun && parsed.data.sessionId) {
+      const roleRow = db
+        .prepare(
+          `SELECT r.permission FROM sessions s JOIN roles r ON s.role_id = r.id WHERE s.id = ?`
+        )
+        .get(parsed.data.sessionId) as { permission?: string } | undefined;
+      if (roleRow?.permission === 'read_only') {
+        return res
+          .status(403)
+          .json({ error: '只读角色仅允许以 dryRun=true 运行交付门禁预检，不允许执行正式合并或部署' });
+      }
+    }
     try {
       const run = await deliveryEngine.runPipeline({
         projectId: req.params.id,

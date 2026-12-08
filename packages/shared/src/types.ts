@@ -76,6 +76,40 @@ export type GoalRuntimeHealth = 'idle' | 'active' | 'stalled';
 
 export type GoalTrack = 'main' | 'side' | 'watcher';
 
+export type GoalComplexity = 'S' | 'M' | 'L';
+
+export type GoalCollabMode = 'single' | 'relay' | 'parallel_worktree' | 'blind_review';
+
+export type GoalCheckpointStatus = 'pending' | 'passed' | 'blocked';
+
+export interface GoalCheckpoint {
+  id: string;
+  label: string;
+  stage?: GoalStageKey;
+  status: GoalCheckpointStatus;
+  gateType?: 'auto' | 'human_decision';
+  note?: string;
+}
+
+export interface GoalAssessment {
+  complexity?: GoalComplexity;
+  priorityReason?: string;
+  collabMode?: GoalCollabMode;
+  estimatedEffort?: string;
+  risks?: string[];
+}
+
+export type GoalDependencyKind = 'blocks' | 'relates';
+
+export interface GoalDependency {
+  id: string;
+  projectId: string;
+  fromGoalId: string;
+  toGoalId: string;
+  kind: GoalDependencyKind;
+  createdAt: number;
+}
+
 export interface Goal {
   id: string;
   projectId: string;
@@ -89,6 +123,10 @@ export interface Goal {
   assignedRoleId?: string | null;
   stageAssignments?: StageAssignments;
   staleStages?: GoalStageKey[];
+  deliverables?: string[];
+  acceptanceCriteria?: string[];
+  checkpoints?: GoalCheckpoint[];
+  assessment?: GoalAssessment | null;
   activeRunId?: string | null;
   runtimeHealth: GoalRuntimeHealth;
   lastHeartbeatAt?: number | null;
@@ -280,12 +318,21 @@ export interface LoopJob {
   updatedAt: number;
 }
 
+export interface SubagentTraceInfo {
+  id?: string;
+  role: string;
+  typeName?: string;
+  task?: string;
+  status: 'running' | 'completed' | 'failed';
+}
+
 export interface TraceStep {
   id: string;
-  kind: 'thinking' | 'tool' | 'handoff' | 'info' | 'warning';
+  kind: 'thinking' | 'tool' | 'handoff' | 'info' | 'warning' | 'subagent';
   label: string;
   detail?: string;
   artifactId?: string;
+  subagent?: SubagentTraceInfo;
   timestamp: number;
 }
 
@@ -370,6 +417,7 @@ export interface WorkerNodeInfo {
 export interface ProjectBoardSnapshot {
   project: Project;
   goals: Goal[];
+  dependencies: GoalDependency[];
   ideas: Idea[];
   decisions: Decision[];
   worktrees: WorktreeRecord[];

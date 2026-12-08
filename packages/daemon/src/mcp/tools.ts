@@ -80,7 +80,7 @@ export function createCoveMcpServer(context: CoveMcpContext): McpServer {
 
   server.tool(
     'goal_upsert',
-    '新增或更新看板任务 Goal（含阶段负责 Genie 分配 stageAssignments 与主/支线 track）',
+    '新增或更新看板任务 Goal（含阶段负责 Genie、主/支线、父子归属、交付物、验收标准、检查点与评估信息）',
     {
       projectId: z.string().optional(),
       goalId: z.string().optional().describe('更新现有 Goal 时传入；省略则创建新 Goal'),
@@ -99,8 +99,15 @@ export function createCoveMcpServer(context: CoveMcpContext): McpServer {
         ])
         .optional(),
       track: z.enum(['main', 'side', 'watcher']).optional(),
+      parentGoalId: z.string().nullable().optional().describe('父级主线 Goal ID（拆分大型任务时传入）'),
       acceptanceMode: z.enum(['ai_auto', 'human']).optional(),
-      assignedRoleId: z.string().nullable().optional(),
+      assignedRoleId: z
+        .string()
+        .nullable()
+        .optional()
+        .describe(
+          'Task Lead 的 roleId（如 role-pmo/role-frontend/role-backend/role-researcher/role-tester/role-reviewer/role-idea-king/role-copywriter/role-checker；若传入 roleSlug 服务端会自动归一化）'
+        ),
       stageAssignments: z
         .object({
           plan: z.string().nullable().optional(),
@@ -108,7 +115,34 @@ export function createCoveMcpServer(context: CoveMcpContext): McpServer {
           test: z.string().nullable().optional(),
           accept: z.string().nullable().optional(),
         })
-        .optional(),
+        .optional()
+        .describe('四阶段负责 Genie 的 roleId 映射（整块覆盖，更新时需保留其余阶段）'),
+      deliverables: z.array(z.string()).optional().describe('明确可验证的交付产物清单'),
+      acceptanceCriteria: z.array(z.string()).optional().describe('验收标准（机械检查命令或可核查质量判据）'),
+      checkpoints: z
+        .array(
+          z.object({
+            id: z.string(),
+            label: z.string(),
+            stage: z.enum(['plan', 'develop', 'test', 'accept']).optional(),
+            status: z.enum(['pending', 'passed', 'blocked']).default('pending'),
+            gateType: z.enum(['auto', 'human_decision']).optional(),
+            note: z.string().optional(),
+          })
+        )
+        .optional()
+        .describe('关键检查点清单与当前状态（整块覆盖，增量更新时必须回传完整数组）'),
+      assessment: z
+        .object({
+          complexity: z.enum(['S', 'M', 'L']).optional(),
+          priorityReason: z.string().optional(),
+          collabMode: z.enum(['single', 'relay', 'parallel_worktree', 'blind_review']).optional(),
+          estimatedEffort: z.string().optional(),
+          risks: z.array(z.string()).optional(),
+        })
+        .nullable()
+        .optional()
+        .describe('任务整体评估（复杂度、优先级依据、协同模式、风险点；整块覆盖）'),
       priority: z.number().int().min(1).max(5).optional(),
     },
     async ({ projectId, goalId, ...fields }) => {
@@ -127,6 +161,44 @@ export function createCoveMcpServer(context: CoveMcpContext): McpServer {
             }),
           });
       return okJson(data);
+    }
+  );
+
+  server.tool(
+    'goal_dependency',
+    '管理看板任务之间的前后置依赖（blocks 阻塞 / relates 关联，自动检测并拦截循环依赖）',
+    {
+      action: z.enum(['list', 'add', 'remove']).default('list'),
+      projectId: z.string().optional(),
+      dependencyId: z.string().optional().describe('action=remove 时的依赖 ID'),
+      fromGoalId: z.string().optional().describe('前置任务 Goal ID（必须先完成）'),
+      toGoalId: z.string().optional().describe('下游任务 Goal ID（被前置任务阻塞或关联）'),
+      kind: z.enum(['blocks', 'relates']).default('blocks'),
+    },
+    async ({ action, projectId, dependencyId, fromGoalId, toGoalId, kind }) => {
+      const pid = await resolveProjectId(projectId);
+      if (action === 'list') {
+        return okJson(await api(`/api/projects/${encodeURIComponent(pid)}/dependencies`));
+      }
+      if (action === 'add') {
+        if (!fromGoalId || !toGoalId) {
+          throw new Error('fromGoalId and toGoalId are required when action=add.');
+        }
+        return okJson(
+          await api('/api/dependencies', {
+            method: 'POST',
+            body: JSON.stringify({ projectId: pid, fromGoalId, toGoalId, kind }),
+          })
+        );
+      }
+      if (!dependencyId) {
+        throw new Error('dependencyId is required when action=remove.');
+      }
+      return okJson(
+        await api(`/api/dependencies/${encodeURIComponent(dependencyId)}`, {
+          method: 'DELETE',
+        })
+      );
     }
   );
 
@@ -561,6 +633,73 @@ export function createCoveMcpServer(context: CoveMcpContext): McpServer {
       const data = await api(`/api/sessions/${encodeURIComponent(sid)}/plan`, {
         method: 'POST',
         body: JSON.stringify({ items }),
+      });
+      return okJson(data);
+    }
+  );
+
+  // Worktree Inspection, Integration & Delivery Pipeline MCP Tools
+  server.tool(
+    'worktree_diff',
+    '查看指定隔离 Git Worktree 分支的文件变更统计与 Diff 内容（只读，供 PMO/Task Lead/审查官核查并行子任务产出）。',
+    {
+      worktreeId: z
+        .string()
+        .min(1)
+        .describe('Worktree ID（来自 board_read.worktrees 或 subagent_spawn 返回的 worktreeId）'),
+    },
+    async ({ worktreeId }) => {
+      const data = await api(`/api/worktrees/${encodeURIComponent(worktreeId)}/diff`);
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'worktree_merge',
+    '将指定隔离 Git Worktree 分支安全合并回本地当前主干分支并自动归档清理该工作树（只读角色禁调；若含破坏性 DB 变更须先通过 decision_create 取得 approved 的 decisionId；发生合并冲突会自动安全回滚）。',
+    {
+      worktreeId: z.string().min(1).describe('要合并的 Worktree ID'),
+      commitMessage: z.string().optional().describe('可选：合并提交说明'),
+      decisionId: z
+        .string()
+        .optional()
+        .describe('当分支包含破坏性数据库变更时必填：已批准（approved）的人类决策卡 ID'),
+    },
+    async ({ worktreeId, commitMessage, decisionId }) => {
+      const data = await api(`/api/worktrees/${encodeURIComponent(worktreeId)}/merge-local`, {
+        method: 'POST',
+        body: JSON.stringify({
+          commitMessage,
+          decisionId,
+          sessionId: context.defaultSessionId,
+        }),
+      });
+      return okJson(data);
+    }
+  );
+
+  server.tool(
+    'delivery_trigger',
+    '触发项目交付门禁流水线（破坏性 DB 变更扫描 → 红队审查 → 可选 PR/合并/部署/冒烟验证；支持 dryRun=true 仅做门禁预检，只读角色仅可 dryRun=true）。',
+    {
+      projectId: z.string().optional(),
+      goalId: z.string().optional().describe('关联 Goal ID；留空则使用当前会话所属 Goal'),
+      worktreeId: z.string().optional().describe('可选：要纳入交付检查的 Worktree ID'),
+      dryRun: z
+        .boolean()
+        .default(false)
+        .describe('true=仅执行 DB 守卫与红队审查演练，不推送 PR 或执行部署命令'),
+    },
+    async ({ projectId, goalId, worktreeId, dryRun }) => {
+      const pid = await resolveProjectId(projectId);
+      const data = await api(`/api/projects/${encodeURIComponent(pid)}/delivery/run`, {
+        method: 'POST',
+        body: JSON.stringify({
+          goalId: goalId ?? context.defaultGoalId ?? undefined,
+          worktreeId,
+          dryRun,
+          sessionId: context.defaultSessionId,
+        }),
       });
       return okJson(data);
     }

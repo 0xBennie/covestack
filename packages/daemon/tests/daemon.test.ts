@@ -6,6 +6,7 @@ import http from 'node:http';
 import { promisify } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
+import { createAgyStepParser } from '../src/adapters/gemini.js';
 import { GenericCliAdapter } from '../src/adapters/generic.js';
 import { checkAllEngines } from '../src/adapters/registry.js';
 import { isAllowedHost, isAllowedOrigin } from '../src/api/local-access.js';
@@ -2389,6 +2390,537 @@ fi
       } else {
         process.env.COVE_COMPUTER_USE = prevFlag;
       }
+      await runtime.close();
+    }
+  });
+
+  it('parses agy invoke_subagent, update_steps, update_focus, and subagent completion updates', () => {
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+    const parser = createAgyStepParser('/repo', (ev) => {
+      events.push(ev as { type: string; [k: string]: unknown });
+    });
+
+    parser.handleStepUpdate({
+      step_index: 1,
+      step_type: 'update_focus',
+      state: 'DONE',
+      tool_name: 'update_focus',
+      tool_info: { parameters: { focus: 'Inspecting agent runtime architecture' } },
+    });
+
+    parser.handleStepUpdate({
+      step_index: 2,
+      step_type: 'update_steps',
+      state: 'RUNNING',
+      tool_name: 'update_steps',
+      tool_info: {
+        parameters: {
+          steps: [
+            { title: 'Read vision doc', status: 'done' },
+            { title: 'Survey runtime', status: 'in_progress' },
+            { title: 'Draft proposal', status: 'pending' },
+          ],
+        },
+      },
+    });
+
+    parser.handleStepUpdate({
+      step_index: 3,
+      step_type: 'invoke_subagent',
+      state: 'RUNNING',
+      tool_name: 'invoke_subagent',
+      tool_info: {
+        parameters: {
+          Role: 'Agent Architecture Researcher',
+          TypeName: 'research',
+          Prompt: 'Analyze agent runtime, tools, and orchestration pipelines',
+        },
+      },
+    });
+
+    parser.handleStepUpdate({
+      step_index: 3,
+      step_type: 'invoke_subagent',
+      state: 'DONE',
+      tool_name: 'invoke_subagent',
+      tool_result: '{"conversationId":"sub-conv-12345"}',
+      tool_info: {
+        parameters: {
+          Role: 'Agent Architecture Researcher',
+          TypeName: 'research',
+          Prompt: 'Analyze agent runtime, tools, and orchestration pipelines',
+        },
+      },
+    });
+
+    parser.handleStepUpdate({
+      step_index: 4,
+      step_type: 'subagent_message',
+      state: 'DONE',
+      conversation_id: 'sub-conv-12345',
+      summary: 'Completed runtime analysis report',
+    });
+
+    const focusStep = events.find((e) => e.type === 'trace_step' && e.label === '阶段聚焦');
+    expect(focusStep?.detail).toBe('Inspecting agent runtime architecture');
+
+    const planEv = events.find((e) => e.type === 'plan_update');
+    expect(planEv?.items).toEqual([
+      { id: 'agy-plan-0', label: 'Read vision doc', status: 'completed' },
+      { id: 'agy-plan-1', label: 'Survey runtime', status: 'in_progress' },
+      { id: 'agy-plan-2', label: 'Draft proposal', status: 'pending' },
+    ]);
+
+    const spawnStep = events.find(
+      (e) =>
+        e.type === 'trace_step' &&
+        e.kind === 'subagent' &&
+        String(e.label).includes('Agent Architecture Researcher')
+    );
+    expect(spawnStep?.label).toBe('派出子 Agent · Agent Architecture Researcher (research)');
+    expect(spawnStep?.subagent).toMatchObject({
+      role: 'Agent Architecture Researcher',
+      typeName: 'research',
+      status: 'running',
+    });
+
+    const doneStep = events.find(
+      (e) =>
+        e.type === 'trace_step' &&
+        e.kind === 'subagent' &&
+        String(e.label).startsWith('子 Agent 已回报')
+    );
+    expect(doneStep?.subagent).toMatchObject({
+      id: 'sub-conv-12345',
+      role: 'Agent Architecture Researcher',
+      status: 'completed',
+    });
+  });
+
+  it('supports async=true on POST /api/sessions/:id/chat and completes asynchronously', async () => {
+    const tmpRoot = makeTempDir('cove-async-chat-');
+    const paths: DaemonPaths = {
+      port: 0,
+      dataDir: tmpRoot,
+      dbPath: path.join(tmpRoot, 'test.db'),
+      worktreeRoot: path.join(tmpRoot, 'worktrees'),
+      snapshotRoot: path.join(tmpRoot, 'snapshots'),
+      mcpConfigRoot: path.join(tmpRoot, 'mcp'),
+      stallThresholdMs: 90_000,
+      heartbeatIntervalMs: 30_000,
+    };
+    const runtime = createDaemonRuntime({
+      paths,
+      defaultRepoPath: tmpRoot,
+      skipInitialHealthCheck: true,
+      seedDemoData: true,
+    });
+    runtime.db.prepare(`UPDATE engines SET health_status = 'missing' WHERE id != 'mock'`).run();
+    await new Promise<void>((resolve) => runtime.server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = runtime.server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const chatRes = await fetch(`${base}/api/sessions/sess-welcome/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: '异步长任务测试消息',
+          async: true,
+        }),
+      });
+      expect(chatRes.status).toBe(202);
+      const acceptedJson = (await chatRes.json()) as { accepted: boolean; sessionId: string };
+      expect(acceptedJson).toEqual({ accepted: true, sessionId: 'sess-welcome' });
+
+      // Poll DB / REST until the async mock run finishes and session returns to idle
+      let messages: Array<{ senderType: string; content: string }> = [];
+      let sessionStatus = 'running';
+      for (let i = 0; i < 40; i++) {
+        const [msgRes, sessRes] = await Promise.all([
+          fetch(`${base}/api/sessions/sess-welcome/messages`),
+          fetch(`${base}/api/sessions?projectId=proj-coveworker`),
+        ]);
+        messages = (await msgRes.json()) as Array<{ senderType: string; content: string }>;
+        const sessions = (await sessRes.json()) as Array<{ id: string; status: string }>;
+        sessionStatus = sessions.find((s) => s.id === 'sess-welcome')?.status ?? 'idle';
+        if (messages.some((m) => m.senderType === 'role') && sessionStatus === 'idle') {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(messages.some((m) => m.senderType === 'user' && m.content === '异步长任务测试消息')).toBe(
+        true
+      );
+      expect(messages.some((m) => m.senderType === 'role')).toBe(true);
+      expect(sessionStatus).toBe('idle');
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('supports structured goal contracts, goal_dependencies with cycle detection, and cove-task-orchestrator skill', async () => {
+    const tmpRoot = makeTempDir('cove-task-orch-');
+    const paths: DaemonPaths = {
+      port: 0,
+      dataDir: tmpRoot,
+      dbPath: path.join(tmpRoot, 'test.db'),
+      worktreeRoot: path.join(tmpRoot, 'worktrees'),
+      snapshotRoot: path.join(tmpRoot, 'snapshots'),
+      mcpConfigRoot: path.join(tmpRoot, 'mcp'),
+      stallThresholdMs: 90_000,
+      heartbeatIntervalMs: 30_000,
+    };
+    const runtime = createDaemonRuntime({
+      paths,
+      defaultRepoPath: tmpRoot,
+      skipInitialHealthCheck: true,
+      seedDemoData: false,
+    });
+    await new Promise<void>((resolve) => runtime.server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = runtime.server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. Built-in cove-task-orchestrator skill is discovered and bound to role-pmo
+      const skillsRes = await fetch(`${base}/api/skills?projectId=proj-coveworker`);
+      expect(skillsRes.status).toBe(200);
+      const skillsJson = (await skillsRes.json()) as { skills: Array<{ name: string }> };
+      expect(skillsJson.skills.some((s) => s.name === 'cove-task-orchestrator')).toBe(true);
+
+      const rolesRes = await fetch(`${base}/api/roles`);
+      const roles = (await rolesRes.json()) as Array<{ id: string; skillNames: string[] }>;
+      const pmoRole = roles.find((r) => r.id === 'role-pmo');
+      expect(pmoRole?.skillNames).toEqual(
+        expect.arrayContaining([
+          'cove-task-orchestrator',
+          'cove-routing',
+          'cove-subagents',
+          'cove-grill-me',
+          'cove-loop',
+          'cove-tabbit',
+          'cove-computer-use',
+        ])
+      );
+      for (const leadId of ['role-frontend', 'role-backend', 'role-tester', 'role-researcher']) {
+        const leadRole = roles.find((r) => r.id === leadId);
+        expect(leadRole?.skillNames).toContain('cove-task-orchestrator');
+      }
+
+      // 1b. Legacy untouched default role skills upgrade cleanly while preserving user custom skills
+      runtime.db
+        .prepare(`UPDATE roles SET skill_names = ? WHERE id = 'role-backend'`)
+        .run(JSON.stringify(['cove-subagents']));
+      runtime.db
+        .prepare(`UPDATE roles SET skill_names = ? WHERE id = 'role-frontend'`)
+        .run(JSON.stringify(['my-custom-skill']));
+      seedDatabase(runtime.db, { defaultRepoPath: tmpRoot, seedDemoData: false });
+      const upgradedRoles = (await (await fetch(`${base}/api/roles`)).json()) as Array<{
+        id: string;
+        skillNames: string[];
+      }>;
+      expect(upgradedRoles.find((r) => r.id === 'role-backend')?.skillNames).toContain(
+        'cove-task-orchestrator'
+      );
+      expect(upgradedRoles.find((r) => r.id === 'role-frontend')?.skillNames).toEqual([
+        'my-custom-skill',
+      ]);
+
+      // 2. Create goals with structured deliverables, acceptanceCriteria, checkpoints, assessment
+      // and verify roleSlug / alias normalization on assignedRoleId & stageAssignments
+      const g1Res = await fetch(`${base}/api/goals`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: 'proj-coveworker',
+          title: 'Wave 1: 数据模型升级',
+          priority: 1,
+          assignedRoleId: 'backend',
+          stageAssignments: {
+            plan: 'pmo',
+            develop: 'backend',
+            test: 'tester',
+            accept: 'fact-checker',
+          },
+          deliverables: ['新增 goal_dependencies 表'],
+          acceptanceCriteria: ['npm test 全量通过'],
+          checkpoints: [
+            { id: 'cp-1', label: 'Schema 落盘', stage: 'develop', status: 'passed' },
+            { id: 'cp-2', label: '单测通过', stage: 'test', status: 'pending' },
+          ],
+          assessment: {
+            complexity: 'M',
+            priorityReason: '阻塞 Wave 2 前端视图',
+            collabMode: 'relay',
+            risks: ['旧库迁移兼容性'],
+          },
+        }),
+      });
+      expect(g1Res.status).toBe(201);
+      const g1 = (await g1Res.json()) as {
+        id: string;
+        assignedRoleId: string | null;
+        stageAssignments: Record<string, string | null>;
+        deliverables: string[];
+        checkpoints: Array<{ id: string; status: string }>;
+        assessment: { complexity: string };
+      };
+      expect(g1.assignedRoleId).toBe('role-backend');
+      expect(g1.stageAssignments).toEqual({
+        plan: 'role-pmo',
+        develop: 'role-backend',
+        test: 'role-tester',
+        accept: 'role-checker',
+      });
+      expect(g1.deliverables).toEqual(['新增 goal_dependencies 表']);
+      expect(g1.checkpoints).toHaveLength(2);
+      expect(g1.assessment.complexity).toBe('M');
+
+      // PATCH also normalizes roleSlug / role-fact-checker alias and syncs task_overview session roleId
+      const overview = runtime.pmo.ensureTaskOverviewSession(g1.id);
+      expect(overview.roleId).toBe('role-backend');
+      const patchG1Res = await fetch(`${base}/api/goals/${g1.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assignedRoleId: 'researcher',
+          stageAssignments: {
+            plan: 'role-pmo',
+            develop: 'researcher',
+            test: 'role-fact-checker',
+            accept: 'reviewer',
+          },
+        }),
+      });
+      expect(patchG1Res.status).toBe(200);
+      const patchedG1 = (await patchG1Res.json()) as {
+        assignedRoleId: string | null;
+        stageAssignments: Record<string, string | null>;
+      };
+      expect(patchedG1.assignedRoleId).toBe('role-researcher');
+      expect(patchedG1.stageAssignments).toEqual({
+        plan: 'role-pmo',
+        develop: 'role-researcher',
+        test: 'role-checker',
+        accept: 'role-reviewer',
+      });
+      const syncedOverview = runtime.pmo.ensureTaskOverviewSession(g1.id);
+      expect(syncedOverview.roleId).toBe('role-researcher');
+
+      const g2Res = await fetch(`${base}/api/goals`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: 'proj-coveworker',
+          title: 'Wave 2: 依赖拓扑视图',
+          priority: 2,
+        }),
+      });
+      const g2 = (await g2Res.json()) as { id: string };
+
+      // 3. Create blocking dependency g1 -> g2 and reject cycle g2 -> g1
+      const depRes = await fetch(`${base}/api/dependencies`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: 'proj-coveworker',
+          fromGoalId: g1.id,
+          toGoalId: g2.id,
+          kind: 'blocks',
+        }),
+      });
+      expect(depRes.status).toBe(201);
+      const dep = (await depRes.json()) as { id: string; fromGoalId: string; toGoalId: string };
+
+      const cycleRes = await fetch(`${base}/api/dependencies`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: 'proj-coveworker',
+          fromGoalId: g2.id,
+          toGoalId: g1.id,
+          kind: 'blocks',
+        }),
+      });
+      expect(cycleRes.status).toBe(400);
+
+      // 4. Board snapshot includes dependencies, and delete works
+      const boardRes = await fetch(`${base}/api/projects/proj-coveworker/board`);
+      const board = (await boardRes.json()) as { dependencies: Array<{ id: string }> };
+      expect(board.dependencies.some((d) => d.id === dep.id)).toBe(true);
+
+      const delRes = await fetch(`${base}/api/dependencies/${dep.id}`, { method: 'DELETE' });
+      expect(delRes.status).toBe(200);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('exposes guarded worktree_diff, worktree_merge, and delivery_trigger MCP tools with read-only and DB guards', async () => {
+    const tmpRoot = makeTempDir('cove-p2-mcp-');
+    const repoDir = path.join(tmpRoot, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir });
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+    await execFileAsync('git', ['config', 'user.email', 'test@local'], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'base\n', 'utf8');
+    await execFileAsync('git', ['add', '.'], { cwd: repoDir });
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: repoDir });
+
+    const paths: DaemonPaths = {
+      port: 0,
+      dataDir: tmpRoot,
+      dbPath: path.join(tmpRoot, 'test.db'),
+      worktreeRoot: path.join(tmpRoot, 'worktrees'),
+      snapshotRoot: path.join(tmpRoot, 'snapshots'),
+      mcpConfigRoot: path.join(tmpRoot, 'mcp'),
+      stallThresholdMs: 90_000,
+      heartbeatIntervalMs: 30_000,
+    };
+    const runtime = createDaemonRuntime({
+      paths,
+      defaultRepoPath: repoDir,
+      skipInitialHealthCheck: true,
+      seedDemoData: false,
+    });
+    runtime.db
+      .prepare(`UPDATE roles SET primary_engine_id = 'mock', primary_model = 'cove-sim-v1'`)
+      .run();
+    await new Promise<void>((resolve) => runtime.server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = runtime.server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. /mcp tools/list exposes worktree_diff, worktree_merge, delivery_trigger
+      const listRes = await fetch(`${base}/mcp?projectId=proj-coveworker`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      });
+      expect(listRes.status).toBe(200);
+      const listRaw = await listRes.text();
+      expect(listRaw).toContain('worktree_diff');
+      expect(listRaw).toContain('worktree_merge');
+      expect(listRaw).toContain('delivery_trigger');
+
+      // 2. Create a read-only session and a writable session
+      const roSess = (await (
+        await fetch(`${base}/api/sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId: 'proj-coveworker',
+            title: '只读审查会话',
+            mode: 'pmo_chat',
+            roleId: 'role-reviewer',
+          }),
+        })
+      ).json()) as { id: string };
+
+      const rwSess = (await (
+        await fetch(`${base}/api/sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId: 'proj-coveworker',
+            title: '可写开发会话',
+            mode: 'pmo_chat',
+            roleId: 'role-backend',
+          }),
+        })
+      ).json()) as { id: string };
+
+      // 3. Create worktree with a destructive SQL migration file
+      const wt = await createWorktree({
+        db: runtime.db,
+        worktreeRoot: paths.worktreeRoot,
+        projectId: 'proj-coveworker',
+        repoPath: repoDir,
+        baseBranch: 'main',
+      });
+      fs.writeFileSync(
+        path.join(wt.path, 'migration.sql'),
+        'DROP TABLE legacy_users;\n',
+        'utf8'
+      );
+
+      // 3a. worktree_diff inspects untracked new migration file content
+      const diffRes = await fetch(`${base}/api/worktrees/${wt.id}/diff`);
+      expect(diffRes.status).toBe(200);
+      const diffJson = (await diffRes.json()) as { diffText: string; filesChanged: number };
+      expect(diffJson.filesChanged).toBeGreaterThanOrEqual(1);
+      expect(diffJson.diffText).toContain('DROP TABLE legacy_users;');
+
+      // 3b. Read-only role cannot merge worktree
+      const roMergeRes = await fetch(`${base}/api/worktrees/${wt.id}/merge-local`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-cove-actor': 'agent' },
+        body: JSON.stringify({ sessionId: roSess.id }),
+      });
+      expect(roMergeRes.status).toBe(403);
+
+      // 3c. Writable agent is blocked by destructive DB guard without approved decisionId
+      const blockedMergeRes = await fetch(`${base}/api/worktrees/${wt.id}/merge-local`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-cove-actor': 'agent' },
+        body: JSON.stringify({ sessionId: rwSess.id }),
+      });
+      expect(blockedMergeRes.status).toBe(403);
+      const blockedJson = (await blockedMergeRes.json()) as {
+        error: string;
+        findings: Array<{ rule: string }>;
+      };
+      expect(blockedJson.findings.length).toBeGreaterThan(0);
+
+      // 3d. Once approved via decision, agent merge succeeds and lands file on main
+      const dec = (await (
+        await fetch(`${base}/api/decisions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId: 'proj-coveworker',
+            title: '批准破坏性迁移合并',
+            summary: '已备份，允许删除旧表',
+            recommendation: 'opt-yes',
+            options: [{ id: 'opt-yes', label: '批准合并', consequence: '执行删除' }],
+            riskType: 'db_destructive',
+          }),
+        })
+      ).json()) as { id: string };
+      await fetch(`${base}/api/decisions/${dec.id}/resolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'approved', resolvedOptionId: 'opt-yes' }),
+      });
+
+      const okMergeRes = await fetch(`${base}/api/worktrees/${wt.id}/merge-local`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-cove-actor': 'agent' },
+        body: JSON.stringify({ sessionId: rwSess.id, decisionId: dec.id }),
+      });
+      expect(okMergeRes.status).toBe(200);
+      expect(fs.existsSync(path.join(repoDir, 'migration.sql'))).toBe(true);
+
+      // 4. delivery_trigger guards read_only for dryRun=false, allows dryRun=true
+      const roDelivRes = await fetch(`${base}/api/projects/proj-coveworker/delivery/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-cove-actor': 'agent' },
+        body: JSON.stringify({ sessionId: roSess.id, dryRun: false }),
+      });
+      expect(roDelivRes.status).toBe(403);
+
+      const dryDelivRes = await fetch(`${base}/api/projects/proj-coveworker/delivery/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-cove-actor': 'agent' },
+        body: JSON.stringify({ sessionId: roSess.id, dryRun: true }),
+      });
+      expect(dryDelivRes.status).toBe(200);
+      const dryRun = (await dryDelivRes.json()) as { stage: string };
+      expect(dryRun.stage).toBe('done');
+    } finally {
       await runtime.close();
     }
   });

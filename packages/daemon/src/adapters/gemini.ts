@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { PlanItem, SubagentTraceInfo } from '@coveworker/shared';
 import {
   detectRateLimitMessage,
   resolveBinary,
@@ -20,6 +21,346 @@ const AGY_MODEL_EFFORT_SUFFIX_RE = /^(.*)-(low|medium|high|xhigh|max)$/i;
 
 function isAgyBinary(bin: string): boolean {
   return path.basename(bin).toLowerCase() === 'agy';
+}
+
+function cleanSnippet(value: unknown, cwd: string, maxLen = 140): string {
+  const raw = typeof value === 'string' ? value : '';
+  if (!raw.trim()) return '';
+  let normalized = raw;
+  if (cwd) {
+    normalized = normalized.replaceAll(`${cwd}/`, '');
+  }
+  normalized = normalized.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  return normalized.length > maxLen ? `${normalized.slice(0, maxLen - 1)}…` : normalized;
+}
+
+function extractConversationIdFromStep(
+  su: Record<string, unknown>,
+  toolInfo: Record<string, unknown> | null
+): string | undefined {
+  const direct =
+    (typeof su.subagent_conversation_id === 'string' && su.subagent_conversation_id.trim()) ||
+    (typeof su.subagentConversationId === 'string' && su.subagentConversationId.trim()) ||
+    (typeof su.conversation_id === 'string' && su.conversation_id.trim()) ||
+    (typeof su.conversationId === 'string' && su.conversationId.trim()) ||
+    '';
+  if (direct) return direct;
+
+  const candidates = [su.tool_result, su.result, su.output, toolInfo?.result, toolInfo?.output];
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const text = typeof cand === 'string' ? cand : JSON.stringify(cand);
+    const match = text.match(/conversation(?:_id|Id)["']?\s*[:=]\s*["']?([a-zA-Z0-9_-]{6,})/i);
+    if (match?.[1]) return match[1];
+  }
+  return undefined;
+}
+
+function mapAgyToolLabel(toolName: string, stepType: string): string {
+  switch (toolName) {
+    case 'read_file':
+      return '读取文件';
+    case 'write_file':
+    case 'edit_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content':
+      return '编辑文件';
+    case 'call_mcp_tool':
+      return '调用 MCP';
+    case 'run_command':
+      return '运行命令';
+    case 'search_web':
+      return '网页检索';
+    case 'manage_subagents':
+      return '管理子 Agent';
+    case 'run_workflow':
+      return '执行工作流';
+    default:
+      return toolName === stepType ? `执行 ${stepType}` : `调用 ${toolName}`;
+  }
+}
+
+export function createAgyStepParser(
+  cwd: string,
+  onEvent: AdapterRunOptions['onEvent']
+): { handleStepUpdate: (su: Record<string, unknown>) => void } {
+  const seenTraceSteps = new Set<string>();
+  const spawnedByStepIdx = new Map<string, SubagentTraceInfo>();
+  const spawnedByConvId = new Map<string, SubagentTraceInfo>();
+  let lastPlanFingerprint = '';
+
+  const handleStepUpdate = (su: Record<string, unknown>) => {
+    const stepType = String(su.step_type || '');
+    const stepIdx = String(su.step_index ?? '');
+    const state = String(su.state || '');
+    const isActiveOrDone = state === 'RUNNING' || state === 'DONE' || !state;
+
+    if (stepType === 'agent_response') {
+      if (typeof su.text_delta === 'string' && su.text_delta) {
+        onEvent({ type: 'text_delta', delta: su.text_delta });
+      }
+      return;
+    }
+
+    if (stepType === 'thought' || stepType === 'thinking') {
+      const key = `thought-${stepIdx}`;
+      if (!seenTraceSteps.has(key)) {
+        seenTraceSteps.add(key);
+        const detail = cleanSnippet(su.summary ?? su.title ?? su.thought, cwd, 160);
+        onEvent({
+          type: 'trace_step',
+          kind: 'thinking',
+          label: '正在深度思考',
+          ...(detail ? { detail } : {}),
+        });
+      }
+      return;
+    }
+
+    if (!stepType || stepType === 'user_input') {
+      return;
+    }
+
+    const toolName = typeof su.tool_name === 'string' && su.tool_name ? su.tool_name : stepType;
+    const toolInfo =
+      su.tool_info && typeof su.tool_info === 'object'
+        ? (su.tool_info as Record<string, unknown>)
+        : null;
+    const toolParams =
+      toolInfo?.parameters && typeof toolInfo.parameters === 'object'
+        ? (toolInfo.parameters as Record<string, unknown>)
+        : null;
+
+    if (toolName === 'update_steps' || stepType === 'update_steps') {
+      const rawSteps = Array.isArray(toolParams?.steps)
+        ? toolParams.steps
+        : Array.isArray(su.steps)
+          ? su.steps
+          : null;
+      if (rawSteps && isActiveOrDone) {
+        const planItems: PlanItem[] = rawSteps
+          .map((entry, idx) => {
+            if (!entry || typeof entry !== 'object') return null;
+            const rec = entry as Record<string, unknown>;
+            const label = String(rec.title || rec.label || rec.content || '').trim();
+            if (!label) return null;
+            const rawStatus = String(rec.status || 'pending').toLowerCase();
+            const status: PlanItem['status'] =
+              rawStatus === 'done' || rawStatus === 'completed'
+                ? 'completed'
+                : rawStatus === 'in_progress' || rawStatus === 'running'
+                  ? 'in_progress'
+                  : 'pending';
+            return { id: `agy-plan-${idx}`, label, status };
+          })
+          .filter((x): x is PlanItem => Boolean(x));
+
+        if (planItems.length > 0) {
+          const fingerprint = JSON.stringify(planItems);
+          if (fingerprint !== lastPlanFingerprint) {
+            lastPlanFingerprint = fingerprint;
+            onEvent({ type: 'plan_update', items: planItems });
+          }
+          const traceKey = `update_steps-${stepIdx}`;
+          if (!seenTraceSteps.has(traceKey)) {
+            seenTraceSteps.add(traceKey);
+            const doneCount = planItems.filter((p) => p.status === 'completed').length;
+            const activeItem = planItems.find((p) => p.status === 'in_progress');
+            const detail = activeItem
+              ? `${doneCount}/${planItems.length} · ${cleanSnippet(activeItem.label, cwd, 100)}`
+              : `${doneCount}/${planItems.length} 项`;
+            onEvent({
+              type: 'trace_step',
+              kind: 'tool',
+              label: '更新任务清单',
+              detail,
+            });
+          }
+        }
+      }
+      return;
+    }
+
+    if (toolName === 'update_focus' || stepType === 'update_focus') {
+      const key = `update_focus-${stepIdx}`;
+      if (!seenTraceSteps.has(key) && isActiveOrDone) {
+        seenTraceSteps.add(key);
+        const focus = cleanSnippet(toolParams?.focus ?? su.focus ?? su.summary ?? su.title, cwd, 140);
+        onEvent({
+          type: 'trace_step',
+          kind: 'thinking',
+          label: '阶段聚焦',
+          ...(focus ? { detail: focus } : {}),
+        });
+      }
+      return;
+    }
+
+    if (toolName === 'invoke_subagent' || stepType === 'invoke_subagent') {
+      if (!isActiveOrDone) return;
+      const role = String(toolParams?.Role || toolParams?.role || su.role || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const typeName = String(
+        toolParams?.TypeName || toolParams?.type_name || toolParams?.typeName || su.type_name || ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      const task = cleanSnippet(toolParams?.Prompt ?? toolParams?.prompt ?? su.prompt, cwd, 180);
+      const displayRole = role || typeName || '子 Agent';
+      const convId = extractConversationIdFromStep(su, toolInfo);
+      const key = `invoke_subagent-${stepIdx}`;
+
+      if (!seenTraceSteps.has(key)) {
+        seenTraceSteps.add(key);
+        const subagent: SubagentTraceInfo = {
+          ...(convId ? { id: convId } : {}),
+          role: displayRole,
+          ...(typeName ? { typeName } : {}),
+          ...(task ? { task } : {}),
+          status: 'running',
+        };
+        spawnedByStepIdx.set(stepIdx, subagent);
+        if (convId) spawnedByConvId.set(convId, subagent);
+
+        onEvent({
+          type: 'trace_step',
+          kind: 'subagent',
+          label: typeName ? `派出子 Agent · ${displayRole} (${typeName})` : `派出子 Agent · ${displayRole}`,
+          ...(task ? { detail: task } : {}),
+          subagent: { ...subagent },
+        });
+      } else if (convId) {
+        const existing = spawnedByStepIdx.get(stepIdx);
+        if (existing && !existing.id) {
+          existing.id = convId;
+          spawnedByConvId.set(convId, existing);
+        }
+      }
+      return;
+    }
+
+    if (toolName === 'send_message' || stepType === 'send_message') {
+      const key = `send_message-${stepIdx}`;
+      if (!seenTraceSteps.has(key) && isActiveOrDone) {
+        seenTraceSteps.add(key);
+        const recipient = cleanSnippet(toolParams?.Recipient ?? toolParams?.recipient, cwd, 48);
+        const msg = cleanSnippet(toolParams?.Message ?? toolParams?.message, cwd, 110);
+        const detail = [recipient ? `→ ${recipient}` : '', msg].filter(Boolean).join(' · ');
+        onEvent({
+          type: 'trace_step',
+          kind: 'subagent',
+          label: '向子 Agent 发消息',
+          ...(detail ? { detail } : {}),
+        });
+      }
+      return;
+    }
+
+    const isSubagentReplyEvent =
+      stepType === 'subagent_message' ||
+      stepType === 'agent_message' ||
+      stepType === 'system_message' ||
+      /subagent/i.test(stepType);
+
+    if (isSubagentReplyEvent && isActiveOrDone) {
+      const convCandidate =
+        (typeof su.subagent_conversation_id === 'string' && su.subagent_conversation_id) ||
+        (typeof su.conversation_id === 'string' && su.conversation_id) ||
+        (typeof su.sender_id === 'string' && su.sender_id) ||
+        (typeof su.sender === 'string' && su.sender) ||
+        '';
+      const rawReplyText = [su.summary, su.title, su.message, su.text, su.content, su.role, su.sender]
+        .filter((v) => typeof v === 'string' && v.trim())
+        .join(' ');
+      let matched = convCandidate ? spawnedByConvId.get(convCandidate) : undefined;
+      if (!matched) {
+        for (const candidate of spawnedByStepIdx.values()) {
+          if (candidate.status !== 'running') continue;
+          if (
+            (candidate.role && rawReplyText.toLowerCase().includes(candidate.role.toLowerCase())) ||
+            (candidate.typeName && rawReplyText.toLowerCase().includes(candidate.typeName.toLowerCase()))
+          ) {
+            matched = candidate;
+            break;
+          }
+        }
+      }
+
+      if (matched) {
+        const key = `subagent_reply-${stepIdx}`;
+        if (!seenTraceSteps.has(key)) {
+          seenTraceSteps.add(key);
+          matched.status = 'completed';
+          const snippet = cleanSnippet(su.summary ?? su.title ?? su.message ?? su.text ?? su.content, cwd, 140);
+          onEvent({
+            type: 'trace_step',
+            kind: 'subagent',
+            label: `子 Agent 已回报 · ${matched.role}`,
+            ...(snippet ? { detail: snippet } : {}),
+            subagent: { ...matched, status: 'completed' },
+          });
+        }
+        return;
+      }
+
+      if (stepType !== 'system_message') {
+        const key = `${stepType}-${stepIdx}`;
+        if (!seenTraceSteps.has(key)) {
+          seenTraceSteps.add(key);
+          const snippet = cleanSnippet(su.summary ?? su.title ?? su.message ?? su.text ?? su.content, cwd, 140);
+          onEvent({
+            type: 'trace_step',
+            kind: 'subagent',
+            label: '子 Agent 消息更新',
+            ...(snippet ? { detail: snippet } : {}),
+          });
+        }
+        return;
+      }
+    }
+
+    const key = `${stepType}-${stepIdx}`;
+    if (!seenTraceSteps.has(key) && isActiveOrDone) {
+      seenTraceSteps.add(key);
+      const detailCandidate =
+        (typeof toolParams?.CommandLine === 'string' && toolParams.CommandLine) ||
+        (typeof toolParams?.ServerName === 'string' && typeof toolParams?.ToolName === 'string'
+          ? `${toolParams.ServerName}/${toolParams.ToolName}`
+          : '') ||
+        (typeof toolParams?.Path === 'string' && toolParams.Path) ||
+        (typeof toolParams?.TargetFile === 'string' && toolParams.TargetFile) ||
+        (typeof toolParams?.AbsolutePath === 'string' && toolParams.AbsolutePath) ||
+        (typeof toolParams?.Url === 'string' && toolParams.Url) ||
+        (typeof toolParams?.Query === 'string' && toolParams.Query) ||
+        (typeof toolParams?.query === 'string' && toolParams.query) ||
+        (typeof toolParams?.Description === 'string' && toolParams.Description) ||
+        (typeof toolParams?.Prompt === 'string' && toolParams.Prompt) ||
+        (typeof toolParams?.Message === 'string' && toolParams.Message) ||
+        (typeof toolParams?.Name === 'string' && toolParams.Name) ||
+        (typeof toolParams?.Title === 'string' && toolParams.Title) ||
+        (typeof toolParams?.Focus === 'string' && toolParams.Focus) ||
+        (typeof toolParams?.Role === 'string' && toolParams.Role) ||
+        (typeof toolInfo?.command === 'string' && toolInfo.command) ||
+        (typeof su.file_path === 'string' && su.file_path) ||
+        (typeof su.path === 'string' && su.path) ||
+        (typeof su.command === 'string' && su.command) ||
+        (typeof su.mcp_tool_name === 'string' && su.mcp_tool_name) ||
+        (typeof su.title === 'string' && su.title) ||
+        (typeof su.summary === 'string' && su.summary) ||
+        '';
+      const cleanDetail = cleanSnippet(detailCandidate, cwd, 140) || undefined;
+      onEvent({
+        type: 'trace_step',
+        kind: 'tool',
+        label: mapAgyToolLabel(toolName, stepType),
+        detail: cleanDetail,
+      });
+    }
+  };
+
+  return { handleStepUpdate };
 }
 
 export class GeminiAdapter implements CliAdapter {
@@ -207,7 +548,12 @@ export class GeminiAdapter implements CliAdapter {
     let accumulated = '';
     let resultError = '';
     const stderrLines: string[] = [];
-    const seenTraceSteps = new Set<string>();
+    const stepParser = createAgyStepParser(options.cwd, (ev) => {
+      if (ev.type === 'text_delta') {
+        accumulated += ev.delta;
+      }
+      options.onEvent(ev);
+    });
 
     const code = await spawnLineBuffered({
       binary: bin,
@@ -231,76 +577,7 @@ export class GeminiAdapter implements CliAdapter {
               label: 'Antigravity 会话已连接',
             });
           } else if (parsed.event === 'step_update' && parsed.step_update && typeof parsed.step_update === 'object') {
-            const su = parsed.step_update as Record<string, unknown>;
-            const stepType = String(su.step_type || '');
-            const stepIdx = String(su.step_index ?? '');
-            const state = String(su.state || '');
-
-            if (stepType === 'agent_response' && typeof su.text_delta === 'string' && su.text_delta) {
-              accumulated += su.text_delta;
-              options.onEvent({ type: 'text_delta', delta: su.text_delta });
-            } else if (stepType === 'thought' || stepType === 'thinking') {
-              const key = `thought-${stepIdx}`;
-              if (!seenTraceSteps.has(key)) {
-                seenTraceSteps.add(key);
-                options.onEvent({
-                  type: 'trace_step',
-                  kind: 'thinking',
-                  label: '正在深度思考',
-                });
-              }
-            } else if (stepType && stepType !== 'user_input' && stepType !== 'agent_response') {
-              const key = `${stepType}-${stepIdx}`;
-              if (!seenTraceSteps.has(key) && (state === 'RUNNING' || state === 'DONE')) {
-                seenTraceSteps.add(key);
-                const toolName = typeof su.tool_name === 'string' && su.tool_name ? su.tool_name : stepType;
-                const toolInfo =
-                  su.tool_info && typeof su.tool_info === 'object'
-                    ? (su.tool_info as Record<string, unknown>)
-                    : null;
-                const toolParams =
-                  toolInfo?.parameters && typeof toolInfo.parameters === 'object'
-                    ? (toolInfo.parameters as Record<string, unknown>)
-                    : null;
-                const detailCandidate =
-                  (typeof toolParams?.CommandLine === 'string' && toolParams.CommandLine) ||
-                  (typeof toolParams?.ServerName === 'string' && typeof toolParams?.ToolName === 'string'
-                    ? `${toolParams.ServerName}/${toolParams.ToolName}`
-                    : '') ||
-                  (typeof toolParams?.Path === 'string' && toolParams.Path) ||
-                  (typeof toolParams?.TargetFile === 'string' && toolParams.TargetFile) ||
-                  (typeof toolParams?.AbsolutePath === 'string' && toolParams.AbsolutePath) ||
-                  (typeof toolParams?.Url === 'string' && toolParams.Url) ||
-                  (typeof toolParams?.Query === 'string' && toolParams.Query) ||
-                  (typeof toolInfo?.command === 'string' && toolInfo.command) ||
-                  (typeof su.file_path === 'string' && su.file_path) ||
-                  (typeof su.path === 'string' && su.path) ||
-                  (typeof su.command === 'string' && su.command) ||
-                  (typeof su.mcp_tool_name === 'string' && su.mcp_tool_name) ||
-                  (typeof su.title === 'string' && su.title) ||
-                  (typeof su.summary === 'string' && su.summary) ||
-                  '';
-                const cleanDetail = detailCandidate
-                  ? detailCandidate.replace(options.cwd + '/', '').replace(/\s+/g, ' ').trim().slice(0, 140)
-                  : undefined;
-                const friendlyLabel =
-                  toolName === 'read_file'
-                    ? '读取文件'
-                    : toolName === 'call_mcp_tool'
-                      ? '调用 MCP'
-                      : toolName === 'run_command'
-                        ? '运行命令'
-                        : toolName === stepType
-                          ? `执行 ${stepType}`
-                          : `调用 ${toolName}`;
-                options.onEvent({
-                  type: 'trace_step',
-                  kind: 'tool',
-                  label: friendlyLabel,
-                  detail: cleanDetail,
-                });
-              }
-            }
+            stepParser.handleStepUpdate(parsed.step_update as Record<string, unknown>);
           } else if (parsed.event === 'result' && parsed.result && typeof parsed.result === 'object') {
             const res = parsed.result as Record<string, unknown>;
             if (typeof res.conversation_id === 'string') {

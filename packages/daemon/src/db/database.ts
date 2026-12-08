@@ -8,6 +8,7 @@ import type {
   DeliveryRun,
   EngineConfig,
   Goal,
+  GoalDependency,
   Idea,
   LoopJob,
   Project,
@@ -59,6 +60,10 @@ export function createDatabase(dbPath: string): DbHandle {
   ensureColumn(db, 'goals', 'track', "TEXT NOT NULL DEFAULT 'main'");
   ensureColumn(db, 'goals', 'parent_goal_id', 'TEXT');
   ensureColumn(db, 'goals', 'stale_stages', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'goals', 'deliverables', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'goals', 'acceptance_criteria', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'goals', 'checkpoints', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'goals', 'assessment', 'TEXT');
   ensureColumn(db, 'sessions', 'archived', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'sessions', 'parent_session_id', 'TEXT');
   ensureColumn(db, 'sessions', 'spawn_depth', 'INTEGER NOT NULL DEFAULT 0');
@@ -163,6 +168,10 @@ export function mapGoalRow(row: Record<string, unknown>): Goal {
     assignedRoleId: (row.assigned_role_id as string | null) ?? null,
     stageAssignments: parseJson(row.stage_assignments as string, {}),
     staleStages: parseJson(row.stale_stages as string, []),
+    deliverables: parseJson(row.deliverables as string, []),
+    acceptanceCriteria: parseJson(row.acceptance_criteria as string, []),
+    checkpoints: parseJson(row.checkpoints as string, []),
+    assessment: parseJson(row.assessment as string | null, null),
     activeRunId: (row.active_run_id as string | null) ?? null,
     runtimeHealth: row.runtime_health as Goal['runtimeHealth'],
     lastHeartbeatAt: row.last_heartbeat_at != null ? Number(row.last_heartbeat_at) : null,
@@ -172,6 +181,17 @@ export function mapGoalRow(row: Record<string, unknown>): Goal {
     sortOrder: Number(row.sort_order ?? 0),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
+  };
+}
+
+export function mapGoalDependencyRow(row: Record<string, unknown>): GoalDependency {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    fromGoalId: String(row.from_goal_id),
+    toGoalId: String(row.to_goal_id),
+    kind: (row.kind as GoalDependency['kind']) || 'blocks',
+    createdAt: Number(row.created_at),
   };
 }
 

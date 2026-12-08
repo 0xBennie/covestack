@@ -7,6 +7,8 @@ import type {
   DeliveryRun,
   EngineConfig,
   Goal,
+  GoalDependency,
+  GoalDependencyKind,
   GoalTrack,
   Idea,
   LoopJob,
@@ -161,6 +163,22 @@ export const api = {
     request<Goal>(`/api/goals/${goalId}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteGoal: (goalId: string) =>
     request<{ ok: boolean }>(`/api/goals/${goalId}`, { method: 'DELETE' }),
+  getDependencies: (projectId: string) =>
+    request<GoalDependency[]>(`/api/projects/${projectId}/dependencies`),
+  createDependency: (body: {
+    projectId: string;
+    fromGoalId: string;
+    toGoalId: string;
+    kind?: GoalDependencyKind;
+  }) =>
+    request<GoalDependency>('/api/dependencies', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteDependency: (dependencyId: string) =>
+    request<{ ok: boolean; id: string }>(`/api/dependencies/${dependencyId}`, {
+      method: 'DELETE',
+    }),
   summonTaskGenie: (goalId: string, roleId: string) =>
     request<Session>(`/api/goals/${goalId}/summon-genie`, {
       method: 'POST',
@@ -277,13 +295,20 @@ export const api = {
       permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
       goalId?: string;
       attachments?: ChatAttachment[];
+      async?: boolean;
     }
   ) =>
-    request<{
-      userMessage: ChatMessage;
-      assistantMessages: ChatMessage[];
-      runs: TaskRun[];
-    }>(`/api/sessions/${sessionId}/chat`, {
+    request<
+      | {
+          accepted: true;
+          sessionId: string;
+        }
+      | {
+          userMessage: ChatMessage;
+          assistantMessages: ChatMessage[];
+          runs: TaskRun[];
+        }
+    >(`/api/sessions/${sessionId}/chat`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
