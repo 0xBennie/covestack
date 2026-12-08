@@ -1167,14 +1167,14 @@ export const EngineQuotaView: React.FC = () => {
 
               <div>
                 <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                  保存后快捷绑定至 Agent 角色
+                  保存后快捷绑定至 Genie 角色
                 </label>
                 <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
                   {[
                     { key: 'none' as const, label: '暂不修改角色' },
-                    { key: 'backend' as const, label: '后端工程' },
-                    { key: 'pmo' as const, label: '主工作台 (总控)' },
-                    { key: 'all_coding' as const, label: '全部编码角色' },
+                    { key: 'backend' as const, label: '后端大师' },
+                    { key: 'pmo' as const, label: '主工作台 (项目经理)' },
+                    { key: 'all_coding' as const, label: '全部编码 Genie' },
                   ].map((opt) => (
                     <button
                       key={opt.key}

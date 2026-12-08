@@ -277,11 +277,33 @@ body,
   animation-delay: 0.4s;
 }
 
+@keyframes fluffyBob {
+  0%, 100% {
+    transform: translateY(0) scale(1);
+  }
+  50% {
+    transform: translateY(-2.5px) scale(1.03);
+  }
+}
+
+.cw-fluffy-working {
+  animation: fluffyBob 2.2s ease-in-out infinite;
+}
+
+.cw-fluffy-plush {
+  transition: transform 0.24s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.24s ease;
+}
+
+.cw-fluffy-plush:hover {
+  transform: translateY(-2px) scale(1.07) rotate(-2deg);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cw-ecg-line,
   .cw-flow-packet,
   .cw-orbital-ring,
   .cw-modal-pop,
+  .cw-fluffy-working,
   .cw-shimmer-text,
   .cw-step-enter,
   .cw-thinking-dot,

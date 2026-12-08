@@ -1520,10 +1520,10 @@ export const ChatWorkspace: React.FC = () => {
                 : isMember
                   ? activePublishedAgent
                     ? `向「${activePublishedAgent.name}」描述修改需求…`
-                    : '请先选择已授权的共享 Agent…'
+                    : '请先选择已授权的共享 Genie…'
                   : draftTask
-                    ? '描述修改需求，支持 @后端工程 / @方案顾问 协同，或选择远程 SSH 节点执行…'
-                    : '输入需求，使用 @Agent 指派角色或 /skill 调用技能…'
+                    ? '描述修改需求，支持 @后端大师 / @点子王 协同，或选择远程 SSH 节点执行…'
+                    : '输入需求，使用 @Genie 指派搭档或 /skill 调用技能…'
           }
           className="max-h-40 min-h-[42px] w-full resize-none bg-transparent text-[13.5px] leading-relaxed outline-none placeholder:text-[var(--cw-text-faint)] disabled:opacity-50"
         />
@@ -1675,10 +1675,10 @@ export const ChatWorkspace: React.FC = () => {
                     setSkillQuery(null);
                     textareaRef.current?.focus();
                   }}
-                  title="指派 @Agent 角色协同"
+                  title="指派 @Genie 角色协同"
                   className="inline-flex items-center gap-1 rounded-full border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)] disabled:opacity-40"
                 >
-                  <span>@Agent</span>
+                  <span>@Genie</span>
                 </button>
 
                 {isRoleLocked ? (

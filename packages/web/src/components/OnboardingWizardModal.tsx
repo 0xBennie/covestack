@@ -138,7 +138,7 @@ export const OnboardingWizardModal: React.FC = () => {
       await refreshRoles();
       localStorage.setItem('covestack-onboarding-done', '1');
       setSetupWizardStep(null);
-      showToast(`已应用「${preset.name}」并更新全部 Agent 模型配置`);
+      showToast(`已应用「${preset.name}」并更新全部 Genie 模型配置`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '应用方案失败');
     } finally {
@@ -167,7 +167,7 @@ export const OnboardingWizardModal: React.FC = () => {
               <h2 className="text-sm font-semibold text-[var(--cw-text)]">
                 {setupWizardStep === 1
                   ? '编码引擎检测与配置'
-                  : '自动匹配 Agent 模型组合'}
+                  : '智能打造 Genies 模型组合'}
               </h2>
               <p className="text-[11px] text-[var(--cw-text-muted)]">
                 {setupWizardStep === 1

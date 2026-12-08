@@ -754,7 +754,7 @@ export const Sidebar: React.FC = () => {
             >
               <span className="flex items-center gap-2">
                 <Users className="h-3.5 w-3.5" />
-                <span>Agents</span>
+                <span>Genies</span>
               </span>
               <span className="rounded-md bg-[var(--cw-surface-hover)] px-1.5 py-0.5 text-[10px] text-[var(--cw-text-faint)]">
                 {enabledPublishedCount > 0
@@ -884,7 +884,7 @@ export const Sidebar: React.FC = () => {
               </div>
               {myMemberSessions.length === 0 ? (
                 <div className="px-2.5 py-2 text-[11px] text-[var(--cw-text-faint)]">
-                  点击上方「新建任务」调用已授权的共享 Agent
+                  点击上方「新建任务」调用已授权的共享 Genie
                 </div>
               ) : (
                 <div className="space-y-0.5">

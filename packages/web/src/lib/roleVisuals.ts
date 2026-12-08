@@ -7,16 +7,16 @@ export interface RoleVisual {
 }
 
 const PRESET_ROLE_VISUALS: Record<string, RoleVisual> = {
-  'role-pmo': { avatarKey: 'pmo', accentColor: '#334155', fallbackName: '总控' },
-  'role-idea-king': { avatarKey: 'idea', accentColor: '#475569', fallbackName: '方案顾问' },
-  'role-idea': { avatarKey: 'idea', accentColor: '#475569', fallbackName: '方案顾问' },
-  'role-frontend': { avatarKey: 'frontend', accentColor: '#1e293b', fallbackName: '界面工程' },
-  'role-backend': { avatarKey: 'backend', accentColor: '#0f172a', fallbackName: '后端工程' },
-  'role-reviewer': { avatarKey: 'reviewer', accentColor: '#334155', fallbackName: '代码审查' },
-  'role-tester': { avatarKey: 'tester', accentColor: '#475569', fallbackName: '测试验证' },
-  'role-copywriter': { avatarKey: 'copywriter', accentColor: '#64748b', fallbackName: '文档与表达' },
-  'role-researcher': { avatarKey: 'researcher', accentColor: '#475569', fallbackName: '技术调研' },
-  'role-checker': { avatarKey: 'checker', accentColor: '#64748b', fallbackName: '事实核查' },
+  'role-pmo': { avatarKey: 'pmo', accentColor: '#64748b', fallbackName: '项目经理' },
+  'role-idea-king': { avatarKey: 'idea', accentColor: '#f59e0b', fallbackName: '点子王' },
+  'role-idea': { avatarKey: 'idea', accentColor: '#f59e0b', fallbackName: '点子王' },
+  'role-frontend': { avatarKey: 'frontend', accentColor: '#ec4899', fallbackName: '前端设计师' },
+  'role-backend': { avatarKey: 'backend', accentColor: '#6366f1', fallbackName: '后端大师' },
+  'role-reviewer': { avatarKey: 'reviewer', accentColor: '#10b981', fallbackName: '审查官' },
+  'role-tester': { avatarKey: 'tester', accentColor: '#14b8a6', fallbackName: '测试工程师' },
+  'role-copywriter': { avatarKey: 'copywriter', accentColor: '#8b5cf6', fallbackName: '文案高手' },
+  'role-researcher': { avatarKey: 'researcher', accentColor: '#06b6d4', fallbackName: '调研员' },
+  'role-checker': { avatarKey: 'checker', accentColor: '#71717a', fallbackName: '核查员' },
 };
 
 export function resolveRoleVisual(
@@ -38,7 +38,7 @@ export function resolveRoleVisual(
   }
   return {
     avatarKey: 'backend',
-    accentColor: '#334155',
-    fallbackName: 'Agent',
+    accentColor: '#6366f1',
+    fallbackName: 'Genie',
   };
 }

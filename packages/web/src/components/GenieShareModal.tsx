@@ -106,7 +106,7 @@ export const GenieShareModal: React.FC = () => {
     const defaultNodeId = nodes[0]?.id ? [nodes[0].id] : [];
     setEditingAgentId(null);
     setRoleId(chosenRole?.id || 'role-reviewer');
-    setAgentName(chosenRole ? chosenRole.name : '代码审查');
+    setAgentName(chosenRole ? chosenRole.name : '审查官');
     setDescription(chosenRole?.description || '');
     setPermission(chosenRole?.permission === 'read_only' ? 'read_only' : 'worktree_write');
     setAllowHandoff(true);
@@ -200,15 +200,15 @@ export const GenieShareModal: React.FC = () => {
     try {
       if (editingAgentId) {
         await api.updatePublishedAgent(editingAgentId, draft);
-        showToast(`已更新共享 Agent「${draft.name}」`);
+        showToast(`已更新共享 Genie「${draft.name}」`);
       } else {
         await api.createPublishedAgent(activeProjectId, draft);
-        showToast(`已发布共享 Agent「${draft.name}」`);
+        showToast(`已发布共享 Genie「${draft.name}」`);
       }
       await refreshCollaboration(activeProjectId);
       resetFormFromRole(null);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '保存共享 Agent 失败');
+      showToast(err instanceof Error ? err.message : '保存共享 Genie 失败');
     } finally {
       setSavingAgent(false);
     }
@@ -336,7 +336,7 @@ export const GenieShareModal: React.FC = () => {
                     : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
                 }`}
               >
-                共享 Agent ({publishedAgents.length})
+                共享 Genie ({publishedAgents.length})
               </button>
               <button
                 type="button"
@@ -371,7 +371,7 @@ export const GenieShareModal: React.FC = () => {
                 <div className="space-y-2">
                   <div className="flex items-center justify-between px-0.5">
                     <span className="text-[11px] font-medium text-[var(--cw-text-muted)]">
-                      已发布的共享 Agent
+                      已发布的共享 Genie
                     </span>
                     {editingAgentId && (
                       <button
@@ -484,7 +484,7 @@ export const GenieShareModal: React.FC = () => {
               >
                 <div className="flex items-center justify-between">
                   <span className="text-[13px] font-semibold text-[var(--cw-text)]">
-                    {editingAgentId ? '编辑共享 Agent' : '发布共享 Agent'}
+                    {editingAgentId ? '编辑共享 Genie' : '发布共享 Genie'}
                   </span>
                   {activeMembers.length === 0 && (
                     <button
@@ -540,7 +540,7 @@ export const GenieShareModal: React.FC = () => {
                       required
                       value={agentName}
                       onChange={(e) => setAgentName(e.target.value)}
-                      placeholder="例如：代码审查 · Codex"
+                      placeholder="例如：审查官 · Claude Code"
                       className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 text-xs text-[var(--cw-text)] outline-none focus:border-[var(--cw-accent)]"
                     />
                   </div>
@@ -595,7 +595,7 @@ export const GenieShareModal: React.FC = () => {
                   <div className="flex items-end">
                     <label className="flex w-full cursor-pointer items-center justify-between rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3.5 py-2">
                       <span className="text-[11.5px] text-[var(--cw-text)]">
-                        允许将改动接力给其他共享 Agent
+                        允许将改动接力给其他共享 Genie
                       </span>
                       <input
                         type="checkbox"
@@ -662,7 +662,7 @@ export const GenieShareModal: React.FC = () => {
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
                     <label className="text-[11px] font-medium text-[var(--cw-text-muted)]">
-                      可使用该共享 Agent 的成员范围
+                      可使用该共享 Genie 的成员范围
                     </label>
                     <div className="inline-flex rounded-full bg-[var(--cw-surface)] p-0.5 text-[11px] ring-1 ring-[var(--cw-border)]">
                       <button
@@ -789,7 +789,7 @@ export const GenieShareModal: React.FC = () => {
                         ? '正在保存…'
                         : editingAgentId
                           ? '保存共享更改'
-                          : '发布共享 Agent'}
+                          : '发布共享 Genie'}
                     </span>
                   </button>
                 </div>
@@ -827,7 +827,7 @@ export const GenieShareModal: React.FC = () => {
                       onChange={(e) => setAutoGrantSharedAgents(e.target.checked)}
                       className="h-3.5 w-3.5 accent-zinc-900 dark:accent-zinc-100"
                     />
-                    <span>同时授权调用当前已启用的全部共享 Agent ({publishedAgents.filter((a) => a.enabled).length} 个)</span>
+                    <span>同时授权调用当前已启用的全部共享 Genie ({publishedAgents.filter((a) => a.enabled).length} 个)</span>
                   </label>
                 )}
               </form>
@@ -978,7 +978,7 @@ export const GenieShareModal: React.FC = () => {
                               </div>
                               <div className="mt-0.5 text-[11px] text-[var(--cw-text-muted)]">
                                 {m.active
-                                  ? `已授权 ${accessibleCount} 个共享 Agent`
+                                  ? `已授权 ${accessibleCount} 个共享 Genie`
                                   : '凭证已失效'}
                               </div>
                             </div>
