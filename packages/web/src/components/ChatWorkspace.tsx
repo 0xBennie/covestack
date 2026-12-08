@@ -2423,17 +2423,17 @@ export const ChatWorkspace: React.FC = () => {
                                   className="flex items-start justify-between gap-2"
                                 >
                                   <div className="flex min-w-0 items-start gap-2">
-                                    {step.kind === 'thinking' ? (
-                                      <Sparkles className="mt-0.5 h-3 w-3 shrink-0 text-sky-400/80" />
-                                    ) : step.kind === 'subagent' ? (
-                                      <Users className="mt-0.5 h-3 w-3 shrink-0 text-sky-400" />
-                                    ) : step.kind === 'tool' ? (
-                                      <Terminal className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400/85" />
-                                    ) : step.kind === 'warning' ? (
-                                      <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-400" />
-                                    ) : (
-                                      <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cw-text-faint)]" />
-                                    )}
+                                      {step.kind === 'thinking' ? (
+                                        <Sparkles className="mt-0.5 h-3 w-3 shrink-0 text-[var(--cw-text-faint)]" />
+                                      ) : step.kind === 'subagent' ? (
+                                        <Users className="mt-0.5 h-3 w-3 shrink-0 text-[var(--cw-text-muted)]" />
+                                      ) : step.kind === 'tool' ? (
+                                        <Terminal className="mt-0.5 h-3 w-3 shrink-0 text-[var(--cw-text-muted)]" />
+                                      ) : step.kind === 'warning' ? (
+                                        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-500" />
+                                      ) : (
+                                        <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cw-text-faint)]" />
+                                      )}
                                     <div className="min-w-0 flex-1">
                                       <div className="font-medium text-[var(--cw-text)]/85">
                                         {step.label}
@@ -2455,10 +2455,10 @@ export const ChatWorkspace: React.FC = () => {
                                     <button
                                       type="button"
                                       onClick={() => void openArtifact(step.artifactId!)}
-                                      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-500/12 px-2 py-0.5 text-[10.5px] text-blue-500 hover:bg-blue-500/20"
+                                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
                                     >
-                                      <FileText className="h-3 w-3" />
-                                      <span>原文</span>
+                                      <Terminal className="h-2.5 w-2.5" />
+                                      <span>终端输出</span>
                                     </button>
                                   )}
                                 </div>
@@ -2833,17 +2833,17 @@ export const ChatWorkspace: React.FC = () => {
                                   >
                                     <div className="flex min-w-0 items-start gap-2">
                                       {isActive ? (
-                                        <span className="cw-thinking-dot mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />
+                                        <span className="cw-thinking-dot mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cw-text)]" />
                                       ) : step.kind === 'thinking' ? (
-                                        <Sparkles className="mt-0.5 h-3 w-3 shrink-0 text-sky-400/75" />
+                                        <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cw-text-faint)]" />
                                       ) : step.kind === 'subagent' ? (
-                                        <Users className="mt-0.5 h-3 w-3 shrink-0 text-sky-400" />
+                                        <Users className="mt-0.5 h-3 w-3 shrink-0 text-[var(--cw-text-muted)]" />
                                       ) : step.kind === 'tool' ? (
-                                        <Terminal className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400/85" />
+                                        <Terminal className="mt-0.5 h-3 w-3 shrink-0 text-[var(--cw-text-muted)]" />
                                       ) : step.kind === 'warning' ? (
-                                        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-400" />
+                                        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-500" />
                                       ) : (
-                                        <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400/60" />
+                                        <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cw-text-faint)]" />
                                       )}
                                       <div className="min-w-0 flex-1">
                                         <div
@@ -2872,10 +2872,10 @@ export const ChatWorkspace: React.FC = () => {
                                       <button
                                         type="button"
                                         onClick={() => void openArtifact(step.artifactId!)}
-                                        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-500/12 px-2 py-0.5 text-[10.5px] text-blue-500 hover:bg-blue-500/20"
+                                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--cw-border)] bg-[var(--cw-surface-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--cw-text-muted)] transition-colors hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
                                       >
-                                        <FileText className="h-3 w-3" />
-                                        <span>原文</span>
+                                        <Terminal className="h-2.5 w-2.5" />
+                                        <span>终端输出</span>
                                       </button>
                                     )}
                                   </div>
@@ -2960,23 +2960,46 @@ export const ChatWorkspace: React.FC = () => {
         </div>
       )}
 
-      {/* Artifact Modal */}
+      {/* Terminal / Tool Output Modal */}
       {artifactModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
-          <div className="cw-popover flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl">
-            <div className="flex items-center justify-between px-5 py-3.5 text-xs">
-              <span className="font-semibold">
-                {artifactModal.toolName} ({artifactModal.id})
-              </span>
-              <button
-                type="button"
-                onClick={() => setArtifactModal(null)}
-                className="rounded-full p-1 hover:bg-[var(--cw-surface-hover)]"
-              >
-                <X className="h-4 w-4" />
-              </button>
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setArtifactModal(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+        >
+          <div className="cw-popover cw-modal-pop flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl">
+            <div className="flex items-center justify-between border-b border-[var(--cw-border)] px-5 py-3 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--cw-text-muted)]" />
+                <span className="truncate font-mono font-semibold text-[var(--cw-text)]">
+                  {artifactModal.toolName}
+                </span>
+                <span className="font-mono text-[11px] text-[var(--cw-text-faint)]">
+                  {artifactModal.id}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(artifactModal.rawOutput);
+                    showToast('已复制终端输出');
+                  }}
+                  className="rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2.5 py-1 text-[11px] text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+                >
+                  复制输出
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setArtifactModal(null)}
+                  className="rounded-lg p-1 text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
-            <pre className="flex-1 overflow-auto px-5 pb-5 font-mono text-[11px] leading-relaxed">
+            <pre className="flex-1 overflow-auto bg-[var(--cw-code-bg)] p-5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-[var(--cw-text)]">
               {artifactModal.rawOutput}
             </pre>
           </div>

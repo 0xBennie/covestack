@@ -690,6 +690,10 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     }
   }
 
+  db.prepare(
+    `UPDATE sessions SET title = '主工作台' WHERE pmo_role = 'primary' AND title = 'PMO 指挥台'`
+  ).run();
+
   // Migrate legacy existing DB rows: upgrade Gemini -> Antigravity agy, retire unused Claude bindings,
   // and ensure fallback chains use active CLIs (gemini, codex, catpaw, dsh, mock)
   db.prepare(

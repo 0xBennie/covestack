@@ -50,9 +50,9 @@ export const DecisionModal: React.FC = () => {
       setSelectedOptionId('');
       showToast(
         status === 'approved'
-          ? '已拍板放行，PMO 正在按你的决定执行'
+          ? '已批准执行，主工作台正在继续推进'
           : status === 'revised'
-            ? '已退回修改，PMO 已同步调整方向'
+            ? '已退回修改，正在按补充意见调整'
             : '已驳回该提案'
       );
 
@@ -108,7 +108,7 @@ export const DecisionModal: React.FC = () => {
                   : 'text-[var(--cw-text-muted)]'
               }`}
             >
-              人话摘要与选项
+              变更摘要与选项
             </button>
             {d.diffPreview && (
               <button
@@ -196,15 +196,15 @@ export const DecisionModal: React.FC = () => {
                       onClick={() => setSelectedOptionId(opt.id)}
                       className={`block cursor-pointer rounded-xl border p-3.5 transition ${
                         isSelected
-                          ? 'border-blue-500/70 bg-blue-500/10'
+                          ? 'border-[var(--cw-text)] bg-[var(--cw-active-pill)]'
                           : 'border-[var(--cw-border)] bg-[var(--cw-surface)] hover:border-[var(--cw-border-strong)]'
                       }`}
                     >
                       <div className="flex items-center justify-between">
                         <span className="text-[13px] font-medium">{opt.label}</span>
                         {isRec && (
-                          <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
-                            PMO 推荐
+                          <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                            推荐
                           </span>
                         )}
                       </div>
@@ -234,7 +234,7 @@ export const DecisionModal: React.FC = () => {
           )}
 
           {viewMode === 'diff' && d.diffPreview && (
-            <pre className="overflow-x-auto rounded-xl border border-[var(--cw-border)] bg-black/40 p-4 font-mono text-[11px] leading-relaxed">
+            <pre className="overflow-x-auto rounded-xl border border-[var(--cw-border)] bg-[var(--cw-code-bg)] p-4 font-mono text-[11px] leading-relaxed text-[var(--cw-text)]">
               {d.diffPreview}
             </pre>
           )}
@@ -266,10 +266,10 @@ export const DecisionModal: React.FC = () => {
             <button
               disabled={submitting}
               onClick={() => void handleResolve('approved')}
-              className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+              className="flex items-center gap-1.5 rounded-lg bg-[var(--cw-text)] px-4 py-1.5 text-xs font-medium text-[var(--cw-bg)] hover:opacity-90 disabled:opacity-50"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
-              批准执行
+              <span>批准执行</span>
             </button>
           </div>
         </div>

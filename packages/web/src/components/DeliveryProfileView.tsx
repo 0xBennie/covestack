@@ -15,15 +15,15 @@ import { api } from '../lib/api';
 import { useCoveStore } from '../store/useCoveStore';
 
 const STAGE_LABEL: Record<string, { label: string; cls: string }> = {
-  db_guard: { label: 'DB 安全扫描', cls: 'bg-blue-500/15 text-blue-400' },
-  review_gate: { label: '红队审查中', cls: 'bg-indigo-500/15 text-indigo-400' },
-  pr_create: { label: '创建 PR', cls: 'bg-cyan-500/15 text-cyan-400' },
-  merge: { label: '合入主干', cls: 'bg-teal-500/15 text-teal-400' },
-  deploy: { label: '受控发布中', cls: 'bg-violet-500/15 text-violet-400' },
-  smoke_verify: { label: '冒烟核实', cls: 'bg-blue-500/15 text-blue-400' },
-  done: { label: '门禁通过', cls: 'bg-emerald-500/15 text-emerald-400' },
-  blocked: { label: '已拦截待拍板', cls: 'bg-amber-500/20 text-amber-400' },
-  failed: { label: '执行失败', cls: 'bg-rose-500/20 text-rose-400' },
+  db_guard: { label: 'DB 安全扫描', cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)]' },
+  review_gate: { label: '代码审查中', cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)]' },
+  pr_create: { label: '创建 PR', cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text)]' },
+  merge: { label: '合入主分支', cls: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400' },
+  deploy: { label: '受控发布中', cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text)]' },
+  smoke_verify: { label: '冒烟校验', cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)]' },
+  done: { label: '门禁通过', cls: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400' },
+  blocked: { label: '待人工确认', cls: 'bg-amber-500/15 text-amber-600 dark:text-amber-400' },
+  failed: { label: '执行失败', cls: 'bg-rose-500/15 text-rose-600 dark:text-rose-400' },
 };
 
 export const DeliveryProfileView: React.FC = () => {
@@ -142,24 +142,23 @@ export const DeliveryProfileView: React.FC = () => {
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      <header className="flex shrink-0 items-center justify-between border-b border-[var(--cw-border)] px-7 py-4">
-        <div>
-          <h1 className="flex items-center gap-2 text-base font-semibold tracking-tight">
-            <Rocket className="h-4 w-4 text-blue-400" />
-            GitHub 交付门禁、DB 拦截与远程拍板通道
+      <header className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--cw-border)] px-8 py-4">
+        <div className="min-w-0 flex-1">
+          <h1 className="text-[15px] font-semibold tracking-tight text-[var(--cw-text)]">
+            交付配置与门禁
           </h1>
-          <p className="text-xs text-[var(--cw-text-muted)]">
-            由 Daemon 确定性托管仓库分支、破坏性 DB 变更拦截、≤2 轮红队审查、Worktree 自动销毁与 Telegram/飞书远程拍板
+          <p className="mt-0.5 truncate text-xs text-[var(--cw-text-muted)]">
+            配置 GitHub PR 自动创建、破坏性数据库变更拦截、代码审查轮次与远程通知通道
           </p>
         </div>
         <button
           type="button"
           disabled={runningGate}
           onClick={() => void handleRunGate()}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-3.5 py-2 text-xs font-medium text-white shadow-sm transition hover:opacity-95 disabled:opacity-50"
+          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--cw-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-45"
         >
           <Play className={`h-3.5 w-3.5 ${runningGate ? 'animate-spin' : ''}`} />
-          {runningGate ? '门禁检查中...' : '试跑交付门禁'}
+          <span>{runningGate ? '门禁检查中…' : '试跑交付门禁'}</span>
         </button>
       </header>
 
@@ -194,7 +193,7 @@ export const DeliveryProfileView: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[var(--cw-text-muted)]">审查官最大阻断轮次</label>
+                <label className="mb-1 block text-[var(--cw-text-muted)]">代码审查最大阻断轮次</label>
                 <input
                   type="number"
                   min={1}
@@ -225,7 +224,7 @@ export const DeliveryProfileView: React.FC = () => {
                       type="checkbox"
                       checked={Boolean(profile[k])}
                       onChange={(e) => setProfile({ ...profile, [k]: e.target.checked })}
-                      className="h-4 w-4 accent-blue-500"
+                      className="h-4 w-4 accent-zinc-900 dark:accent-zinc-100"
                     />
                     <span>{item.label}</span>
                   </label>
@@ -273,10 +272,10 @@ export const DeliveryProfileView: React.FC = () => {
               <button
                 type="submit"
                 disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-5 py-2 font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cw-text)] px-4 py-2 font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-50"
               >
                 <Save className="h-3.5 w-3.5" />
-                {saving ? '保存中...' : '保存交付配置'}
+                <span>{saving ? '保存中…' : '保存交付配置'}</span>
               </button>
             </div>
           </form>
@@ -317,11 +316,11 @@ export const DeliveryProfileView: React.FC = () => {
                     aria-checked={tgEnabled}
                     onClick={() => setTgEnabled((v) => !v)}
                     className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                      tgEnabled ? 'bg-blue-500' : 'bg-slate-600/60'
+                      tgEnabled ? 'bg-zinc-900 dark:bg-zinc-200' : 'bg-zinc-400/40'
                     }`}
                   >
                     <span
-                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[var(--cw-bg)] shadow transition-transform ${
                         tgEnabled ? 'translate-x-4.5' : 'translate-x-1'
                       }`}
                     />
@@ -351,7 +350,7 @@ export const DeliveryProfileView: React.FC = () => {
                     type="button"
                     disabled={testingChannel === 'telegram'}
                     onClick={() => void testChannel('telegram')}
-                    className="inline-flex items-center gap-1 rounded-lg bg-blue-600/90 px-3 py-1 text-white hover:bg-blue-500"
+                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--cw-text)] px-3 py-1 font-medium text-[var(--cw-bg)] hover:opacity-90"
                   >
                     <Send className="h-3 w-3" />
                     发送测试卡片
@@ -382,11 +381,11 @@ export const DeliveryProfileView: React.FC = () => {
                     aria-checked={fsEnabled}
                     onClick={() => setFsEnabled((v) => !v)}
                     className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                      fsEnabled ? 'bg-blue-500' : 'bg-slate-600/60'
+                      fsEnabled ? 'bg-zinc-900 dark:bg-zinc-200' : 'bg-zinc-400/40'
                     }`}
                   >
                     <span
-                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[var(--cw-bg)] shadow transition-transform ${
                         fsEnabled ? 'translate-x-4.5' : 'translate-x-1'
                       }`}
                     />
@@ -413,7 +412,7 @@ export const DeliveryProfileView: React.FC = () => {
                     type="button"
                     disabled={testingChannel === 'feishu'}
                     onClick={() => void testChannel('feishu')}
-                    className="inline-flex items-center gap-1 rounded-lg bg-blue-600/90 px-3 py-1 text-white hover:bg-blue-500"
+                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--cw-text)] px-3 py-1 font-medium text-[var(--cw-bg)] hover:opacity-90"
                   >
                     <Send className="h-3 w-3" />
                     发送测试卡片
