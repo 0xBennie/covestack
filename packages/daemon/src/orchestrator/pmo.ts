@@ -1318,7 +1318,17 @@ export class PmoOrchestrator {
     const pendingDecisionIds = this.pendingDecisionsBySession.get(params.sessionId) ?? [];
     this.pendingDecisionsBySession.delete(params.sessionId);
     const planSnapshot = this.latestPlansBySession.get(params.sessionId);
-    this.latestPlansBySession.delete(params.sessionId);
+    if (planSnapshot && planSnapshot.length > 0) {
+      this.latestPlansBySession.delete(params.sessionId);
+      // Clear live floating checklist on the client now that the turn is finished (snapshot is preserved in message metadata)
+      this.broadcast?.({
+        type: 'run:plan',
+        payload: {
+          sessionId: params.sessionId,
+          items: [],
+        },
+      });
+    }
 
     const trimmed = params.content.trim();
     const firstDecisionId =

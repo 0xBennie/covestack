@@ -275,6 +275,7 @@ interface CoveState {
   planBySession: Record<string, PlanItem[]>;
   archivedPlanBySession: Record<string, PlanItem[]>;
   planFloatingVisibleBySession: Record<string, boolean>;
+  planManualReopenBySession: Record<string, boolean>;
   sendingSessionIds: Record<string, boolean>;
   queuedChatsBySession: Record<string, QueuedChatItem[]>;
 
@@ -458,6 +459,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   planBySession: {},
   archivedPlanBySession: loadStoredPlanHistory(),
   planFloatingVisibleBySession: {},
+  planManualReopenBySession: {},
   sendingSessionIds: {},
   queuedChatsBySession: loadStoredQueuedChats(),
 
@@ -548,6 +550,10 @@ export const useCoveStore = create<CoveState>((set, get) => ({
           ...s.planFloatingVisibleBySession,
           [sessionId]: false,
         },
+        planManualReopenBySession: {
+          ...s.planManualReopenBySession,
+          [sessionId]: false,
+        },
       };
     }),
   dismissSessionPlanCard: (sessionId) =>
@@ -566,6 +572,10 @@ export const useCoveStore = create<CoveState>((set, get) => ({
           ...s.planFloatingVisibleBySession,
           [sessionId]: false,
         },
+        planManualReopenBySession: {
+          ...s.planManualReopenBySession,
+          [sessionId]: false,
+        },
       };
     }),
   reopenSessionPlanCard: (sessionId) =>
@@ -578,6 +588,10 @@ export const useCoveStore = create<CoveState>((set, get) => ({
           restored.length > 0 ? { ...s.planBySession, [sessionId]: restored } : s.planBySession,
         planFloatingVisibleBySession: {
           ...s.planFloatingVisibleBySession,
+          [sessionId]: restored.length > 0,
+        },
+        planManualReopenBySession: {
+          ...s.planManualReopenBySession,
           [sessionId]: restored.length > 0,
         },
       };
@@ -1965,6 +1979,10 @@ export const useCoveStore = create<CoveState>((set, get) => ({
                     ...s.planFloatingVisibleBySession,
                     [sessionId]: items.length > 0,
                   },
+                  planManualReopenBySession: {
+                    ...s.planManualReopenBySession,
+                    [sessionId]: false,
+                  },
                 };
               });
               break;
@@ -1991,6 +2009,14 @@ export const useCoveStore = create<CoveState>((set, get) => ({
                       ? {
                           streamingBySession: { ...s.streamingBySession, [sessionId]: null },
                           sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: false },
+                          planFloatingVisibleBySession: {
+                            ...s.planFloatingVisibleBySession,
+                            [sessionId]: false,
+                          },
+                          planManualReopenBySession: {
+                            ...s.planManualReopenBySession,
+                            [sessionId]: false,
+                          },
                         }
                       : {}),
                   }));

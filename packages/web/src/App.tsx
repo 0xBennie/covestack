@@ -98,6 +98,9 @@ export const App: React.FC = () => {
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         toggleSidebarCollapsed();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        window.location.reload();
       } else if (e.key === 'Escape') {
         setCmdPaletteOpen(false);
       }

@@ -226,6 +226,7 @@ export const ChatWorkspace: React.FC = () => {
     planBySession,
     archivedPlanBySession,
     planFloatingVisibleBySession,
+    planManualReopenBySession,
     sendingSessionIds,
     queuedChatsBySession,
     enqueueChat,
@@ -435,15 +436,19 @@ export const ChatWorkspace: React.FC = () => {
 
   const isAllPlanDone =
     activePlanItems.length > 0 && activePlanItems.every((i) => i.status === 'completed');
+  const isManualReopened = Boolean(
+    activeSessionId && planManualReopenBySession[activeSessionId]
+  );
 
-  // Auto-clean and dismiss the floating checklist 1.8s after all items finish & turn completes
+  // Auto-clean and dismiss the floating checklist immediately (1.2s) once all items check off,
+  // unless the user explicitly clicked the toolbar pill to inspect it manually.
   useEffect(() => {
-    if (!activeSessionId || !isPlanCardVisible || !isAllPlanDone || isSending) return;
+    if (!activeSessionId || !isPlanCardVisible || !isAllPlanDone || isManualReopened) return;
     const timer = setTimeout(() => {
       dismissSessionPlanCard(activeSessionId);
-    }, 1800);
+    }, 1200);
     return () => clearTimeout(timer);
-  }, [activeSessionId, isPlanCardVisible, isAllPlanDone, isSending, dismissSessionPlanCard]);
+  }, [activeSessionId, isPlanCardVisible, isAllPlanDone, isManualReopened, dismissSessionPlanCard]);
 
   const currentPickedElements = useMemo(() => {
     const key = draftTask ? '__draft__' : activeSessionId;
