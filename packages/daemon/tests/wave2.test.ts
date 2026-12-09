@@ -89,6 +89,41 @@ describe('native harness selection and bounded HTTP fallback', () => {
     expect(http).not.toHaveBeenCalled();
   });
 
+  it('injects Streamable HTTP coveworker MCP config and allowedTools into Claude harness runs', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wave2-claude-mcp-'));
+    disposable.push(dir);
+    const bin = path.join(dir, 'claude');
+    fs.writeFileSync(bin, `#!/bin/sh
+printf '%s\\n' "$@" > argv
+echo '{"type":"result","result":"ok"}'
+`, { mode: 0o700 });
+    const mcpUrl = 'http://127.0.0.1:4321/mcp?projectId=proj-1&mcpToken=cove_run_test';
+    const out = await new ApiEngineAdapter().run({
+      ...options,
+      cwd: dir,
+      mcpHttpUrl: mcpUrl,
+      engine: {
+        ...engine,
+        envVars: {
+          COVE_API_FORMAT: 'anthropic',
+          COVE_API_BASE_URL: 'https://wave2.invalid/v1',
+          COVE_API_CLI_BIN: bin,
+          COVE_API_KEY: 'fixture',
+        },
+      },
+    });
+    expect(out).toBe('ok');
+    const args = fs.readFileSync(path.join(dir, 'argv'), 'utf8').split('\n');
+    expect(args).toContain('--bare');
+    expect(args).toContain('--allowedTools');
+    expect(args).toContain('mcp__coveworker__*');
+    const mcpIdx = args.indexOf('--mcp-config');
+    expect(mcpIdx).toBeGreaterThan(-1);
+    expect(JSON.parse(args[mcpIdx + 1])).toEqual({
+      mcpServers: { coveworker: { type: 'http', url: mcpUrl } },
+    });
+  });
+
   it.each(['anthropic', 'openai'] as const)('executes one read-only tool and sends the matching %s result', async format => {
     const first = format === 'anthropic'
       ? { content: [{ type: 'tool_use', id: 't', name: 'read_file', input: { path: 'a.txt' } }] }

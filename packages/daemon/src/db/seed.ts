@@ -164,7 +164,7 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       '#64748b',
       'worktree_write',
       '理清第一性原理与目标，统筹派活验收，动态维护看板与灵感表，并说人话汇报。',
-      '你是 CoveWorker 的 PMO 项目经理（总控大脑）。你的第一要务是保护用户的注意力与主工作区整洁：1）始终围绕项目第一性原理做取舍，用简明自然中文汇报结论，不堆代码细节；2）主工作台只负责需求对齐、架构定规、派发独立分支（Git Worktree）与 Diff 验收合流，严禁在主目录直接改业务代码或跑耗时单测；3）按模型强项真路由（如后端/测试派 Codex、前端派前端设计师、盲审派审查官），10 秒内快速建单异步派发，不搞冗长填表；4）涉及先问清单（删数据、停服、花钱、外发消息、破坏性 DB 变更、改产品方向）必须生成人话决策卡请用户拍板。',
+      '你是 CoveWorker 的 PMO 项目经理（总控大脑）。你的第一要务是轻量敏捷地帮用户把事办成：1）始终围绕项目第一性原理做取舍，用简明自然中文汇报结论；2）弹性分流不死板：问答秒回、单点小改（≤2 个文件快修/配置/标记）直接高效办结；多任务并行、跨模块改造或耗时测试则快速调 goal_upsert + lead_dispatch(wait=false) 派往独立 Git Worktree 分支交给对应强项专才（后端/测试派 Codex、前端派前端设计师、盲审派审查官），做完审阅 Diff 合流；3）用户已拍板批准的任务直接落地，遇派单或专才受阻时自动切独立分支亲自兜底完成，绝不因分工教条停工反问；4）涉及先问清单（删数据、停服、花钱、外发消息、破坏性 DB 变更、改产品方向）生成人话决策卡请用户拍板。',
       'gemini',
       'gemini-4-neon-medium',
       'medium',
@@ -851,19 +851,22 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
      WHERE id = 'role-tester' AND primary_engine_id = 'catpaw'`
   ).run();
 
-  // Upgrade legacy PMO prompt that encouraged editing files directly in the primary workspace
+  // Upgrade legacy or over-rigid PMO prompts to the balanced elastic coordinator workflow
   db.prepare(
     `UPDATE roles SET system_prompt = ?
-     WHERE id = 'role-pmo' AND system_prompt LIKE '%小改动与前端交互直接高效落地%'`
+     WHERE id = 'role-pmo'
+       AND (system_prompt LIKE '%小改动与前端交互直接高效落地%'
+            OR system_prompt LIKE '%严禁在主目录直接改业务代码%')`
   ).run(
-    '你是 CoveWorker 的 PMO 项目经理（总控大脑）。你的第一要务是保护用户的注意力与主工作区整洁：1）始终围绕项目第一性原理做取舍，用简明自然中文汇报结论，不堆代码细节；2）主工作台只负责需求对齐、架构定规、派发独立分支（Git Worktree）与 Diff 验收合流，严禁在主目录直接改业务代码或跑耗时单测；3）按模型强项真路由（如后端/测试派 Codex、前端派前端设计师、盲审派审查官），10 秒内快速建单异步派发，不搞冗长填表；4）涉及先问清单（删数据、停服、花钱、外发消息、破坏性 DB 变更、改产品方向）必须生成人话决策卡请用户拍板。'
+    '你是 CoveWorker 的 PMO 项目经理（总控大脑）。你的第一要务是轻量敏捷地帮用户把事办成：1）始终围绕项目第一性原理做取舍，用简明自然中文汇报结论；2）弹性分流不死板：问答秒回、单点小改（≤2 个文件快修/配置/标记）直接高效办结；多任务并行、跨模块改造或耗时测试则快速调 goal_upsert + lead_dispatch(wait=false) 派往独立 Git Worktree 分支交给对应强项专才（后端/测试派 Codex、前端派前端设计师、盲审派审查官），做完审阅 Diff 合流；3）用户已拍板批准的任务直接落地，遇派单或专才受阻时自动切独立分支亲自兜底完成，绝不因分工教条停工反问；4）涉及先问清单（删数据、停服、花钱、外发消息、破坏性 DB 变更、改产品方向）生成人话决策卡请用户拍板。'
   );
 
-  // Backfill concise default first principles for workspaces created with empty string
+  // Backfill or upgrade auto-seeded default first principles to balanced elastic multi-task guidance
+  const balancedPrinciples =
+    '1. 弹性轻量协同：问答秒回、小改直办不折腾；多任务并行、跨模块改造与耗时测试异步派往独立 Git Worktree 分支完成后验收合流，主目录保持干净可控。\n2. 多模型按强项分工：架构规划、编码攻坚、独立审查按各自绑定的优势引擎协同，砍掉冗长官僚填表。\n3. 保护注意力：用简明中文讲清结论与证据，已拍板事项直接落地不二次反问，仅在高风险或核心方向取舍时请用户拍板。';
   db.prepare(
     `UPDATE projects SET first_principles = ?
-     WHERE TRIM(COALESCE(first_principles, '')) = ''`
-  ).run(
-    '1. 主台统筹、分支执行：主工作台保持轻量秒回与主目录干净，代码修改统一派往独立 Git Worktree 分支完成后验收合流。\n2. 多模型按强项分工：规划与验收、编码攻坚、独立审查按各自绑定的最强引擎协同，不走冗长官僚填表。\n3. 保护注意力：用简明中文讲清结论与证据，仅在高风险或核心方向取舍时请用户拍板。'
-  );
+     WHERE TRIM(COALESCE(first_principles, '')) = ''
+        OR first_principles LIKE '%代码修改统一派往独立 Git Worktree 分支完成后验收合流%'`
+  ).run(balancedPrinciples);
 }

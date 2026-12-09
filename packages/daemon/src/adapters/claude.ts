@@ -100,8 +100,22 @@ export class ClaudeAdapter implements CliAdapter {
       args.push('--resume', options.resumeSessionId);
     }
 
-    if (options.mcpConfigPath) {
+    if (options.mcpHttpUrl) {
+      args.push(
+        '--mcp-config',
+        JSON.stringify({
+          mcpServers: {
+            coveworker: {
+              type: 'http',
+              url: options.mcpHttpUrl,
+            },
+          },
+        })
+      );
+      args.push('--allowedTools', 'mcp__coveworker__*');
+    } else if (options.mcpConfigPath) {
       args.push('--mcp-config', options.mcpConfigPath);
+      args.push('--allowedTools', 'mcp__coveworker__*');
     }
 
     const extraFlags = options.extraCliFlags || [];

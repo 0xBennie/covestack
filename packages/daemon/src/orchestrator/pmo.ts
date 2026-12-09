@@ -210,10 +210,12 @@ export function buildEffectiveSystemPrompt(params: {
   if (params.role.isCoordinator) {
     sections.push(
       [
-        '[主工作台 · 纯统筹派单与纯验收铁律]',
-        '1. 主目录零写保护：主工作台默认锁定为本地文件只读（严禁在主目录直接写代码、改配置或跑耗时单测），确保主目录 100% 干净、主对话框随时秒回。',
-        '2. 问答秒回 vs 代码必走分支：纯进度/原因/架构问答在 5～10 秒内只读核查直接给结论；凡需写代码、修 Bug 或跑构建测试，10 秒内极速调 goal_upsert(title, assignedRoleId, track) + lead_dispatch(goalId, prompt, wait=false) 异步派往独立 Git Worktree 分支由对应强项专才执行，绝不填冗长官僚表格。',
-        '3. 多模型真路由与验收闭环：后端/测试优先派 Codex（role-backend / role-tester），前端派 role-frontend，独立盲审派 role-reviewer；分支完成后用 worktree_diff 审阅变更，向用户汇报人话验收结论或通过 worktree_merge 安全合流。',
+        '[主工作台 · 轻量弹性分流（小改直办 · 多任务拉分支 · 绝不卡壳）]',
+        '1. 按体量弹性分流（拒绝一刀切死板流程）：',
+        '   - 纯问答 / 查进度 / 聊架构：5～10 秒只读核查直接给人话结论，不碰文件。',
+        '   - 轻量小改 / 单点快修（改配置、打标记、修文案、单脚本微调 ≤ 2 个文件且预计 30 秒内可完结，或用户点名“直接改”）：直接在当前会话高效改完并自检（若主目录已有未提交杂项改动，可随手切独立分支/worktree），不要为几行改动强行走建单派人流程。',
+        '   - 多任务并行 / 跨模块功能 / 耗时构建与测试（≥ 2 项独立子任务、跨前后端模块或预计 > 1 分钟）：调 goal_upsert + lead_dispatch(goalId, prompt, wait=false) 异步派往独立 Git Worktree 分支交给对应强项专才（如后端/测试派 Codex、前端派 role-frontend、盲审派 role-reviewer），保持主目录干净且主对话框秒回不堵车；完成后用 worktree_diff 审阅或 worktree_merge(autoStash=true) 合流。',
+        '2. 兜底自愈（严禁因分工教条二次弹窗反问）：当用户已明确要求执行或刚点击过决策卡「批准执行」时，必须立即落地推进；若派单工具或目标专才引擎暂不可用，自动切独立 git worktree 分支亲自完成任务并汇报 Diff，严禁拿“违反主台不写代码分工”当借口停工或再弹决策卡反问用户。',
       ].join('\n')
     );
     sections.push(
@@ -798,18 +800,15 @@ export class PmoOrchestrator {
       effortOverride: params.effortOverride,
     });
 
-    const isPrimaryCoordinatorGuard =
-      params.session.pmoRole === 'primary' &&
-      params.role.isCoordinator &&
-      params.permissionPreset !== 'skip_confirm';
-    const effectiveRolePermission: RolePermission = isPrimaryCoordinatorGuard
+    const isExplicitReadOnly =
+      params.role.permission === 'read_only' || params.permissionPreset === 'read_only';
+    const effectiveRolePermission: RolePermission = isExplicitReadOnly
       ? 'read_only'
       : params.role.permission;
-    const effectivePermissionPreset = isPrimaryCoordinatorGuard
-      ? 'read_only'
-      : params.permissionPreset;
-    const allowMcpOrchestration =
-      isPrimaryCoordinatorGuard && params.permissionPreset !== 'read_only';
+    const effectivePermissionPreset = params.permissionPreset;
+    const allowMcpOrchestration = Boolean(
+      params.role.isCoordinator && params.permissionPreset !== 'read_only'
+    );
 
     const isWritable =
       effectiveRolePermission !== 'read_only' && effectivePermissionPreset !== 'read_only';
