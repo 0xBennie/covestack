@@ -510,7 +510,7 @@ def command(tree, s, folder=None):
     binary = engine["binaryPath"]
     prompt = s.get("systemPrompt", "") + "\n" + s["prompt"] if s.get("systemPrompt") else s["prompt"]
     resume = s.get("resumeSessionId")
-    readonly = s["permission"] == "read_only"
+    readonly = s["permission"] == "read_only" or s.get("permissionPreset") == "read_only"
     if kind == "mock":
         return [sys.executable, "-uc", "import json,sys; print(json.dumps({'type':'text_delta','delta':sys.argv[1]})); print(json.dumps({'type':'usage','inputTokens':1,'outputTokens':1}))", s["prompt"]]
     if kind == "api":
@@ -526,7 +526,7 @@ def command(tree, s, folder=None):
                 "--verbose", "--include-partial-messages"]
         if s.get("model") not in (None, "", "default"):
             args += ["--model", s["model"]]
-        effort = s.get("effort") or engine.get("defaultEffort")
+        effort = s.get("effort")
         if effort:
             args += ["--effort", effort]
         if s.get("systemPrompt"):
@@ -551,17 +551,20 @@ def command(tree, s, folder=None):
                      "-c", "mcp_servers.coveworker.url="+json.dumps(s["mcpHttpUrl"])]
         if s.get("model") not in (None, "default"):
             args += ["--model", s["model"]]
+        if s.get("effort"):
+            args += ["-c", "model_reasoning_effort=" + json.dumps(s["effort"])]
         return args + ([resume] if resume else []) + [prompt]
     if kind == "gemini":
+        model_args = ["--model", s["model"]] if s.get("model") not in (None, "", "default") else []
         if "agy" not in Path(binary).name.lower():
             return ([binary, "-p", prompt, "--output-format", "stream-json"] +
-                    (["--approval-mode", "plan"] if readonly else []) + (["--resume", resume] if resume else []))
+                    model_args + (["--approval-mode", "plan"] if readonly else []) + (["--resume", resume] if resume else []))
         settings = dict(permissions=dict(allow=["read_file", "list_directory", "grep_search"],
                                          deny=["write_file", "replace", "run_shell_command"]) if readonly else {})
         if s.get("mcpHttpUrl"):
             settings["mcpServers"] = {"coveworker": {"url": s["mcpHttpUrl"]}}
         return [binary, "-p", prompt, "--output-format", "stream-json", "--add-dir", str(tree),
-                "--mode", "auto", "--settings", json.dumps(settings)] + (["--conversation", resume] if resume else [])
+                "--mode", "auto", "--settings", json.dumps(settings)] + model_args + (["--conversation", resume] if resume else [])
     raise ValueError("engine_unavailable: unsupported remote engine")
 
 

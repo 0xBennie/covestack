@@ -1,3 +1,4 @@
+import { resolveModelProfile } from '../adapters/model-capabilities.js';
 import { spawn } from 'node:child_process';
 import { randomInt, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -87,7 +88,8 @@ export class SshWorkerNode implements WorkerNode {
     return true;
   }
   async execute(spec: WorkerTaskSpec, hooks: WorkerTaskHooks): Promise<WorkerTaskResult> {
-    return this.stream(spec.runId, spec.engine.id, hooks, spec);
+    const profile = resolveModelProfile(spec.engine, spec.model || spec.engine.defaultModel, spec.effort);
+    return this.stream(spec.runId, spec.engine.id, hooks, { ...spec, model: profile.model, effort: profile.effort });
   }
   attach(runId:string, engineId:string, hooks:WorkerTaskHooks) {
     return this.stream(runId, engineId, hooks);

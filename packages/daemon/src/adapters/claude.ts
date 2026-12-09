@@ -1,3 +1,4 @@
+import { resolveModelProfile } from './model-capabilities.js';
 import type { SubagentTraceInfo } from '@coveworker/shared';
 import {
   detectRateLimitMessage,
@@ -85,16 +86,8 @@ export class ClaudeAdapter implements CliAdapter {
       args.push('--model', model);
     }
 
-    const allowedEfforts = model ? options.engine.modelEfforts?.[model] : undefined;
-    if (!allowedEfforts || allowedEfforts.length > 0) {
-      let effort = options.effort || options.engine.defaultEffort;
-      if (effort && allowedEfforts && allowedEfforts.length > 0 && !allowedEfforts.includes(effort)) {
-        effort = allowedEfforts[allowedEfforts.length - 1];
-      }
-      if (effort) {
-        args.push('--effort', effort);
-      }
-    }
+    const { effort } = resolveModelProfile(options.engine, model, options.effort);
+    if (effort) args.push('--effort', effort);
 
     if (options.systemPrompt) {
       args.push('--append-system-prompt', options.systemPrompt);

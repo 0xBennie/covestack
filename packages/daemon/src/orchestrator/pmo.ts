@@ -1,3 +1,4 @@
+import { resolveModelProfile } from '../adapters/model-capabilities.js';
 import { RunTokens } from '../mcp/scope.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -677,28 +678,21 @@ export class PmoOrchestrator {
   }
 
   private buildCrossEngineSessionHistory(sessionId: string): string {
-    const rows = this.db
-      .prepare(
-        `SELECT sender_type, role_id, content FROM messages
-         WHERE session_id = ?
-         ORDER BY created_at ASC`
-      )
-      .all(sessionId) as Array<{
-      sender_type: string;
-      role_id: string | null;
-      content: string;
-    }>;
-    if (rows.length <= 1) return '';
-
-    const firstUserIdx = rows.findIndex((r) => r.sender_type === 'user');
-    if (firstUserIdx === -1) return '';
-
-    // Exclude any pre-user boilerplate welcome banner and drop the current turn's just-inserted user message
-    let prior = rows.slice(firstUserIdx);
-    if (prior.length > 0 && prior[prior.length - 1].sender_type === 'user') {
-      prior = prior.slice(0, -1);
-    }
-    if (prior.length === 0) return '';
+    const anchor = this.db.prepare(
+      `SELECT rowid, content FROM messages WHERE session_id = ? AND sender_type = 'system'
+       AND json_extract(metadata, '$.kind') = 'compaction_anchor' ORDER BY rowid DESC LIMIT 1`
+    ).get(sessionId) as { rowid: number; content: string } | undefined;
+    const firstUser = anchor ? undefined : this.db.prepare(
+      "SELECT rowid FROM messages WHERE session_id = ? AND sender_type = 'user' ORDER BY rowid LIMIT 1"
+    ).get(sessionId) as { rowid: number } | undefined;
+    if (!anchor && !firstUser) return '';
+    const afterRow = anchor?.rowid ?? (firstUser!.rowid - 1);
+    const rows = this.db.prepare(
+      `SELECT sender_type, role_id, content FROM messages WHERE session_id = ? AND rowid > ?
+       ORDER BY rowid DESC LIMIT 17`
+    ).all(sessionId, afterRow) as Array<{ sender_type: string; role_id: string | null; content: string }>;
+    const prior = rows.reverse();
+    if (prior.at(-1)?.sender_type === 'user') prior.pop();
 
     const rolesMap = new Map(this.listRoles().map((r) => [r.id, r.name]));
     const formatted: string[] = [];
@@ -715,7 +709,7 @@ export class PmoOrchestrator {
         formatted.push(`[系统记录]: ${clipped.slice(0, 500)}`);
       }
     }
-    if (formatted.length === 0) return '';
+    if (!anchor && formatted.length === 0) return '';
 
     // Bound total history budget to ~15,000 chars while preserving the most recent turns
     let totalChars = 0;
@@ -729,6 +723,7 @@ export class PmoOrchestrator {
 
     return [
       '[本会话前序跨模型完整上下文（你可能由用户在当前轮次切换了新的模型或账号，请无缝承接上方已讨论的架构方案、规则约定与代码进展，严禁要求用户重复背景）]',
+      ...(anchor ? [anchor.content] : []),
       ...keptRev,
     ].join('\n\n');
   }
@@ -1044,7 +1039,10 @@ export class PmoOrchestrator {
       lastCompletedRun && lastCompletedRun.engine_id !== resolution.engine.id
     );
 
-    let effectiveResumeSessionId = params.resumeSessionId ?? null;
+    const liveSession = this.getSessionOrThrow(targetSessIdForResume);
+    const capabilities = resolveModelProfile(resolution.engine, resolution.model, resolution.effort);
+    const effectiveResumeAllowed = capabilities.resume && params.resumeSessionId === liveSession.externalSessionId;
+    let effectiveResumeSessionId = effectiveResumeAllowed ? params.resumeSessionId ?? null : null;
     if (effectiveResumeSessionId && switchedEngineMidSession) {
       effectiveResumeSessionId = null;
     }
@@ -1147,8 +1145,8 @@ export class PmoOrchestrator {
               params.session.roleId === params.role.id
             ) {
               this.db
-                .prepare('UPDATE sessions SET external_session_id = ?, updated_at = ? WHERE id = ?')
-                .run(extId, Date.now(), targetSessId);
+                .prepare('UPDATE sessions SET external_session_id = ?, updated_at = ? WHERE id = ? AND compaction_count = ?')
+                .run(extId, Date.now(), targetSessId, liveSession.compactionCount);
             }
           },
           onRateLimit: (engineId, message, cooldownMs) => {
@@ -1182,9 +1180,14 @@ export class PmoOrchestrator {
         result.inputTokens,
         result.outputTokens
       );
+      const reportedTokens = result.inputTokens + result.outputTokens;
+      // Some CLI versions omit usage entirely; keep billing counters separate from the window estimate.
+      const windowDelta = reportedTokens || Math.ceil((params.prompt.length + result.finalText.length
+        + (effectiveResumeSessionId ? 0 : effectiveSystemPrompt.length)) / 3);
       this.contextManager.addSessionTokens(
-        params.session.id,
-        result.inputTokens + result.outputTokens
+        targetSessIdForResume,
+        windowDelta,
+        liveSession.compactionCount
       );
 
       if (params.goalId) {

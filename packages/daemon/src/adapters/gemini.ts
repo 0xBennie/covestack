@@ -1,3 +1,4 @@
+import { resolveModelProfile } from './model-capabilities.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,10 +18,6 @@ const AGY_FALLBACK_BINARIES = [
   '/Applications/Antigravity.app/Contents/Helpers/agy',
   '/Applications/Gemini.app/Contents/Helpers/agy',
 ];
-
-const AGY_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
-const AGY_EFFORTS = new Set(AGY_EFFORT_ORDER);
-const AGY_MODEL_EFFORT_SUFFIX_RE = /^(.*)-(low|medium|high|xhigh|max)$/i;
 
 function isAgyBinary(bin: string): boolean {
   return path.basename(bin).toLowerCase() === 'agy';
@@ -436,12 +433,11 @@ export class GeminiAdapter implements CliAdapter {
     };
   }
 
-    private async runAttempt(
+  private async runAttempt(
     bin: string,
     useAgy: boolean,
     options: AdapterRunOptions,
-    resumeSessionId: string | null | undefined,
-    suppressEffortFlag = false
+    resumeSessionId: string | null | undefined
   ): Promise<{
     code: number;
     accumulated: string;
@@ -454,44 +450,9 @@ export class GeminiAdapter implements CliAdapter {
         : options.prompt;
 
     const args: string[] = ['-p', fullPrompt, '--output-format', 'stream-json'];
-    let model = options.model || options.engine.defaultModel;
-    const effort = (options.effort || options.engine.defaultEffort || '').toLowerCase();
-
-    let appendEffortFlag = false;
-    if (useAgy && model && model !== 'default') {
-      const suffixMatch = model.match(AGY_MODEL_EFFORT_SUFFIX_RE);
-      if (suffixMatch) {
-        const [, baseModel, suffixEffort] = suffixMatch;
-        const normalizedEffort = effort === 'ultra' ? 'max' : effort;
-        if (
-          normalizedEffort &&
-          AGY_EFFORTS.has(normalizedEffort) &&
-          normalizedEffort !== suffixEffort.toLowerCase()
-        ) {
-          const swappedModel = `${baseModel}-${normalizedEffort}`;
-          if (options.engine.availableModels.includes(swappedModel)) {
-            model = swappedModel;
-          } else {
-            const targetIdx = AGY_EFFORT_ORDER.indexOf(normalizedEffort);
-            for (let i = targetIdx - 1; i >= 0; i--) {
-              const candidate = `${baseModel}-${AGY_EFFORT_ORDER[i]}`;
-              if (options.engine.availableModels.includes(candidate)) {
-                model = candidate;
-                break;
-              }
-            }
-          }
-        }
-      }
-      // Note: non-suffixed agy models (such as gemini-pro-orchestrator*) reject `--effort` with
-      // "invalid model selection: --effort is not supported for model ...", while suffixed agy models
-      // select effort directly via the model suffix above. So never pass `--effort` when `--model` is set.
-    } else if (useAgy && !suppressEffortFlag && (!model || model === 'default') && effort) {
-      const clamped = effort === 'ultra' ? 'max' : effort;
-      if (AGY_EFFORTS.has(clamped)) {
-        appendEffortFlag = true;
-      }
-    }
+    const { model } = resolveModelProfile(
+      options.engine, options.model || options.engine.defaultModel, options.effort, useAgy ? 'agy' : 'gemini',
+    );
 
     if (model && model !== 'default') {
       args.push('--model', model);
@@ -501,10 +462,6 @@ export class GeminiAdapter implements CliAdapter {
       if (options.cwd) {
         args.push('--add-dir', options.cwd);
       }
-      if (appendEffortFlag) {
-        args.push('--effort', effort === 'ultra' ? 'max' : effort);
-      }
-
       const isReadOnly =
         options.permission === 'read_only' || options.permissionPreset === 'read_only';
       if (isReadOnly) {
@@ -663,17 +620,7 @@ export class GeminiAdapter implements CliAdapter {
 
     const useAgy = isAgyBinary(bin);
     let attempt = await this.runAttempt(bin, useAgy, options, options.resumeSessionId);
-    let combinedErr = `${attempt.resultError}\n${attempt.stderrLines.join('\n')}`;
-
-    if (
-      useAgy &&
-      !options.abortSignal?.aborted &&
-      !attempt.accumulated &&
-      /effort is not supported/i.test(combinedErr)
-    ) {
-      attempt = await this.runAttempt(bin, useAgy, options, options.resumeSessionId, true);
-      combinedErr = `${attempt.resultError}\n${attempt.stderrLines.join('\n')}`;
-    }
+    const combinedErr = `${attempt.resultError}\n${attempt.stderrLines.join('\n')}`;
 
     if (
       options.resumeSessionId &&
