@@ -2683,7 +2683,7 @@ export function createDaemonRuntime(options: {
     const allowedTools = scope
       ? scope.published
         ? publishedReadTools
-        : scope.permission === 'read_only'
+        : scope.permission === 'read_only' && !scope.allowOrchestration
           ? readTools
           : undefined
       : undefined;
@@ -2696,7 +2696,18 @@ export function createDaemonRuntime(options: {
         if(value!==undefined && value!==scope.projectId) return forbidden();
       for(const value of [req.query.sessionId,req.headers['x-cove-session-id'],args.sessionId,args.parentSessionId])
         if(value!==undefined && value!==scope.sessionId) return forbidden();
-      if(args.goalId && args.goalId!==scope.goalId || args.linkedGoalId && args.linkedGoalId!==scope.goalId) return forbidden();
+      if (scope.goalId) {
+        if ((args.goalId && args.goalId !== scope.goalId) || (args.linkedGoalId && args.linkedGoalId !== scope.goalId)) {
+          return forbidden();
+        }
+      } else {
+        for (const gid of [args.goalId, args.linkedGoalId]) {
+          if (gid) {
+            const gRow = store.row('SELECT project_id FROM goals WHERE id=?', gid);
+            if (gRow?.project_id && gRow.project_id !== scope.projectId) return forbidden();
+          }
+        }
+      }
       if(req.body?.method==='tools/call' && allowedTools && !allowedTools.has(tool)) return forbidden();
       if(args.artifactId && !store.row('SELECT 1 FROM tool_artifacts a JOIN task_runs r ON a.run_id=r.id WHERE a.id=? AND r.session_id=?',
         String(args.artifactId).replace(/^#/,''),scope.sessionId)) return forbidden();

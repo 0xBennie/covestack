@@ -23,6 +23,7 @@ export interface WorkerTaskSpec {
   effort?: string;
   permission: RolePermission;
   permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
+  allowMcpOrchestration?: boolean;
   cwd: string;
   prompt: string;
   systemPrompt?: string;

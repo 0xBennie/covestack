@@ -38,6 +38,7 @@ export interface AdapterRunOptions {
   effort?: string;
   permission: RolePermission;
   permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
+  allowMcpOrchestration?: boolean;
   resumeSessionId?: string | null;
   mcpConfigPath?: string | null;
   mcpHttpUrl?: string | null;

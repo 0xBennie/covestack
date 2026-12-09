@@ -5,6 +5,7 @@ export interface RunScope {
   sessionId:string;
   goalId?:string|null;
   permission:RolePermission;
+  allowOrchestration?:boolean;
   memberId?:string|null;
   published?:boolean;
   spawnDepth?:number;

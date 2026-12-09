@@ -476,7 +476,11 @@ export class GeminiAdapter implements CliAdapter {
         args.push('--conversation', resumeSessionId);
       }
 
-      if (options.mcpHttpUrl && !isReadOnly && process.env.COVE_SKIP_GLOBAL_AGY_MCP !== '1') {
+      if (
+        options.mcpHttpUrl &&
+        (!isReadOnly || options.allowMcpOrchestration) &&
+        process.env.COVE_SKIP_GLOBAL_AGY_MCP !== '1'
+      ) {
         await this.ensureAgyHttpMcp(bin, options.mcpHttpUrl, options.engine.envVars);
       }
 

@@ -363,6 +363,7 @@ describe('Phase 5: Direct API Coding Engine (Anthropic & OpenAI-Compatible)', ()
     const chatRes = await apiCall(`/api/sessions/${primarySess.id}/chat`, ownerKey, {
       content: 'Bump version in app.ts from 1 to 2',
       roleId: 'role-pmo',
+      permissionPreset: 'skip_confirm',
     });
     expect(chatRes.status, JSON.stringify(chatRes.json)).toBe(200);
     expect(chatRes.json.assistantMessages[0].content).toContain(

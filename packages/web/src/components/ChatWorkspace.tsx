@@ -220,6 +220,8 @@ export const ChatWorkspace: React.FC = () => {
     goals,
     decisions,
     worktrees,
+    activeRuns,
+    goalActivityByGoalId,
     loops,
     messagesBySession,
     streamingBySession,
@@ -308,6 +310,9 @@ export const ChatWorkspace: React.FC = () => {
   const [skillQuery, setSkillQuery] = useState<string | null>(null);
   const [skillIndex, setSkillIndex] = useState(0);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [routingPopoverOpen, setRoutingPopoverOpen] = useState(false);
+  const [savingRoutingRole, setSavingRoutingRole] = useState<string>('');
+  const [acceptingGoalId, setAcceptingGoalId] = useState<string>('');
   const [handoffBusy, setHandoffBusy] = useState(false);
   const [mergingWt, setMergingWt] = useState(false);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
@@ -668,6 +673,138 @@ export const ChatWorkspace: React.FC = () => {
     () => decisions.filter((d) => d.status === 'pending'),
     [decisions]
   );
+
+  const primaryBranchMonitors = useMemo(() => {
+    if (!isPmoConsole || draftTask || isMember) return [];
+    const activeWts = worktrees.filter(
+      (w) => w.projectId === activeProjectId && w.status === 'active'
+    );
+    const candidateGoals = goals.filter((g) => {
+      if (g.projectId !== activeProjectId || g.status === 'done') return false;
+      const hasLiveRun = activeRuns.some(
+        (r) =>
+          r.goalId === g.id &&
+          (r.status === 'running' || r.status === 'queued' || r.status === 'stalled')
+      );
+      const hasActiveWt = activeWts.some((w) => w.goalId === g.id || w.id === g.worktreeId);
+      return (
+        hasLiveRun ||
+        hasActiveWt ||
+        g.status === 'developing' ||
+        g.status === 'testing' ||
+        g.status === 'awaiting_acceptance'
+      );
+    });
+
+    return candidateGoals.slice(0, 5).map((g) => {
+      const liveRun = activeRuns.find(
+        (r) =>
+          r.goalId === g.id &&
+          (r.status === 'running' || r.status === 'queued' || r.status === 'stalled')
+      );
+      const wt =
+        activeWts.find((w) => w.id === g.worktreeId) ||
+        activeWts.find((w) => w.goalId === g.id);
+      const activity = goalActivityByGoalId[g.id];
+      const specRoleId = liveRun?.roleId || g.assignedRoleId || 'role-backend';
+      const specRole = roleMap.get(specRoleId);
+      const runEngId = liveRun?.engineId || specRole?.primaryEngineId || '';
+      const runEng = engineMap.get(runEngId);
+      const runModel = liveRun?.model || specRole?.primaryModel || '';
+      const shortEngLabel = runEng
+        ? runEng.name
+            .replace(/\s*\/\s*Gemini CLI/i, '')
+            .replace(/\s*CLI.*$/i, '')
+            .trim()
+        : runEngId;
+      const stepHint = liveRun
+        ? liveRun.status === 'stalled'
+          ? '响应停滞'
+          : activity?.label
+            ? humanizeTraceLabel(activity.label, activity.previewText)
+            : '分支执行中'
+        : g.status === 'awaiting_acceptance' || wt
+          ? '已完成待验收'
+          : '待推进';
+
+      return {
+        goal: g,
+        liveRun,
+        worktree: wt,
+        roleId: specRoleId,
+        roleName: specRole?.name || '专才',
+        engineBadge: [shortEngLabel, runModel].filter(Boolean).join(' · '),
+        stepHint,
+        isReadyToAccept: !liveRun && (Boolean(wt) || g.status === 'awaiting_acceptance'),
+      };
+    });
+  }, [
+    isPmoConsole,
+    draftTask,
+    isMember,
+    worktrees,
+    activeProjectId,
+    goals,
+    activeRuns,
+    goalActivityByGoalId,
+    roleMap,
+    engineMap,
+  ]);
+
+  const handleQuickAcceptBranch = async (goalId: string, worktreeId?: string) => {
+    if (acceptingGoalId) return;
+    setAcceptingGoalId(goalId);
+    try {
+      if (worktreeId) {
+        await mergeWorktreeLocal(worktreeId, { autoStash: true });
+      }
+      await api.updateGoal(goalId, { status: 'done' });
+      await refreshBoard();
+      if (!worktreeId) {
+        showToast('已确认验收结单');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '验收合流失败');
+    } finally {
+      setAcceptingGoalId('');
+    }
+  };
+
+  const handleApplyStageRoute = async (
+    targetRoleIds: string[],
+    engineId: string,
+    model: string,
+    effort: string,
+    alsoSyncPrimarySession = false
+  ) => {
+    const key = targetRoleIds.join(',');
+    setSavingRoutingRole(key);
+    try {
+      await Promise.all(
+        targetRoleIds.map((rid) =>
+          api.updateRole(rid, {
+            primaryEngineId: engineId,
+            primaryModel: model,
+            ...(effort ? { primaryEffort: effort } : {}),
+          })
+        )
+      );
+      if (alsoSyncPrimarySession) {
+        updateSessionModelPref({
+          engineId,
+          model,
+          ...(effort ? { effort } : {}),
+        });
+      }
+      await refreshRoles();
+      const engName = engineMap.get(engineId)?.name.replace(/\s*CLI.*$/i, '').trim() || engineId;
+      showToast(`已更新分工路由 → ${engName} · ${model}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '更新分工路由失败');
+    } finally {
+      setSavingRoutingRole('');
+    }
+  };
 
   // Determine member submission block reason (quota / empty grant)
   const memberSubmitBlockedReason = useMemo(() => {
@@ -1938,6 +2075,104 @@ export const ChatWorkspace: React.FC = () => {
         </div>
       )}
 
+      {/* Primary Workbench Inline Active Branches & 1-Click Acceptance Strip */}
+      {primaryBranchMonitors.length > 0 && (
+        <div className="relative z-10 mb-2">
+          <div className="cw-glass overflow-hidden rounded-2xl border border-[var(--cw-border)] px-3 py-2 text-xs">
+            <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--cw-text-faint)]">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--cw-text-muted)]">
+                <GitBranch className="h-3 w-3 text-emerald-500" />
+                <span>独立分支进度与验收（{primaryBranchMonitors.length}）</span>
+              </span>
+              <span>主目录保持只读干净 · 分支完成后一键合入</span>
+            </div>
+            <div className="max-h-32 space-y-1 overflow-y-auto">
+              {primaryBranchMonitors.map((item) => {
+                const vis = resolveRoleVisual(item.roleId, roles);
+                const isAccepting = acceptingGoalId === item.goal.id;
+                return (
+                  <div
+                    key={item.goal.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--cw-card-soft)]/70 px-2.5 py-1.5"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      {item.liveRun ? (
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            item.liveRun.status === 'stalled'
+                              ? 'bg-amber-500'
+                              : 'cw-thinking-dot bg-sky-500'
+                          }`}
+                        />
+                      ) : (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                      )}
+                      <MascotAvatar
+                        avatarKey={vis.avatarKey}
+                        accentColor={vis.accentColor}
+                        size={16}
+                        working={Boolean(item.liveRun)}
+                      />
+                      <span className="max-w-[200px] truncate font-medium text-[var(--cw-text)]">
+                        {item.goal.title}
+                      </span>
+                      {item.engineBadge && (
+                        <span className="hidden truncate rounded-md bg-[var(--cw-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--cw-text-faint)] sm:inline-block">
+                          {item.engineBadge}
+                        </span>
+                      )}
+                      <span className="truncate text-[11px] text-[var(--cw-text-muted)]">
+                        · {item.stepHint}
+                      </span>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {item.worktree && (
+                        <button
+                          type="button"
+                          onClick={() => openWorktreeReview(item.worktree!.id, 'diff')}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
+                        >
+                          <GitCompare className="h-3 w-3" />
+                          <span>看 Diff</span>
+                        </button>
+                      )}
+                      {item.isReadyToAccept && (
+                        <button
+                          type="button"
+                          disabled={Boolean(acceptingGoalId)}
+                          onClick={() =>
+                            void handleQuickAcceptBranch(item.goal.id, item.worktree?.id)
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--cw-text)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-40"
+                        >
+                          <GitMerge className="h-3 w-3" />
+                          <span>
+                            {isAccepting
+                              ? '合入中…'
+                              : item.worktree
+                                ? '验收合入'
+                                : '确认结单'}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void openTaskCabin(item.goal.id)}
+                        title="打开该独立分支任务标签页"
+                        className="rounded-lg px-1.5 py-0.5 text-[11px] text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface)] hover:text-[var(--cw-text)]"
+                      >
+                        详情 →
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Above-Composer Lightweight Worktree / Stale Pill */}
       {!draftTask && (activeTaskWorktree || hasStaleStages) && (
         <div className="relative z-10 mb-2.5 flex justify-center">
@@ -3180,15 +3415,30 @@ export const ChatWorkspace: React.FC = () => {
               )}
 
             {isPmoConsole && !isReadOnlyShift && (
-              <button
-                type="button"
-                onClick={() => void rotatePrimaryPmo()}
-                title="PMO 换班"
-                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
-              >
-                <RotateCw className="h-3.5 w-3.5" />
-                <span>换班</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setRoutingPopoverOpen((v) => !v)}
+                  title="快速配置「架构主控 → 分支写码 → 红队验收」多模型分工路由"
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] transition ${
+                    routingPopoverOpen
+                      ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)]'
+                      : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <span>分工路由</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void rotatePrimaryPmo()}
+                  title="PMO 换班"
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+                >
+                  <RotateCw className="h-3.5 w-3.5" />
+                  <span>换班</span>
+                </button>
+              </>
             )}
 
             {!isMember && isReadOnlyShift && (
@@ -3236,6 +3486,119 @@ export const ChatWorkspace: React.FC = () => {
             >
               {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
             </button>
+
+            {routingPopoverOpen && isPmoConsole && !isMember && (
+              <div className="cw-popover absolute top-full right-0 z-40 mt-2 w-[380px] rounded-2xl p-3.5 text-xs shadow-xl">
+                <div className="mb-2.5 flex items-center justify-between">
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-[var(--cw-text)]">
+                      多模型强项分工路由
+                    </div>
+                    <div className="text-[11px] text-[var(--cw-text-faint)]">
+                      按环节绑定不同订阅或 API，100% 忠实执行不抢跑降级
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRoutingPopoverOpen(false)}
+                    className="rounded-full p-1 text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {[
+                    {
+                      key: 'arch',
+                      title: '1. 架构规划与主台验收',
+                      sub: '项目经理（只读统筹 + 合流把关）',
+                      roleIds: ['role-pmo'],
+                      primaryRole: roleMap.get('role-pmo'),
+                      syncSession: true,
+                    },
+                    {
+                      key: 'code',
+                      title: '2. 分支编码与自动化单测',
+                      sub: '后端大师 + 测试工程师（独立 Worktree）',
+                      roleIds: ['role-backend', 'role-tester'],
+                      primaryRole: roleMap.get('role-backend'),
+                      syncSession: false,
+                    },
+                    {
+                      key: 'ui',
+                      title: '3. 前端视觉与交互实现',
+                      sub: '前端设计师（独立 Worktree）',
+                      roleIds: ['role-frontend'],
+                      primaryRole: roleMap.get('role-frontend'),
+                      syncSession: false,
+                    },
+                    {
+                      key: 'review',
+                      title: '4. 独立盲审与事实核查',
+                      sub: '审查官 + 核查员（隔离上下文）',
+                      roleIds: ['role-reviewer', 'role-checker'],
+                      primaryRole: roleMap.get('role-reviewer'),
+                      syncSession: false,
+                    },
+                  ].map((stage) => {
+                    const r = stage.primaryRole;
+                    const curEngId = stage.syncSession
+                      ? resolvedModelSelection.engineId
+                      : r?.primaryEngineId || 'codex';
+                    const curModel = stage.syncSession
+                      ? resolvedModelSelection.model
+                      : r?.primaryModel || 'default';
+                    const curEffort = stage.syncSession
+                      ? resolvedModelSelection.effort
+                      : r?.primaryEffort || 'medium';
+                    const busy = savingRoutingRole === stage.roleIds.join(',');
+
+                    return (
+                      <div
+                        key={stage.key}
+                        className="flex items-center justify-between gap-2 rounded-xl bg-[var(--cw-card-soft)]/75 px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-[var(--cw-text)]">{stage.title}</div>
+                          <div className="truncate text-[10.5px] text-[var(--cw-text-faint)]">
+                            {stage.sub}
+                          </div>
+                        </div>
+                        <div className="shrink-0">
+                          <ModelCascadePicker
+                            engines={engines}
+                            quotas={quotas}
+                            currentEngineId={curEngId}
+                            currentModel={curModel}
+                            currentEffort={curEffort}
+                            disabled={busy}
+                            onSelectModel={(engId, mod, eff) => {
+                              void handleApplyStageRoute(
+                                stage.roleIds,
+                                engId,
+                                mod,
+                                eff ?? curEffort,
+                                stage.syncSession
+                              );
+                            }}
+                            onChangeEffort={(eff) => {
+                              void handleApplyStageRoute(
+                                stage.roleIds,
+                                curEngId,
+                                curModel,
+                                eff,
+                                stage.syncSession
+                              );
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {moreMenuOpen && activeGoal && !isMember && (
               <div className="cw-popover absolute top-full right-0 z-30 mt-2 w-40 rounded-2xl p-1.5 text-[11.5px]">

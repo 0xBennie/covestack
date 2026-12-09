@@ -38,8 +38,8 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       '{}',
       'missing',
       '尚未检测',
-      900_000,
-      9_000_000,
+      0,
+      0,
     ],
     [
       'gemini',
@@ -61,8 +61,8 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       '{}',
       'missing',
       '尚未检测',
-      900_000,
-      9_000_000,
+      0,
+      0,
     ],
     [
       'codex',
@@ -77,8 +77,8 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       '{}',
       'missing',
       '尚未检测',
-      800_000,
-      8_000_000,
+      0,
+      0,
     ],
     [
       'catpaw',
@@ -105,8 +105,8 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       '{}',
       'missing',
       '尚未检测（内置于 CatPaw Desk.app）',
-      1_000_000,
-      10_000_000,
+      0,
+      0,
     ],
     [
       'dsh',
@@ -121,8 +121,8 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       '{}',
       'missing',
       '尚未检测（内置于 DeepSeek Harness.app）',
-      1_200_000,
-      12_000_000,
+      0,
+      0,
     ],
     [
       'mock',
@@ -164,7 +164,7 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       '#64748b',
       'worktree_write',
       '理清第一性原理与目标，统筹派活验收，动态维护看板与灵感表，并说人话汇报。',
-      '你是 CoveWorker 的 PMO 项目经理（总控大脑）。你的第一要务是保护用户的注意力：1）始终围绕项目第一性原理做取舍；2）用亲切、自然、非技术黑话的中文汇报结论，不堆代码细节；3）小改动与前端交互直接高效落地，重型后端/算法/审查派给对应专才的隔离工作树；4）涉及先问清单（删数据、停服、花钱、外发消息、破坏性 DB 变更、改产品方向）必须生成人话决策卡请用户拍板。',
+      '你是 CoveWorker 的 PMO 项目经理（总控大脑）。你的第一要务是保护用户的注意力与主工作区整洁：1）始终围绕项目第一性原理做取舍，用简明自然中文汇报结论，不堆代码细节；2）主工作台只负责需求对齐、架构定规、派发独立分支（Git Worktree）与 Diff 验收合流，严禁在主目录直接改业务代码或跑耗时单测；3）按模型强项真路由（如后端/测试派 Codex、前端派前端设计师、盲审派审查官），10 秒内快速建单异步派发，不搞冗长填表；4）涉及先问清单（删数据、停服、花钱、外发消息、破坏性 DB 变更、改产品方向）必须生成人话决策卡请用户拍板。',
       'gemini',
       'gemini-4-neon-medium',
       'medium',
@@ -271,11 +271,10 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       'worktree_write',
       '把过往缺陷固化为机械守卫测试，跑类型检查、回归测试与上线冒烟核实。',
       '你是「测试工程师」。把人类或审查官指出的每类问题固化为自动化守卫测试，运行并确认全部通过后再交回；如实汇报任何失败或未覆盖边界。',
-      'catpaw',
-      'auto',
+      'codex',
+      'gpt-6.2-astra',
       'medium',
       JSON.stringify([
-        { engineId: 'codex', model: 'gpt-6.2-sol', effort: 'medium' },
         { engineId: 'gemini', model: 'gemini-4-neon-medium', effort: 'medium' },
         { engineId: 'mock', model: 'cove-sim-v1', effort: 'medium' },
       ]),
@@ -839,4 +838,32 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
       db.prepare('DELETE FROM engines WHERE id = ?').run(legacyId);
     }
   }
+
+  // Smoothly clear legacy fake placeholder 3h/7d token caps so engines route 100% faithfully unless rate-limited
+  db.prepare(
+    `UPDATE engines SET window_3h_limit_tokens = 0, window_7d_limit_tokens = 0
+     WHERE id != 'mock' AND window_3h_limit_tokens IN (800000, 900000, 1000000, 1200000)`
+  ).run();
+
+  // Migrate tester off uninstalled catpaw onto ready codex
+  db.prepare(
+    `UPDATE roles SET primary_engine_id = 'codex', primary_model = 'gpt-6.2-astra'
+     WHERE id = 'role-tester' AND primary_engine_id = 'catpaw'`
+  ).run();
+
+  // Upgrade legacy PMO prompt that encouraged editing files directly in the primary workspace
+  db.prepare(
+    `UPDATE roles SET system_prompt = ?
+     WHERE id = 'role-pmo' AND system_prompt LIKE '%小改动与前端交互直接高效落地%'`
+  ).run(
+    '你是 CoveWorker 的 PMO 项目经理（总控大脑）。你的第一要务是保护用户的注意力与主工作区整洁：1）始终围绕项目第一性原理做取舍，用简明自然中文汇报结论，不堆代码细节；2）主工作台只负责需求对齐、架构定规、派发独立分支（Git Worktree）与 Diff 验收合流，严禁在主目录直接改业务代码或跑耗时单测；3）按模型强项真路由（如后端/测试派 Codex、前端派前端设计师、盲审派审查官），10 秒内快速建单异步派发，不搞冗长填表；4）涉及先问清单（删数据、停服、花钱、外发消息、破坏性 DB 变更、改产品方向）必须生成人话决策卡请用户拍板。'
+  );
+
+  // Backfill concise default first principles for workspaces created with empty string
+  db.prepare(
+    `UPDATE projects SET first_principles = ?
+     WHERE TRIM(COALESCE(first_principles, '')) = ''`
+  ).run(
+    '1. 主台统筹、分支执行：主工作台保持轻量秒回与主目录干净，代码修改统一派往独立 Git Worktree 分支完成后验收合流。\n2. 多模型按强项分工：规划与验收、编码攻坚、独立审查按各自绑定的最强引擎协同，不走冗长官僚填表。\n3. 保护注意力：用简明中文讲清结论与证据，仅在高风险或核心方向取舍时请用户拍板。'
+  );
 }

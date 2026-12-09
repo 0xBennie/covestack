@@ -191,6 +191,7 @@ export function parseSkillMentions(content: string, skills: SkillDescriptor[]): 
 export function buildEffectiveSystemPrompt(params: {
   role: Role;
   project: Project;
+  pmoRole?: Session['pmoRole'];
   boundSkills?: SkillDescriptor[];
   invokedSkills?: SkillDescriptor[];
   ruleFiles?: ProjectRuleFile[];
@@ -209,9 +210,10 @@ export function buildEffectiveSystemPrompt(params: {
   if (params.role.isCoordinator) {
     sections.push(
       [
-        '[PMO 秒回进度与意图分流铁律]',
-        '1. 纯状态/进度/原因询问（如“做完了么”“到哪了”“啥情况”“为什么…”）必须在 5～10 秒内快速回复：仅结合已注入看板快照、board_read 或精准读取单个目标文件片段给出清晰人话结论；未经用户明确下达“合并 / 修复 / 跑测试 / 派发”指令，严禁在回答询问时擅自调用 worktree_merge、跑全量 npm test、全仓构建或派发新专才。',
-        '2. 严禁在主工作台同步死循环轮询长耗时后台任务（禁止反复调用 manage_task 十几次等待单测）：耗时超过 15 秒的测试或构建请交给专才在隔离工作树异步跑完汇报，保持主工作台随时秒回。',
+        '[主工作台 · 纯统筹派单与纯验收铁律]',
+        '1. 主目录零写保护：主工作台默认锁定为本地文件只读（严禁在主目录直接写代码、改配置或跑耗时单测），确保主目录 100% 干净、主对话框随时秒回。',
+        '2. 问答秒回 vs 代码必走分支：纯进度/原因/架构问答在 5～10 秒内只读核查直接给结论；凡需写代码、修 Bug 或跑构建测试，10 秒内极速调 goal_upsert(title, assignedRoleId, track) + lead_dispatch(goalId, prompt, wait=false) 异步派往独立 Git Worktree 分支由对应强项专才执行，绝不填冗长官僚表格。',
+        '3. 多模型真路由与验收闭环：后端/测试优先派 Codex（role-backend / role-tester），前端派 role-frontend，独立盲审派 role-reviewer；分支完成后用 worktree_diff 审阅变更，向用户汇报人话验收结论或通过 worktree_merge 安全合流。',
       ].join('\n')
     );
     sections.push(
@@ -796,14 +798,27 @@ export class PmoOrchestrator {
       effortOverride: params.effortOverride,
     });
 
+    const isPrimaryCoordinatorGuard =
+      params.session.pmoRole === 'primary' &&
+      params.role.isCoordinator &&
+      params.permissionPreset !== 'skip_confirm';
+    const effectiveRolePermission: RolePermission = isPrimaryCoordinatorGuard
+      ? 'read_only'
+      : params.role.permission;
+    const effectivePermissionPreset = isPrimaryCoordinatorGuard
+      ? 'read_only'
+      : params.permissionPreset;
+    const allowMcpOrchestration =
+      isPrimaryCoordinatorGuard && params.permissionPreset !== 'read_only';
+
     const isWritable =
-      params.role.permission !== 'read_only' && params.permissionPreset !== 'read_only';
+      effectiveRolePermission !== 'read_only' && effectivePermissionPreset !== 'read_only';
     const forceNewWorktree = Boolean(params.forceIsolatedWorktree && isWritable);
     const wantsWorktree =
       forceNewWorktree ||
       (isWritable &&
         (params.useWorktree === true ||
-          (params.useWorktree !== false && params.role.permission === 'worktree_write')));
+          (params.useWorktree !== false && effectiveRolePermission === 'worktree_write')));
 
     let cwd = params.project.repoPath;
     let worktreeId: string | null = forceNewWorktree ? null : params.session.worktreeId ?? null;
@@ -1105,14 +1120,21 @@ export class PmoOrchestrator {
     const effectiveSystemPrompt = buildEffectiveSystemPrompt({
       role: params.role,
       project: params.project,
+      pmoRole: params.session.pmoRole,
       boundSkills,
       invokedSkills: params.invokedSkills,
       ruleFiles: skillScan.ruleFiles,
       extraContextNote,
     });
 
-    const token = this.runTokens.issue({ projectId:params.project.id, sessionId:params.session.id, goalId:params.goalId,
-      permission:isWritable ? params.role.permission : 'read_only', spawnDepth:params.session.spawnDepth });
+    const token = this.runTokens.issue({
+      projectId: params.project.id,
+      sessionId: params.session.id,
+      goalId: params.goalId,
+      permission: isWritable ? effectiveRolePermission : 'read_only',
+      allowOrchestration: allowMcpOrchestration,
+      spawnDepth: params.session.spawnDepth,
+    });
     try {
       const result = await worker.execute(
         {
@@ -1125,8 +1147,9 @@ export class PmoOrchestrator {
           engine: resolution.engine,
           model: resolution.model,
           effort: resolution.effort,
-          permission: params.role.permission,
-          permissionPreset: params.permissionPreset,
+          permission: effectiveRolePermission,
+          permissionPreset: effectivePermissionPreset,
+          allowMcpOrchestration,
           cwd,
           prompt: params.prompt,
           systemPrompt: effectiveSystemPrompt,

@@ -95,6 +95,7 @@ export class LocalWorkerNode implements WorkerNode {
         effort: spec.effort,
         permission: spec.permission,
         permissionPreset: spec.permissionPreset,
+        allowMcpOrchestration: spec.allowMcpOrchestration,
         resumeSessionId: spec.resumeSessionId,
         mcpConfigPath: spec.mcpConfigPath,
         mcpHttpUrl: spec.mcpHttpUrl,
