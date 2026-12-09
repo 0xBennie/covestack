@@ -1676,6 +1676,58 @@ export const ChatWorkspace: React.FC = () => {
       );
     }
 
+    if (msg.metadata?.kind === 'child_delegation') {
+      const childSessionId =
+        typeof msg.metadata?.childSessionId === 'string' ? msg.metadata.childSessionId : '';
+      const roleId = typeof msg.metadata?.roleId === 'string' ? msg.metadata.roleId : '';
+      const roleName =
+        (typeof msg.metadata?.roleName === 'string' && msg.metadata.roleName) ||
+        (roleId ? roleMap.get(roleId)?.name : '') ||
+        '子专才';
+      const childSession = childSessionId ? sessions.find((s) => s.id === childSessionId) : undefined;
+      const isChildRunning =
+        childSession?.status === 'running' ||
+        Boolean(childSessionId && streamingBySession[childSessionId]);
+      const childVis = resolveRoleVisual(roleId || childSession?.roleId, roles);
+
+      return (
+        <div key={msg.id} className="flex justify-center">
+          <div className="cw-glass flex w-full max-w-2xl items-center justify-between gap-3 rounded-2xl px-4 py-2.5 text-xs transition hover:border-[var(--cw-border-strong)]">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <MascotAvatar
+                avatarKey={childVis.avatarKey}
+                accentColor={childVis.accentColor}
+                size={20}
+                working={isChildRunning}
+              />
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <span className="font-semibold text-[var(--cw-text)]">@{roleName}</span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                    isChildRunning
+                      ? 'bg-sky-500/12 text-sky-600 dark:text-sky-400'
+                      : 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  {isChildRunning ? '正在下一层级执行与回复…' : '已在下一层级完成回复'}
+                </span>
+              </div>
+            </div>
+            {childSessionId && (
+              <button
+                type="button"
+                onClick={() => void selectSession(childSessionId)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--cw-text)] px-3 py-1 text-[11px] font-medium text-[var(--cw-bg)] transition hover:opacity-90"
+              >
+                <span>进入子会话查看</span>
+                <ArrowRight className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+
     if (msg.metadata?.kind === 'auto_resume_notice') {
       return (
         <div key={msg.id} className="flex justify-center">
@@ -3689,10 +3741,12 @@ export const ChatWorkspace: React.FC = () => {
           <div className="inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-full bg-[var(--cw-card-soft)] p-1 text-xs">
             {siblingBranchSessions.map((br, idx) => {
               const bVis = resolveRoleVisual(br.roleId, roles);
-              const bLabel =
+              const rawRoleLabel =
                 br.displayAgentName ||
                 roleMap.get(br.roleId)?.name ||
-                (br.pmoRole === 'task_overview' ? '总览' : `分支 ${idx + 1}`);
+                (br.pmoRole === 'task_overview' ? '主会话' : `子会话 ${idx + 1}`);
+              const bLabel =
+                br.pmoRole === 'task_overview' ? `主层级 · ${rawRoleLabel}` : `↳ ${rawRoleLabel}`;
               const isSelected = br.id === activeSessionId;
               return (
                 <button

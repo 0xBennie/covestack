@@ -2000,9 +2000,22 @@ export const useCoveStore = create<CoveState>((set, get) => ({
                   );
                   const shouldClearStream =
                     created?.senderType === 'role' ||
+                    msgKind === 'child_delegation' ||
                     msgKind === 'subagent_error' ||
                     msgKind === 'chat_error' ||
                     msgKind === 'empty_reply_notice';
+                  const delegatedChildSid =
+                    msgKind === 'child_delegation' &&
+                    typeof (created?.metadata as Record<string, unknown> | null)?.childSessionId === 'string'
+                      ? String((created?.metadata as Record<string, unknown>).childSessionId)
+                      : '';
+                  if (delegatedChildSid) {
+                    void api.getMessages(delegatedChildSid).then((childMsgs) => {
+                      set((s) => ({
+                        messagesBySession: { ...s.messagesBySession, [delegatedChildSid]: childMsgs },
+                      }));
+                    }).catch(() => undefined);
+                  }
                   set((s) => ({
                     messagesBySession: { ...s.messagesBySession, [sessionId]: msgs },
                     ...(shouldClearStream

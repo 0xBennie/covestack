@@ -13,6 +13,7 @@ import { createDaemonRuntime } from '../src/api/server.js';
 import { createDatabase } from '../src/db/database.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { ContextManager } from '../src/orchestrator/context.js';
+import { parseRoleMentions } from '../src/orchestrator/pmo.js';
 import { LocalWorkerNode } from '../src/workers/local-worker.js';
 import { createWorktree } from '../src/workers/worktree.js';
 
@@ -435,6 +436,106 @@ describe('unified workbench architecture (local asset bridge, dual-lane pool, wo
         .prepare('SELECT assigned_role_id FROM goals WHERE id = ?')
         .get(goalId) as { assigned_role_id: string };
       expect(updatedGoal.assigned_role_id).toBe('role-frontend');
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('resolves spaced multi-word @Genie names accurately and routes @Specialist replies exclusively into the child level', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wave2-hierarchy-'));
+    disposable.push(dataDir);
+    const runtime = createDaemonRuntime({
+      defaultRepoPath: dataDir,
+      seedDemoData: false,
+      skipInitialHealthCheck: true,
+      disableAutoResume: true,
+      disableAutoUpdateCheck: true,
+      paths: {
+        port: 0,
+        dataDir,
+        dbPath: ':memory:',
+        worktreeRoot: path.join(dataDir, 'trees'),
+        snapshotRoot: path.join(dataDir, 'snapshots'),
+        mcpConfigRoot: path.join(dataDir, 'mcp'),
+        stallThresholdMs: 90000,
+        heartbeatIntervalMs: 30000,
+      },
+    });
+    try {
+      runtime.db.prepare("UPDATE roles SET primary_engine_id = 'mock'").run();
+      runtime.db
+        .prepare(
+          `INSERT INTO roles (
+            id, slug, name, title, avatar_key, accent_color, permission,
+            description, system_prompt, primary_engine_id, primary_model, primary_effort,
+            fallback_chain, is_coordinator, sort_order
+          ) VALUES
+            ('role-producer', 'launch-video-producer', 'Launch Video 制片老师', 'Producer', 'idea', '#f59e0b', 'worktree_write', '', 'producer', 'mock', 'cove-sim-v1', 'medium', '[]', 0, 20),
+            ('role-analyst', 'launch-video-analyst', 'Launch 拆片官', 'Analyst', 'backend', '#6366f1', 'full_write', '', 'analyst', 'mock', 'cove-sim-v1', 'medium', '[]', 0, 21)`
+        )
+        .run();
+
+      const allRoles = runtime.pmo.listRoles();
+      const mentioned = parseRoleMentions(
+        '你把这些没拆解的视频 全部都给我安排 @Launch 拆片官 给我拆解了',
+        allRoles
+      );
+      expect(mentioned.map((r) => r.id)).toEqual(['role-analyst']);
+
+      const goalId = 'goal-parent-video';
+      runtime.db
+        .prepare(
+          `INSERT INTO goals(id, project_id, title, status, assigned_role_id, created_at, updated_at)
+           VALUES (?, 'proj-coveworker', 'Coinbase Launch', 'developing', 'role-reviewer', 0, 0)`
+        )
+        .run(goalId);
+      const parentSess = runtime.pmo.ensureTaskOverviewSession(goalId);
+
+      vi.spyOn(runtime.workerRegistry.pickWorker('mock'), 'execute').mockImplementation(
+        async (job, hooks) => {
+          hooks.onExternalSessionId('thread-' + job.sessionId);
+          return {
+            finalText: `child-only-reply-from-${job.roleId}-in-${job.sessionId}`,
+            handoffSummary: 'done',
+            inputTokens: 8,
+            outputTokens: 4,
+            steps: [],
+            artifactIds: [],
+          };
+        }
+      );
+
+      const parentRes = await runtime.pmo.handleChat(parentSess.id, {
+        content: '你把这些没拆解的视频 全部都给我安排 @Launch 拆片官 给我拆解了',
+      });
+      // Upper level releases immediately without duplicating the child specialist's full reply
+      expect(parentRes.assistantMessages).toHaveLength(0);
+
+      const childRow = runtime.db
+        .prepare(
+          `SELECT id, parent_session_id FROM sessions
+           WHERE goal_id = ? AND role_id = 'role-analyst' AND pmo_role = 'task_genie'`
+        )
+        .get(goalId) as { id: string; parent_session_id: string };
+      expect(childRow).toBeTruthy();
+      expect(childRow.parent_session_id).toBe(parentSess.id);
+
+      await vi.waitFor(() => {
+        const childReplies = runtime.db
+          .prepare(
+            `SELECT content FROM messages WHERE session_id = ? AND sender_type = 'role'`
+          )
+          .all(childRow.id) as Array<{ content: string }>;
+        expect(childReplies).toHaveLength(1);
+        expect(childReplies[0].content).toContain(
+          `child-only-reply-from-role-analyst-in-${childRow.id}`
+        );
+      });
+
+      const parentRoleReplies = runtime.db
+        .prepare(`SELECT id FROM messages WHERE session_id = ? AND sender_type = 'role'`)
+        .all(parentSess.id);
+      expect(parentRoleReplies).toHaveLength(0);
     } finally {
       await runtime.close();
     }

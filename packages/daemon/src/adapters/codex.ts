@@ -420,7 +420,7 @@ export class CodexAdapter implements CliAdapter {
       options.resumeSessionId &&
       attempt.code !== 0 &&
       !attempt.accumulated &&
-      /(not found|no recorded session|session.*invalid|thread.*missing)/i.test(
+      /(not found|no rollout found|thread\/resume failed|no recorded session|session.*invalid|thread.*missing)/i.test(
         attempt.errorLines.join('\n')
       )
     ) {

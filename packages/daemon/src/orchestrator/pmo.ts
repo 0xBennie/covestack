@@ -115,14 +115,66 @@ const LEGACY_ROLE_ALIASES: Array<[string, string]> = [
 ];
 
 export function parseRoleMentions(content: string, roles: Role[]): Role[] {
-  const matches = content.match(/@([^\s@，。！？,.:;!?]+)/g);
-  if (!matches) return [];
+  if (!content.includes('@') || roles.length === 0) return [];
 
-  const found: Role[] = [];
+  const hits: Array<{ pos: number; role: Role }> = [];
   const seen = new Set<string>();
+  const consumedSpans: Array<[number, number]> = [];
 
-  for (const token of matches) {
-    const clean = token.slice(1).toLowerCase();
+  // Pass 1: exact multi-word & slug match longest-first (supports spaced names like "@Launch 拆片官" vs "@Launch Video 制片老师")
+  const rolesLongestFirst = [...roles].sort(
+    (a, b) => Math.max(b.name.length, b.slug.length) - Math.max(a.name.length, a.slug.length)
+  );
+  const lowerContent = content.toLowerCase();
+
+  for (let idx = 0; idx < content.length; idx++) {
+    if (content[idx] !== '@') continue;
+    // Skip email-like ASCII alphanumeric prefix right before '@'
+    if (idx > 0 && /[a-zA-Z0-9._-]/.test(content[idx - 1])) continue;
+    if (consumedSpans.some(([s, e]) => idx >= s && idx < e)) continue;
+
+    const afterAt = lowerContent.slice(idx + 1);
+    let matchedRole: Role | undefined;
+    let matchedLen = 0;
+
+    for (const r of rolesLongestFirst) {
+      const candidates = [r.name.toLowerCase().trim(), r.slug.toLowerCase().trim()].filter(Boolean);
+      for (const cand of candidates) {
+        if (!afterAt.startsWith(cand)) continue;
+        const lastChar = cand[cand.length - 1] || '';
+        const nextChar = afterAt[cand.length] || '';
+        // Prevent partial ASCII token collision (e.g. "@codex" inside "@codex-pro"), while allowing CJK suffix right after name
+        if (/[a-z0-9_-]/i.test(lastChar) && /[a-z0-9_-]/i.test(nextChar)) {
+          continue;
+        }
+        if (cand.length > matchedLen) {
+          matchedRole = r;
+          matchedLen = cand.length;
+        }
+      }
+    }
+
+    if (matchedRole && matchedLen > 0) {
+      consumedSpans.push([idx, idx + 1 + matchedLen]);
+      if (!seen.has(matchedRole.id)) {
+        seen.add(matchedRole.id);
+        hits.push({ pos: idx, role: matchedRole });
+      }
+    }
+  }
+
+  // Pass 2: single-token shorthand & legacy alias fallback on any remaining unconsumed @tokens
+  let masked = content;
+  for (const [s, e] of consumedSpans) {
+    masked = masked.slice(0, s) + ' '.repeat(e - s) + masked.slice(e);
+  }
+
+  const tokenRegex = /@([^\s@，。！？,.:;!?]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRegex.exec(masked)) !== null) {
+    const pos = match.index;
+    if (pos > 0 && /[a-zA-Z0-9._-]/.test(masked[pos - 1])) continue;
+    const clean = match[1].toLowerCase();
     let role =
       roles.find((r) => r.slug.toLowerCase() === clean || r.name.toLowerCase() === clean) ||
       roles.find((r) => clean.startsWith(r.name.toLowerCase()) || clean.startsWith(r.slug.toLowerCase())) ||
@@ -165,10 +217,11 @@ export function parseRoleMentions(content: string, roles: Role[]): Role[] {
 
     if (role && !seen.has(role.id)) {
       seen.add(role.id);
-      found.push(role);
+      hits.push({ pos, role });
     }
   }
-  return found;
+
+  return hits.sort((a, b) => a.pos - b.pos).map((h) => h.role);
 }
 
 export function parseSkillMentions(content: string, skills: SkillDescriptor[]): SkillDescriptor[] {
@@ -2839,7 +2892,7 @@ export class PmoOrchestrator {
     return synced;
   }
 
-  summonTaskGenie(goalId: string, roleId: string): Session {
+  summonTaskGenie(goalId: string, roleId: string, parentSessionId?: string): Session {
     const goalRow = this.db
       .prepare('SELECT * FROM goals WHERE id = ?')
       .get(goalId) as Record<string, unknown> | undefined;
@@ -2849,21 +2902,49 @@ export class PmoOrchestrator {
     const role = this.listRoles().find((r) => r.id === roleId);
     if (!role) throw new Error(`Genie not found: ${roleId}`);
 
+    const overviewRow = this.db
+      .prepare(
+        `SELECT id, spawn_depth FROM sessions WHERE goal_id = ? AND pmo_role = 'task_overview' ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(goalId) as { id: string; spawn_depth: number | null } | undefined;
+    const resolvedParentId = parentSessionId || overviewRow?.id || null;
+    const resolvedDepth = (overviewRow?.spawn_depth ?? 0) + 1;
+
     const existing = this.db
       .prepare(
         `SELECT * FROM sessions WHERE goal_id = ? AND role_id = ? AND pmo_role = 'task_genie' AND archived = 0 LIMIT 1`
       )
       .get(goalId, roleId) as Record<string, unknown> | undefined;
-    if (existing) return mapSessionRow(existing);
+    if (existing) {
+      const mapped = mapSessionRow(existing);
+      if (!mapped.parentSessionId && resolvedParentId) {
+        this.db
+          .prepare('UPDATE sessions SET parent_session_id = ?, spawn_depth = ?, updated_at = ? WHERE id = ?')
+          .run(resolvedParentId, resolvedDepth, Date.now(), mapped.id);
+        return this.getSessionOrThrow(mapped.id);
+      }
+      return mapped;
+    }
 
     const id = `sess-${randomUUID().slice(0, 8)}`;
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO sessions (id, project_id, title, mode, pmo_role, role_id, goal_id, worktree_id, status, archived, created_at, updated_at)
-         VALUES (?, ?, ?, 'pmo_chat', 'task_genie', ?, ?, ?, 'idle', 0, ?, ?)`
+        `INSERT INTO sessions (id, project_id, title, mode, pmo_role, role_id, goal_id, worktree_id, parent_session_id, spawn_depth, status, archived, created_at, updated_at)
+         VALUES (?, ?, ?, 'pmo_chat', 'task_genie', ?, ?, ?, ?, ?, 'idle', 0, ?, ?)`
       )
-      .run(id, goal.projectId, `${goal.title} · ${role.name}`, role.id, goal.id, goal.worktreeId ?? null, now, now);
+      .run(
+        id,
+        goal.projectId,
+        `${goal.title} · ${role.name}`,
+        role.id,
+        goal.id,
+        goal.worktreeId ?? null,
+        resolvedParentId,
+        resolvedDepth,
+        now,
+        now
+      );
 
     const created = this.getSessionOrThrow(id);
     this.broadcast?.({ type: 'session:updated', payload: { session: created } });
@@ -4132,17 +4213,174 @@ export class PmoOrchestrator {
         return { userMessage, assistantMessages, runs };
       }
 
-      // Multi-role orchestration:
-      // 1) Blind-review read-only advisors run in parallel WITHOUT seeing any coordinator draft
+      // Multi-role orchestration & Hierarchical Parent -> Child @Genie Delegation:
       const advisors = externalMentions.filter((r) => r.permission === 'read_only');
       const specialists = externalMentions.filter((r) => r.permission !== 'read_only');
 
+      // Direct hierarchical task delegation (@WritableSpecialist without blind-advisor synthesis):
+      // Sending "@某专才 任务..." in an upper level (Primary Workbench -> Level 2 Branch Task;
+      // Branch Task -> Level 3 Genie Sub-Session) immediately delegates down to the next level,
+      // streams & answers directly inside the child session, and releases the upper level at once.
+      if (advisors.length === 0 && specialists.length > 0) {
+        const parentContextDigest = this.buildCrossEngineSessionHistory(sessionId);
+        for (const specRole of specialists) {
+          let targetGoalId = activeGoalId;
+          let childSess: Session;
+
+          if (targetGoalId) {
+            childSess = this.summonTaskGenie(targetGoalId, specRole.id, session.id);
+            this.db
+              .prepare(
+                `UPDATE goals SET status = 'developing', assigned_role_id = COALESCE(assigned_role_id, ?), updated_at = ? WHERE id = ? AND status = 'not_started'`
+              )
+              .run(specRole.id, Date.now(), targetGoalId);
+            const gRow = this.db
+              .prepare('SELECT * FROM goals WHERE id = ?')
+              .get(targetGoalId) as Record<string, unknown> | undefined;
+            if (gRow) {
+              this.broadcast?.({
+                type: 'board:updated',
+                payload: { projectId: project.id, goal: mapGoalRow(gRow) },
+              });
+            }
+          } else {
+            const strippedTitle =
+              input.content
+                .replace(new RegExp(`@${specRole.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'gi'), '')
+                .replace(new RegExp(`@${specRole.slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'gi'), '')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 44) || `${specRole.name} 专项任务`;
+            targetGoalId = `goal-${randomUUID().slice(0, 8)}`;
+            const nowTs = Date.now();
+            this.db
+              .prepare(
+                `INSERT INTO goals (
+                  id, project_id, title, description, horizon, status, track, acceptance_mode,
+                  assigned_role_id, sort_order, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'near', 'developing', 'side', 'human', ?, 0, ?, ?)`
+              )
+              .run(targetGoalId, project.id, strippedTitle, input.content, specRole.id, nowTs, nowTs);
+            const gRow = this.db
+              .prepare('SELECT * FROM goals WHERE id = ?')
+              .get(targetGoalId) as Record<string, unknown>;
+            this.broadcast?.({
+              type: 'board:updated',
+              payload: { projectId: project.id, goal: mapGoalRow(gRow) },
+            });
+            childSess = this.ensureTaskOverviewSession(targetGoalId);
+            this.db
+              .prepare('UPDATE sessions SET parent_session_id = ?, spawn_depth = 1, updated_at = ? WHERE id = ?')
+              .run(session.id, nowTs, childSess.id);
+            childSess = this.getSessionOrThrow(childSess.id);
+          }
+
+          this.insertMessage({
+            sessionId: childSess.id,
+            senderType: 'user',
+            content: input.content,
+            mentions: [specRole.slug],
+            metadata: input.attachments?.length ? { attachments: input.attachments } : null,
+          });
+
+          this.db
+            .prepare(`UPDATE sessions SET status = 'running', archived = 0, updated_at = ? WHERE id = ?`)
+            .run(Date.now(), childSess.id);
+          childSess = this.getSessionOrThrow(childSess.id);
+          this.broadcast?.({
+            type: 'session:updated',
+            payload: { session: childSess },
+          });
+
+          this.insertMessage({
+            sessionId,
+            senderType: 'system',
+            content: `↳ 已转交下一层级 **@${specRole.name}** 在子会话中处理并回复`,
+            metadata: {
+              kind: 'child_delegation',
+              childSessionId: childSess.id,
+              roleId: specRole.id,
+              roleName: specRole.name,
+              goalId: targetGoalId,
+            },
+          });
+
+          const specPrompt = [
+            `项目：${project.name} (${project.repoPath})`,
+            `第一性原理：\n${project.firstPrinciples}`,
+            parentContextDigest ? `[上一层级（${session.title}）上下文背景摘要]\n${parentContextDigest}` : '',
+            `由上一层级指派给你的明确任务：\n${promptInput.content}`,
+            '请直接在当前子会话中完成执行并给出清晰完整的回复。',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+
+          const targetChild = childSess;
+          const childGoalId = targetGoalId;
+          void (async () => {
+            try {
+              const liveChild = this.getSessionOrThrow(targetChild.id);
+              const res = await this.dispatchRoleTask({
+                session: liveChild,
+                project,
+                role: specRole,
+                prompt: specPrompt,
+                goalId: childGoalId,
+                permissionPreset: input.permissionPreset,
+                resumeSessionId: liveChild.externalSessionId,
+                useWorktree: specRole.permission === 'worktree_write',
+                streamToChat: true,
+                invokedSkills,
+              });
+              if (this.disposed) return;
+              this.saveRoleReplyMessage({
+                sessionId: targetChild.id,
+                roleId: specRole.id,
+                content: res.finalText,
+                collapsedTrace: res.trace,
+                metadata: {
+                  kind: 'specialist_handoff',
+                  parentSessionId: sessionId,
+                  degradedNotice: res.degradedNotice,
+                },
+              });
+            } catch (err) {
+              if (this.disposed) return;
+              const errMsg = err instanceof Error ? err.message : String(err);
+              if (!/aborted|interrupted/i.test(errMsg)) {
+                this.insertMessage({
+                  sessionId: targetChild.id,
+                  senderType: 'system',
+                  content: `⚠️ 本轮执行失败：${errMsg}`,
+                  metadata: { kind: 'chat_error', roleId: specRole.id },
+                });
+              }
+            } finally {
+              if (!this.disposed) {
+                this.db
+                  .prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?`)
+                  .run(Date.now(), targetChild.id);
+                this.broadcast?.({
+                  type: 'session:updated',
+                  payload: { session: this.getSessionOrThrow(targetChild.id) },
+                });
+              }
+            }
+          })();
+        }
+
+        return { userMessage, assistantMessages, runs };
+      }
+
+      // 1) Blind-review read-only advisors run in parallel WITHOUT seeing any coordinator draft
       const handoffNotes: string[] = [];
 
       if (advisors.length > 0) {
         const advisorPromises = advisors.map(async (adv) => {
           const childSess =
-            activeGoalId && !adv.isCoordinator ? this.summonTaskGenie(activeGoalId, adv.id) : null;
+            activeGoalId && !adv.isCoordinator
+              ? this.summonTaskGenie(activeGoalId, adv.id, session.id)
+              : null;
           if (childSess) {
             this.insertMessage({
               sessionId: childSess.id,
@@ -4150,24 +4388,44 @@ export class PmoOrchestrator {
               content: promptInput.content,
               mentions: [adv.slug],
             });
+            this.db
+              .prepare(`UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ?`)
+              .run(Date.now(), childSess.id);
+            this.broadcast?.({
+              type: 'session:updated',
+              payload: { session: this.getSessionOrThrow(childSess.id) },
+            });
           }
           const blindPrompt = buildBlindAdvisorPrompt(project, promptInput.content);
-          const res = await this.dispatchRoleTask({
-            session,
-            project,
-            role: adv,
-            prompt: blindPrompt,
-            goalId: activeGoalId,
-            resumeSessionId: childSess?.externalSessionId,
-            externalSessionTargetId: childSess?.id,
-            useWorktree: false,
-            streamToChat: false,
-            invokedSkills,
-          });
-          runs.push(res.run);
-          if (childSess) {
-            this.saveRoleReplyMessage({
-              sessionId: childSess.id,
+          try {
+            const execSession = childSess ? this.getSessionOrThrow(childSess.id) : session;
+            const res = await this.dispatchRoleTask({
+              session: execSession,
+              project,
+              role: adv,
+              prompt: blindPrompt,
+              goalId: activeGoalId,
+              resumeSessionId: childSess?.externalSessionId,
+              externalSessionTargetId: childSess?.id,
+              useWorktree: false,
+              streamToChat: Boolean(childSess),
+              invokedSkills,
+            });
+            runs.push(res.run);
+            if (childSess) {
+              this.saveRoleReplyMessage({
+                sessionId: childSess.id,
+                roleId: adv.id,
+                content: res.finalText,
+                collapsedTrace: res.trace,
+                metadata: {
+                  kind: 'blind_review_handoff',
+                  degradedNotice: res.degradedNotice,
+                },
+              });
+            }
+            const savedAdv = this.saveRoleReplyMessage({
+              sessionId,
               roleId: adv.id,
               content: res.finalText,
               collapsedTrace: res.trace,
@@ -4176,28 +4434,28 @@ export class PmoOrchestrator {
                 degradedNotice: res.degradedNotice,
               },
             });
+            if (savedAdv) assistantMessages.push(savedAdv);
+            handoffNotes.push(`【${adv.name} 独立意见】\n${res.handoffSummary}`);
+          } finally {
+            if (childSess && !this.disposed) {
+              this.db
+                .prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?`)
+                .run(Date.now(), childSess.id);
+              this.broadcast?.({
+                type: 'session:updated',
+                payload: { session: this.getSessionOrThrow(childSess.id) },
+              });
+            }
           }
-          const savedAdv = this.saveRoleReplyMessage({
-            sessionId,
-            roleId: adv.id,
-            content: res.finalText,
-            collapsedTrace: res.trace,
-            metadata: {
-              kind: 'blind_review_handoff',
-              degradedNotice: res.degradedNotice,
-            },
-          });
-          if (savedAdv) assistantMessages.push(savedAdv);
-          handoffNotes.push(`【${adv.name} 独立意见】\n${res.handoffSummary}`);
         });
         await Promise.all(advisorPromises);
       }
 
-      // 2) Dispatch writable specialists sequentially in isolated Git Worktree
+      // 2) Dispatch writable specialists sequentially in isolated Git Worktree (when paired with advisors)
       for (const specRole of specialists) {
         const childSess =
           activeGoalId && !specRole.isCoordinator
-            ? this.summonTaskGenie(activeGoalId, specRole.id)
+            ? this.summonTaskGenie(activeGoalId, specRole.id, session.id)
             : null;
         if (childSess) {
           this.insertMessage({
@@ -4205,6 +4463,13 @@ export class PmoOrchestrator {
             senderType: 'user',
             content: promptInput.content,
             mentions: [specRole.slug],
+          });
+          this.db
+            .prepare(`UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ?`)
+            .run(Date.now(), childSess.id);
+          this.broadcast?.({
+            type: 'session:updated',
+            payload: { session: this.getSessionOrThrow(childSess.id) },
           });
         }
         if (activeGoalId) {
@@ -4225,23 +4490,36 @@ export class PmoOrchestrator {
           .filter(Boolean)
           .join('\n\n');
 
-        const res = await this.dispatchRoleTask({
-          session,
-          project,
-          role: specRole,
-          prompt: specPrompt,
-          goalId: activeGoalId,
-          permissionPreset: input.permissionPreset,
-          resumeSessionId: childSess?.externalSessionId,
-          externalSessionTargetId: childSess?.id,
-          useWorktree: true,
-          streamToChat: false,
-          invokedSkills,
-        });
-        runs.push(res.run);
-        if (childSess) {
-          this.saveRoleReplyMessage({
-            sessionId: childSess.id,
+        try {
+          const execSession = childSess ? this.getSessionOrThrow(childSess.id) : session;
+          const res = await this.dispatchRoleTask({
+            session: execSession,
+            project,
+            role: specRole,
+            prompt: specPrompt,
+            goalId: activeGoalId,
+            permissionPreset: input.permissionPreset,
+            resumeSessionId: childSess?.externalSessionId,
+            externalSessionTargetId: childSess?.id,
+            useWorktree: true,
+            streamToChat: Boolean(childSess),
+            invokedSkills,
+          });
+          runs.push(res.run);
+          if (childSess) {
+            this.saveRoleReplyMessage({
+              sessionId: childSess.id,
+              roleId: specRole.id,
+              content: res.finalText,
+              collapsedTrace: res.trace,
+              metadata: {
+                kind: 'specialist_handoff',
+                degradedNotice: res.degradedNotice,
+              },
+            });
+          }
+          const savedSpec = this.saveRoleReplyMessage({
+            sessionId,
             roleId: specRole.id,
             content: res.finalText,
             collapsedTrace: res.trace,
@@ -4250,19 +4528,19 @@ export class PmoOrchestrator {
               degradedNotice: res.degradedNotice,
             },
           });
+          if (savedSpec) assistantMessages.push(savedSpec);
+          handoffNotes.push(`【${specRole.name} 隔离工作树回执】\n${res.handoffSummary}`);
+        } finally {
+          if (childSess && !this.disposed) {
+            this.db
+              .prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?`)
+              .run(Date.now(), childSess.id);
+            this.broadcast?.({
+              type: 'session:updated',
+              payload: { session: this.getSessionOrThrow(childSess.id) },
+            });
+          }
         }
-        const savedSpec = this.saveRoleReplyMessage({
-          sessionId,
-          roleId: specRole.id,
-          content: res.finalText,
-          collapsedTrace: res.trace,
-          metadata: {
-            kind: 'specialist_handoff',
-            degradedNotice: res.degradedNotice,
-          },
-        });
-        if (savedSpec) assistantMessages.push(savedSpec);
-        handoffNotes.push(`【${specRole.name} 隔离工作树回执】\n${res.handoffSummary}`);
       }
 
       // 3) Coordinator synthesizes blind opinions + specialist handoffs into human-readable summary
