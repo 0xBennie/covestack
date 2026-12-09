@@ -374,4 +374,69 @@ describe('unified workbench architecture (local asset bridge, dual-lane pool, wo
       db.close();
     }
   });
+
+  it('allows switching Genie roles mid-conversation inside a branch task_overview session', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wave2-role-switch-'));
+    disposable.push(dataDir);
+    const runtime = createDaemonRuntime({
+      defaultRepoPath: dataDir,
+      seedDemoData: false,
+      skipInitialHealthCheck: true,
+      disableAutoResume: true,
+      disableAutoUpdateCheck: true,
+      paths: {
+        port: 0,
+        dataDir,
+        dbPath: ':memory:',
+        worktreeRoot: path.join(dataDir, 'trees'),
+        snapshotRoot: path.join(dataDir, 'snapshots'),
+        mcpConfigRoot: path.join(dataDir, 'mcp'),
+        stallThresholdMs: 90000,
+        heartbeatIntervalMs: 30000,
+      },
+    });
+    try {
+      runtime.db.prepare("UPDATE roles SET primary_engine_id = 'mock'").run();
+      const goalId = 'goal-coinbase-video';
+      runtime.db
+        .prepare(
+          `INSERT INTO goals(id, project_id, title, status, assigned_role_id, created_at, updated_at)
+           VALUES (?, 'proj-coveworker', 'Coinbase 30s Launch Video', 'developing', 'role-backend', 0, 0)`
+        )
+        .run(goalId);
+      const overview = runtime.pmo.ensureTaskOverviewSession(goalId);
+      const execute = vi
+        .spyOn(runtime.workerRegistry.pickWorker('mock'), 'execute')
+        .mockImplementation(async (job, hooks) => {
+          hooks.onExternalSessionId('thread-' + job.roleId);
+          return {
+            finalText: `reply-from-${job.roleId}`,
+            handoffSummary: 'ok',
+            inputTokens: 10,
+            outputTokens: 5,
+            steps: [],
+            artifactIds: [],
+          };
+        });
+
+      await runtime.pmo.handleChat(overview.id, { content: 'First turn plan', roleId: 'role-backend' });
+      const res2 = await runtime.pmo.handleChat(overview.id, {
+        content: 'Second turn design UI',
+        roleId: 'role-frontend',
+      });
+
+      expect(res2.assistantMessages[0].roleId).toBe('role-frontend');
+      expect(res2.assistantMessages[0].content).toBe('reply-from-role-frontend');
+      const secondJob = execute.mock.calls[1][0];
+      expect(secondJob.roleId).toBe('role-frontend');
+      expect(secondJob.resumeSessionId).toBeNull();
+      expect(secondJob.systemPrompt).toContain('reply-from-role-backend');
+      const updatedGoal = runtime.db
+        .prepare('SELECT assigned_role_id FROM goals WHERE id = ?')
+        .get(goalId) as { assigned_role_id: string };
+      expect(updatedGoal.assigned_role_id).toBe('role-frontend');
+    } finally {
+      await runtime.close();
+    }
+  });
 });

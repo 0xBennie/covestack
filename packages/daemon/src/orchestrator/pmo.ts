@@ -1082,25 +1082,27 @@ export class PmoOrchestrator {
     const targetSessIdForResume = params.externalSessionTargetId || params.session.id;
     const lastCompletedRun = this.db
       .prepare(
-        `SELECT engine_id FROM task_runs
+        `SELECT engine_id, role_id FROM task_runs
          WHERE session_id = ? AND status = 'completed'
          ORDER BY started_at DESC LIMIT 1`
       )
-      .get(targetSessIdForResume) as { engine_id: string } | undefined;
-    const switchedEngineMidSession = Boolean(
-      lastCompletedRun && lastCompletedRun.engine_id !== resolution.engine.id
+      .get(targetSessIdForResume) as { engine_id: string; role_id: string } | undefined;
+    const switchedContextMidSession = Boolean(
+      lastCompletedRun &&
+        (lastCompletedRun.engine_id !== resolution.engine.id ||
+          lastCompletedRun.role_id !== params.role.id)
     );
 
     const liveSession = this.getSessionOrThrow(targetSessIdForResume);
     const capabilities = resolveModelProfile(resolution.engine, resolution.model, resolution.effort);
     const effectiveResumeAllowed = capabilities.resume && params.resumeSessionId === liveSession.externalSessionId;
     let effectiveResumeSessionId = effectiveResumeAllowed ? params.resumeSessionId ?? null : null;
-    if (effectiveResumeSessionId && switchedEngineMidSession) {
+    if (effectiveResumeSessionId && switchedContextMidSession) {
       effectiveResumeSessionId = null;
     }
 
     const crossEngineHistoryNote =
-      !effectiveResumeSessionId || switchedEngineMidSession
+      !effectiveResumeSessionId || switchedContextMidSession
         ? this.buildCrossEngineSessionHistory(targetSessIdForResume)
         : '';
 
@@ -2869,6 +2871,10 @@ export class PmoOrchestrator {
   }
 
   private resolveSessionRole(session: Session, roles: Role[], explicitRoleId?: string): Role {
+    if (explicitRoleId) {
+      const explicit = roles.find((r) => r.id === explicitRoleId);
+      if (explicit) return explicit;
+    }
     if (session.pmoRole === 'task_genie') {
       const exact = roles.find((r) => r.id === session.roleId);
       if (exact) return exact;
@@ -3855,6 +3861,31 @@ export class PmoOrchestrator {
 
     const activeGoalId = input.goalId ?? session.goalId ?? null;
     const targetRole = this.resolveSessionRole(session, roles, input.roleId);
+    if (
+      input.roleId &&
+      targetRole.id !== session.roleId &&
+      (session.pmoRole === 'task_overview' || session.pmoRole === 'task_genie')
+    ) {
+      const now = Date.now();
+      this.db
+        .prepare('UPDATE sessions SET role_id = ?, updated_at = ? WHERE id = ?')
+        .run(targetRole.id, now, sessionId);
+      session.roleId = targetRole.id;
+      if (session.pmoRole === 'task_overview' && activeGoalId) {
+        this.db
+          .prepare('UPDATE goals SET assigned_role_id = ?, updated_at = ? WHERE id = ?')
+          .run(targetRole.id, now, activeGoalId);
+        const gRow = this.db
+          .prepare('SELECT * FROM goals WHERE id = ?')
+          .get(activeGoalId) as Record<string, unknown> | undefined;
+        if (gRow) {
+          this.broadcast?.({
+            type: 'board:updated',
+            payload: { projectId: project.id, goal: mapGoalRow(gRow) },
+          });
+        }
+      }
+    }
 
     this.db
       .prepare(`UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ?`)

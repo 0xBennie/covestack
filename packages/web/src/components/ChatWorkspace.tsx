@@ -395,7 +395,7 @@ export const ChatWorkspace: React.FC = () => {
   const isTaskGenieSub = !draftTask && session?.pmoRole === 'task_genie';
   const isTaskOverviewLead = !draftTask && session?.pmoRole === 'task_overview';
   const isWorkerCabin = !draftTask && Boolean(session?.publishedAgentId || session?.execNodeId);
-  const isRoleLocked = isTaskGenieSub || isTaskOverviewLead || isWorkerCabin;
+  const isRoleLocked = !draftTask && Boolean(session?.publishedAgentId);
 
   const messages: ChatMessage[] = draftTask
     ? []
@@ -539,7 +539,7 @@ export const ChatWorkspace: React.FC = () => {
 
   const activeRole = roleMap.get(selectedRoleId) || roles[0];
   const activeVisual = resolveRoleVisual(
-    activePublishedAgent?.roleId || session?.roleId || selectedRoleId,
+    activePublishedAgent?.roleId || selectedRoleId || session?.roleId,
     roles
   );
   const activeEngine = activeRole ? engineMap.get(activeRole.primaryEngineId) : undefined;
@@ -3162,6 +3162,9 @@ export const ChatWorkspace: React.FC = () => {
                     onChange={(val) => {
                       setSelectedRoleId(val);
                       updateSessionModelPref(null);
+                      if (isTaskOverviewLead && activeGoal && val !== activeGoal.assignedRoleId) {
+                        void api.updateGoal(activeGoal.id, { assignedRoleId: val }).catch(() => undefined);
+                      }
                     }}
                     options={roles.map((r) => ({
                       value: r.id,
