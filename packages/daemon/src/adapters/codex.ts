@@ -80,6 +80,9 @@ export function buildCodexExecArgs(
         'notify=[]',
         '-c',
         `sandbox_mode="${sandboxMode}"`,
+        ...(sandboxMode === 'workspace-write'
+          ? ['-c', 'sandbox_workspace_write.network_access=true']
+          : []),
       ]
     : [
         'exec',
@@ -91,6 +94,9 @@ export function buildCodexExecArgs(
         '--skip-git-repo-check',
         '-c',
         'notify=[]',
+        ...(sandboxMode === 'workspace-write'
+          ? ['-c', 'sandbox_workspace_write.network_access=true']
+          : []),
       ];
   const model = options.model || options.engine.defaultModel;
   if (model && model !== 'default') {

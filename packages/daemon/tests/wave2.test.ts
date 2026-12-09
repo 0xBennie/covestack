@@ -61,6 +61,8 @@ echo '{"text":"ok"}'
     const codex = { ...engine, type: 'codex' as const, modelEfforts: { disabled: [], small: ['low'] } };
     expect(buildCodexExecArgs({ ...options, engine: codex, model: 'disabled' }).join(' ')).not.toContain('model_reasoning_effort');
     expect(buildCodexExecArgs({ ...options, engine: codex, model: 'small' })).toContain('model_reasoning_effort="low"');
+    expect(buildCodexExecArgs({ ...options, engine: codex, permission: 'read_only' })).not.toContain('sandbox_workspace_write.network_access=true');
+    expect(buildCodexExecArgs({ ...options, engine: codex, permission: 'worktree_write' })).toContain('sandbox_workspace_write.network_access=true');
     expect(resolveModelProfile(engine, 'claude-haiku-4', 'high', 'anthropic').thinking).toBe(false);
     expect(resolveModelProfile(engine, 'claude-sonnet-4-6', 'high', 'anthropic')).toMatchObject({ thinking: true, effort: 'high' });
     expect(resolveModelProfile(engine, 'gpt-5.4', 'xhigh', 'openai').effort).toBe('xhigh');
@@ -213,6 +215,7 @@ it('carries the full committed anchor and subsequent messages through an actual 
     await runtime.pmo.handleChat(session.id, { content: 'Keep all details', engineOverride: 'mock' });
     const anchor = runtime.db.prepare("SELECT content FROM messages WHERE session_id = ? AND json_extract(metadata,'$.kind') = 'compaction_anchor'").get(session.id) as { content: string };
     expect(anchor.content).toContain('run-summary');
+    expect(anchor.content).not.toContain('[near/');
     emitLateId!('obsolete-thread');
     const readThread = () => runtime.db.prepare('SELECT external_session_id FROM sessions WHERE id = ?').get(session.id);
     expect(readThread()).toMatchObject({ external_session_id: null });

@@ -1489,8 +1489,14 @@ export const ChatWorkspace: React.FC = () => {
     if (isHandoffAnchor) {
       const open = Boolean(expandedAnchors[msg.id]);
       const pillLabel = isCompactionAnchor
-        ? '已自动压缩历史并重置会话线程（可继续对话）'
+        ? '已自动整理历史上下文 · 可继续无缝对话'
         : 'PMO 换班锚点交接';
+      const cleanedAnchorBody = isCompactionAnchor
+        ? msg.content
+            .replace(/^###\s*上下文已锚点压缩[^\n]*\n*/u, '')
+            .replace(/^\s*-\s*协同摘要:\s*⚠️\s*本轮执行失败[^\n]*\n?/gmu, '')
+            .trim()
+        : msg.content;
       return (
         <div key={msg.id} className="flex flex-col items-center">
           <button
@@ -1504,7 +1510,7 @@ export const ChatWorkspace: React.FC = () => {
           </button>
           {open && (
             <div className="cw-glass mt-2 w-full max-w-2xl rounded-2xl px-4 py-3 text-xs text-[var(--cw-text-muted)]">
-              <MarkdownContent content={msg.content} className="text-xs" />
+              <MarkdownContent content={cleanedAnchorBody} className="text-xs" />
             </div>
           )}
         </div>
@@ -1859,13 +1865,41 @@ export const ChatWorkspace: React.FC = () => {
     }
 
     let strippedSystemText = msg.content.replace(/^(?:⚠️|🚨|✅|ℹ️|🌿|⏸️)\s*/u, '').trim();
-    if (/^本轮执行失败：\s*(?:interrupted|aborted|cancelled)$/i.test(strippedSystemText)) {
+    if (/^本轮执行失败：\s*(?:aborted|cancelled|canceled)$/i.test(strippedSystemText)) {
       return (
         <div key={msg.id} className="flex justify-center">
           <span className="inline-flex items-center gap-1.5 rounded-full px-3 py-0.5 text-[11px] text-[var(--cw-text-faint)]">
             <Square className="h-2.5 w-2.5 fill-current opacity-60" />
             <span>已手动中止该轮执行</span>
           </span>
+        </div>
+      );
+    }
+    if (/^本轮执行失败：\s*interrupted$/i.test(strippedSystemText)) {
+      const msgIdx = messages.findIndex((m) => m.id === msg.id);
+      let prevUserText = '';
+      for (let i = msgIdx - 1; i >= 0; i -= 1) {
+        if (messages[i]?.senderType === 'user' && messages[i]?.content?.trim()) {
+          prevUserText = messages[i].content.trim();
+          break;
+        }
+      }
+      return (
+        <div key={msg.id} className="flex justify-center">
+          <div className="cw-glass inline-flex items-center gap-2 rounded-full px-3.5 py-1 text-[11.5px] text-[var(--cw-text-muted)]">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <span>模型连接意外中断（未收到完整回复）</span>
+            {prevUserText && activeSessionId && !isSending && (
+              <button
+                type="button"
+                onClick={() => void sendChat(activeSessionId, { content: prevUserText })}
+                className="inline-flex items-center gap-1 rounded-full bg-[var(--cw-text)]/8 px-2 py-0.5 text-[11px] font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-text)]/15"
+              >
+                <RotateCw className="h-2.5 w-2.5" />
+                <span>一键重发</span>
+              </button>
+            )}
+          </div>
         </div>
       );
     }

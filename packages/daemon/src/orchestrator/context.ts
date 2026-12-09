@@ -2,6 +2,22 @@ import { randomUUID } from 'node:crypto';
 import type { ServerWsEvent, Session } from '@coveworker/shared';
 import { mapGoalRow, mapProjectRow, mapSessionRow, type DbHandle } from '../db/database.js';
 
+const HORIZON_LABELS: Record<string, string> = {
+  near: '近期',
+  mid: '中期',
+  far: '远期',
+};
+
+const GOAL_STATUS_LABELS: Record<string, string> = {
+  not_started: '待开始',
+  planning: '规划中',
+  developing: '进行中',
+  testing: '测试中',
+  awaiting_acceptance: '待验收',
+  blocked: '受阻',
+  done: '已完成',
+};
+
 const COLLAPSE_THRESHOLD_CHARS = 2000;
 
 export interface CollapsedArtifactResult {
@@ -120,6 +136,13 @@ export class ContextManager {
 
   private writeAnchor(session: Session, force: boolean): string | undefined {
     const sessionId = session.id;
+    const roleMsgCountRow = this.db
+      .prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id = ? AND sender_type = 'role'")
+      .get(sessionId) as { c: number } | undefined;
+    if (!force && (roleMsgCountRow?.c ?? 0) === 0) {
+      return undefined;
+    }
+
     const projRow = this.db
       .prepare('SELECT * FROM projects WHERE id = ?')
       .get(session.projectId) as Record<string, unknown>;
@@ -133,11 +156,17 @@ export class ContextManager {
     const recent = this.db.prepare(
       `SELECT id, sender_type, substr(content, 1, 350) AS excerpt FROM messages
        WHERE session_id = ? AND sender_type IN ('user', 'role')
-       ORDER BY created_at DESC, rowid DESC LIMIT 6`
+       ORDER BY created_at DESC, rowid DESC LIMIT 8`
     ).all(sessionId) as Array<{ id: string; sender_type: string; excerpt: string }>;
-    const recentSnippets = recent.reverse().map(m =>
-      `- [${m.id}] ${m.sender_type === 'user' ? '用户' : 'Genie'}: ${m.excerpt.replace(/\s+/g, ' ')}`
-    ).join('\n');
+    const recentSnippets = recent
+      .reverse()
+      .filter((m) => !/^(?:⚠️|🚨)\s*本轮执行失败/u.test(m.excerpt.trim()))
+      .slice(-6)
+      .map((m) => {
+        const clean = m.excerpt.replace(/\s+/g, ' ').trim();
+        return `- **${m.sender_type === 'user' ? '用户' : '协同回复'}**：${clean}`;
+      })
+      .join('\n');
     const original = this.db.prepare(
       "SELECT id, substr(content, 1, 1200) AS excerpt FROM messages WHERE session_id = ? AND sender_type = 'user' ORDER BY created_at, rowid LIMIT 1"
     ).get(sessionId) as { id: string; excerpt: string } | undefined;
@@ -145,7 +174,11 @@ export class ContextManager {
       "SELECT id, substr(handoff_summary, 1, 500) AS summary FROM task_runs WHERE session_id = ? AND status = 'completed' ORDER BY finished_at DESC LIMIT 1"
     ).get(sessionId) as { id: string; summary: string | null } | undefined;
     const goalLines = goals
-      .map((g) => `- [${g.horizon}/${g.status}] ${g.title} (${g.id})`)
+      .map((g) => {
+        const hLabel = HORIZON_LABELS[g.horizon] || g.horizon;
+        const sLabel = GOAL_STATUS_LABELS[g.status] || g.status;
+        return `- [${hLabel} · ${sLabel}] ${g.title}`;
+      })
       .join('\n');
 
     const anchorText = [
@@ -158,10 +191,12 @@ export class ContextManager {
       goalLines || '（暂无目标）',
       '',
       '**锚点三 · 压缩前关键对话纪要：**',
-      original ? `原始请求 [${original.id}]: ${original.excerpt}` : '',
-      latestRun?.summary ? `最近完成 [${latestRun.id}]: ${latestRun.summary}` : '',
-      recentSnippets || '（无前置记录）',
-    ].join('\n');
+      original ? `- **初始目标**：${original.excerpt.replace(/\s+/g, ' ').trim()}` : '',
+      latestRun?.summary ? `- **最近阶段产出**：${latestRun.summary.replace(/\s+/g, ' ').trim()}` : '',
+      recentSnippets || '（无有效前置对话）',
+    ]
+      .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+      .join('\n');
 
     const compactedTokens = Math.max(450, Math.ceil(anchorText.length / 2));
     if (!force && session.tokenUsed - compactedTokens < Math.max(1, Math.ceil(session.tokenBudget * 0.1))) return undefined;

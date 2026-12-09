@@ -689,6 +689,26 @@ export function createCoveMcpServer(context: CoveMcpContext): McpServer {
     }
   );
 
+  if (!context.allowedTools || context.allowedTools.has('worktree_cleanup')) server.tool(
+    'worktree_cleanup',
+    '安全归档快照并清理移除指定的过期/废弃 Git Worktree 分支（不会删除主仓库代码，清理前自动保存未合并快照以备恢复）。',
+    {
+      worktreeId: z.string().min(1).describe('要归档清理的 Worktree ID'),
+      deleteBranch: z.boolean().optional().default(false).describe('是否同时删除对应的本地分支引用（默认 false）'),
+      reason: z.string().optional().describe('归档清理原因备注'),
+    },
+    async ({ worktreeId, deleteBranch, reason }) => {
+      const data = await api(`/api/worktrees/${encodeURIComponent(worktreeId)}/cleanup`, {
+        method: 'POST',
+        body: JSON.stringify({
+          deleteBranch: Boolean(deleteBranch),
+          reason: reason || 'agent_cleanup',
+        }),
+      });
+      return okJson(data);
+    }
+  );
+
   if (!context.allowedTools || context.allowedTools.has('delivery_trigger')) server.tool(
     'delivery_trigger',
     '触发项目交付门禁流水线（破坏性 DB 变更扫描 → 红队审查 → 可选 PR/合并/部署/冒烟验证；支持 dryRun=true 仅做门禁预检，只读角色仅可 dryRun=true）。',

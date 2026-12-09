@@ -581,8 +581,15 @@ export class GeminiAdapter implements CliAdapter {
                 .join(', ');
               resultError = `无头模式权限被拒 (${names || 'tool'})，请检查引擎权限设置。`;
             }
-            if (res.status === 'ERROR' || res.is_error === true) {
-              const errMsg = typeof res.error === 'string' ? res.error : typeof res.response === 'string' ? res.response : '';
+            if (res.status === 'ERROR' || res.status === 'INTERRUPTED' || res.is_error === true) {
+              const errMsg =
+                typeof res.error === 'string' && res.error
+                  ? res.error
+                  : res.status === 'INTERRUPTED'
+                    ? 'interrupted'
+                    : typeof res.response === 'string'
+                      ? res.response
+                      : '';
               if (errMsg) resultError = errMsg;
             }
           } else if (typeof parsed.content === 'string') {
@@ -619,6 +626,7 @@ export class GeminiAdapter implements CliAdapter {
     let attempt = await this.runAttempt(bin, useAgy, options, options.resumeSessionId);
     let combinedErr = `${attempt.resultError}\n${attempt.stderrLines.join('\n')}`;
 
+    let retriedFresh = false;
     if (
       options.resumeSessionId &&
       !options.abortSignal?.aborted &&
@@ -627,6 +635,7 @@ export class GeminiAdapter implements CliAdapter {
         combinedErr
       )
     ) {
+      retriedFresh = true;
       options.onEvent({
         type: 'trace_step',
         kind: 'warning',
@@ -637,16 +646,19 @@ export class GeminiAdapter implements CliAdapter {
     }
 
     if (
+      !retriedFresh &&
       !options.abortSignal?.aborted &&
       !attempt.accumulated &&
-      /eligibility check failed[\s\S]*service unavailable/i.test(combinedErr)
+      /(^\s*interrupted\s*$|context canceled|stream closed|eligibility check failed[\s\S]*service unavailable)/im.test(
+        combinedErr
+      )
     ) {
       options.onEvent({
         type: 'trace_step',
         kind: 'warning',
-        label: 'Google 鉴权接口瞬时繁忙 (503)，1.5 秒后自动重试',
+        label: '模型流连接瞬时中断，1 秒后自动重连重试',
       });
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => setTimeout(r, 1000));
       if (!options.abortSignal?.aborted) {
         attempt = await this.runAttempt(bin, useAgy, options, null);
       }
