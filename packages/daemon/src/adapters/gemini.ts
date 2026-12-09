@@ -1,3 +1,4 @@
+import { getDaemonPaths } from '../config.js';
 import { resolveModelProfile } from './model-capabilities.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -462,12 +463,17 @@ export class GeminiAdapter implements CliAdapter {
       if (options.cwd) {
         args.push('--add-dir', options.cwd);
       }
+      const uploadsDir = path.join(getDaemonPaths().dataDir, 'uploads');
+      if (fs.existsSync(uploadsDir) && path.resolve(uploadsDir) !== path.resolve(options.cwd || '')) {
+        args.push('--add-dir', uploadsDir);
+      }
       const isReadOnly =
         options.permission === 'read_only' || options.permissionPreset === 'read_only';
       if (isReadOnly) {
-        // agy --mode plan triggers /plan implementation_plan flow and denies read commands in headless mode;
-        // use --mode auto with explicit write-tool deny rules and read/MCP allow rules instead.
-        args.push('--mode', 'auto');
+        // agy --mode auto falls back to default interactive mode on accounts without auto-mode entitlement;
+        // pair OS-level --sandbox with command(*)/read_file(*) allow rules and explicit write_file(*)/destructive
+        // deny rules so compound read-only inspection commands never fail headless permission checks.
+        args.push('--mode', 'auto', '--sandbox');
       } else {
         args.push('--mode', 'auto', '--dangerously-skip-permissions');
       }
@@ -486,34 +492,21 @@ export class GeminiAdapter implements CliAdapter {
 
       const allowRules: string[] = [
         ...(options.mcpHttpUrl ? ['mcp(coveworker/*)', 'mcp(coveworker)'] : []),
-        ...(isReadOnly
-          ? [
-              'command(rg *)',
-              'command(grep *)',
-              'command(find *)',
-              'command(ls*)',
-              'command(pwd)',
-              'command(cat *)',
-              'command(head *)',
-              'command(tail *)',
-              'command(wc *)',
-              'command(tree*)',
-              'command(git status*)',
-              'command(git diff*)',
-              'command(git log*)',
-              'command(git show*)',
-              'command(git branch*)',
-              'command(git rev-parse*)',
-            ]
-          : []),
+        ...(isReadOnly ? ['read_file(*)', 'command(*)'] : []),
       ];
       const denyRules: string[] = isReadOnly
         ? [
+            'write_file(*)',
             'write_to_file',
             'replace_file_content',
             'multi_replace_file_content',
             'write_file',
             'edit_file',
+            'notebook_edit',
+            'command(rm *)',
+            'command(git push*)',
+            'command(git reset --hard*)',
+            'command(git clean*)',
           ]
         : [];
       if (allowRules.length > 0 || denyRules.length > 0) {

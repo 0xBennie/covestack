@@ -45,6 +45,13 @@ echo '{"text":"ok"}'
     const args = fs.readFileSync(path.join(dir, 'argv'), 'utf8').split('\n');
     expect(args).toContain(model);
     expect(args).not.toContain('--effort');
+    expect(args).toContain('--sandbox');
+    expect(args).not.toContain('--dangerously-skip-permissions');
+    const settingsIdx = args.indexOf('--settings');
+    expect(settingsIdx).toBeGreaterThan(-1);
+    const parsedSettings = JSON.parse(args[settingsIdx + 1]);
+    expect(parsedSettings.permissions.allow).toEqual(expect.arrayContaining(['read_file(*)', 'command(*)']));
+    expect(parsedSettings.permissions.deny).toEqual(expect.arrayContaining(['write_file(*)', 'write_file', 'edit_file']));
   });
 
   it('negotiates known variants, explicit empty profiles, reasoning budgets and thread support', () => {
