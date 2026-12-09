@@ -1213,26 +1213,33 @@ export const ChatWorkspace: React.FC = () => {
       );
     }
 
-    // 3. PMO Shift Rotation Anchor
+    // 3. PMO Shift Rotation & Context Compaction Anchor (collapsed pill by default)
+    const isCompactionAnchor =
+      msg.metadata?.kind === 'compaction_anchor' ||
+      msg.content.trim().startsWith('### 上下文已锚点压缩');
     const isHandoffAnchor =
+      isCompactionAnchor ||
       msg.metadata?.kind === 'pmo_rotation_anchor' ||
       msg.content.trim().startsWith('【PMO 换班锚点交接');
 
     if (isHandoffAnchor) {
       const open = Boolean(expandedAnchors[msg.id]);
+      const pillLabel = isCompactionAnchor
+        ? '已自动压缩历史并重置会话线程（可继续对话）'
+        : 'PMO 换班锚点交接';
       return (
         <div key={msg.id} className="flex flex-col items-center">
           <button
             type="button"
             onClick={() => setExpandedAnchors((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))}
-            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--cw-card-soft)] px-3.5 py-1 text-[11px] text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+            className="cw-glass inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-[11px] text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
           >
-            <RotateCw className="h-3 w-3 text-blue-400" />
-            <span>PMO 换班锚点交接</span>
+            <RotateCw className="h-3 w-3 text-sky-500 dark:text-sky-400" />
+            <span>{pillLabel}</span>
             {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
           </button>
           {open && (
-            <div className="cw-soft-card mt-2 w-full max-w-2xl px-4 py-3 text-xs text-[var(--cw-text-muted)]">
+            <div className="cw-glass mt-2 w-full max-w-2xl rounded-2xl px-4 py-3 text-xs text-[var(--cw-text-muted)]">
               <MarkdownContent content={msg.content} className="text-xs" />
             </div>
           )}
@@ -1587,8 +1594,13 @@ export const ChatWorkspace: React.FC = () => {
       );
     }
 
-    const strippedSystemText = msg.content.replace(/^(?:⚠️|🚨|✅|ℹ️|🌿|⏸️)\s*/u, '').trim();
-    const isWarnSystem = /^(?:⚠️|🚨)/.test(msg.content.trim()) || msg.metadata?.kind === 'chat_error';
+    let strippedSystemText = msg.content.replace(/^(?:⚠️|🚨|✅|ℹ️|🌿|⏸️)\s*/u, '').trim();
+    if (/^本轮执行失败：\s*(?:interrupted|aborted)$/i.test(strippedSystemText)) {
+      strippedSystemText = '上一轮执行已中止';
+    }
+    const isWarnSystem =
+      (/^(?:⚠️|🚨)/.test(msg.content.trim()) || msg.metadata?.kind === 'chat_error') &&
+      strippedSystemText !== '上一轮执行已中止';
     const isSuccessSystem = /^✅/.test(msg.content.trim());
     const isMultiLineSystem = strippedSystemText.length > 68 || strippedSystemText.includes('\n');
 
