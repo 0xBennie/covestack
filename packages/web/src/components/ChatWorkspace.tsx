@@ -1795,7 +1795,7 @@ export const ChatWorkspace: React.FC = () => {
                               id: eng.id,
                               type: eng.envVars?.COVE_PEER_ENGINE_TYPE || eng.type,
                               name: eng.name,
-                              baseUrl: eng.envVars?.COVE_API_BASE_URL,
+                              baseUrl: eng.envVars?.COVE_API_BASE_URL || eng.binaryPath,
                             });
                             const isPeer = eng.envVars?.COVE_PEER_AGENT === '1';
                             const isProfile = Boolean(eng.envVars?.COVE_PROFILE_DIR);
@@ -1819,8 +1819,8 @@ export const ChatWorkspace: React.FC = () => {
                                 icon: (
                                   <EngineBrandIcon
                                     vendor={vendor}
-                                    size={13}
-                                    className="text-[var(--cw-text-muted)]"
+                                    size={14}
+                                    className="text-[var(--cw-text)]"
                                   />
                                 ),
                               };

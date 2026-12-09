@@ -255,7 +255,7 @@ export const OnboardingWizardModal: React.FC = () => {
                                 name: eng.name,
                                 baseUrl: eng.binaryPath,
                               })}
-                              size={15}
+                              size={18}
                             />
                           </div>
                           <div className="min-w-0 flex-1">

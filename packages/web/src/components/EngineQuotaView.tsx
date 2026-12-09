@@ -63,6 +63,12 @@ function detectLiveKeyPreview(
   if (u.includes('deepseek')) {
     return { vendor: 'deepseek', label: 'DeepSeek' };
   }
+  if (u.includes('moonshot')) {
+    return { vendor: 'kimi', label: 'Kimi' };
+  }
+  if (u.includes('dashscope')) {
+    return { vendor: 'qwen', label: 'Qwen' };
+  }
   if (/^sk-(?:proj|svcacct)-/i.test(k) || u.includes('openai.com')) {
     return { vendor: 'openai', label: 'OpenAI' };
   }
@@ -704,8 +710,8 @@ export const EngineQuotaView: React.FC = () => {
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex min-w-0 items-start gap-3">
-                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[var(--cw-text)]">
-                            <EngineBrandIcon vendor={vendor} size={19} />
+                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text)] shadow-2xs">
+                            <EngineBrandIcon vendor={vendor} size={22} />
                           </div>
 
                           <div className="min-w-0">
@@ -1181,8 +1187,8 @@ export const EngineQuotaView: React.FC = () => {
                   {(
                     [
                       { id: 'claude', label: 'Claude Code 新账号', vendor: 'claude' as const },
-                      { id: 'codex', label: 'Codex 新账号', vendor: 'openai' as const },
-                      { id: 'gemini', label: 'Gemini 新账号', vendor: 'gemini' as const },
+                      { id: 'codex', label: 'Codex 新账号', vendor: 'codex' as const },
+                      { id: 'gemini', label: 'Antigravity / Gemini 新账号', vendor: 'antigravity' as const },
                     ] as const
                   ).map((opt) => {
                     const active = profileType === opt.id;
@@ -1255,8 +1261,8 @@ export const EngineQuotaView: React.FC = () => {
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex min-w-0 items-start gap-3">
-                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[var(--cw-text)]">
-                            <EngineBrandIcon vendor={vendor} size={19} />
+                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text)] shadow-2xs">
+                            <EngineBrandIcon vendor={vendor} size={22} />
                           </div>
 
                           <div className="min-w-0">
@@ -1384,8 +1390,8 @@ export const EngineQuotaView: React.FC = () => {
                       >
                         <div className="flex items-center justify-between gap-2.5">
                           <div className="flex min-w-0 items-center gap-2.5">
-                            <div className="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)]">
-                              <EngineBrandIcon vendor={vendor} size={16} />
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text)] shadow-2xs">
+                              <EngineBrandIcon vendor={vendor} size={19} />
                             </div>
 
                             <div className="min-w-0">
