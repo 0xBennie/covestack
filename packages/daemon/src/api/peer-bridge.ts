@@ -1,3 +1,4 @@
+import type { LocalWorkerNode } from '../workers/local-worker.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage } from 'node:http';
@@ -573,6 +574,7 @@ function shellQuote(val: string): string {
 }
 
 export function mountPeerAndProfileRoutes(options: {
+  localWorker: LocalWorkerNode;
   app: Express;
   db: DbHandle;
   access: Access;
@@ -912,10 +914,9 @@ export function mountPeerAndProfileRoutes(options: {
       const sandboxDir = path.join(os.tmpdir(), 'coveworker-peer-sandbox');
       fs.mkdirSync(sandboxDir, { recursive: true });
 
-      const adapter = getCliAdapter(engine.type);
       let inputTokens = 0;
       let outputTokens = 0;
-      const rawOutput = await adapter.run({
+      const rawOutput = await options.localWorker.runGuestAdapter({
         engine,
         cwd: sandboxDir,
         prompt: userPrompt || '你好',

@@ -33,6 +33,8 @@ export interface WorkerTaskSpec {
 }
 
 export interface WorkerTaskHooks {
+  onQueued?: () => void;
+  onStart?: () => void;
   onHeartbeat: () => void;
   onTextDelta: (delta: string) => void;
   onTraceStep: (step: TraceStep) => void;

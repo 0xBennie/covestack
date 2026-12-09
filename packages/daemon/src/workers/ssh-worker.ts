@@ -87,6 +87,7 @@ export class SshWorkerNode implements WorkerNode {
     return true;
   }
   async execute(spec: WorkerTaskSpec, hooks: WorkerTaskHooks): Promise<WorkerTaskResult> {
+    hooks.onStart?.();
     return this.stream(spec.runId, spec.engine.id, hooks, spec);
   }
   attach(runId:string, engineId:string, hooks:WorkerTaskHooks) {

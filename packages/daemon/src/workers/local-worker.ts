@@ -3,6 +3,8 @@ import type { EngineType, TraceStep, WorkerNodeInfo } from '@coveworker/shared';
 import { getCliAdapter } from '../adapters/registry.js';
 import type { ContextManager } from '../orchestrator/context.js';
 import type { WorkerNode, WorkerTaskHooks, WorkerTaskResult, WorkerTaskSpec } from './types.js';
+import type { AdapterRunOptions } from '../adapters/base.js';
+import { CliPool } from './cli-pool.js';
 
 export class LocalWorkerNode implements WorkerNode {
   readonly id = 'local-main';
@@ -11,7 +13,37 @@ export class LocalWorkerNode implements WorkerNode {
 
   private activeControllers = new Map<string, AbortController>();
 
-  constructor(private readonly contextManager: ContextManager) {}
+  private readonly pool: CliPool;
+  private stopped = false;
+
+  constructor(private readonly contextManager: ContextManager, capacity = 3) {
+    this.pool = new CliPool(capacity);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    for (const controller of this.activeControllers.values()) controller.abort();
+  }
+
+  async runGuestAdapter(options: AdapterRunOptions): Promise<string> {
+    if (this.stopped) throw new Error('Aborted: node stopped');
+    const id = randomUUID();
+    const controller = new AbortController();
+    this.activeControllers.set(id, controller);
+    const signal = options.abortSignal ? AbortSignal.any([controller.signal, options.abortSignal]) : controller.signal;
+    let release: (() => void) | undefined;
+    try {
+      release = await this.pool.acquire(options.engine.id, signal);
+      signal.throwIfAborted();
+      return await getCliAdapter(options.engine.type).run({ ...options, abortSignal: signal, onEvent: event => {
+        if (event.type === 'rate_limit') this.pool.defer(options.engine.id, event.cooldownMs);
+        options.onEvent(event);
+      } });
+    } finally {
+      release?.();
+      this.activeControllers.delete(id);
+    }
+  }
 
   getInfo(): WorkerNodeInfo {
     return {
@@ -20,7 +52,7 @@ export class LocalWorkerNode implements WorkerNode {
       kind: this.kind,
       status: this.activeControllers.size > 0 ? 'busy' : 'online',
       capabilities: ['claude', 'codex', 'gemini', 'api', 'generic', 'mock'],
-      activeRunCount: this.activeControllers.size,
+      activeRunCount: this.pool.activeCount,
       lastSeenAt: Date.now(),
     };
   }
@@ -37,6 +69,8 @@ export class LocalWorkerNode implements WorkerNode {
   }
 
   async execute(spec: WorkerTaskSpec, hooks: WorkerTaskHooks): Promise<WorkerTaskResult> {
+    if (this.stopped) throw new Error('Aborted: node stopped');
+    if (this.activeControllers.has(spec.runId)) throw new Error('Duplicate run ID');
     const controller = new AbortController();
     this.activeControllers.set(spec.runId, controller);
 
@@ -46,7 +80,11 @@ export class LocalWorkerNode implements WorkerNode {
     let outputTokens = 0;
     let externalSessionId: string | undefined;
 
+    let release: (() => void) | undefined;
     try {
+      release = await this.pool.acquire(spec.engine.id, controller.signal, hooks.onQueued);
+      if (controller.signal.aborted) throw new Error('Aborted');
+      hooks.onStart?.();
       const adapter = getCliAdapter(spec.engine.type);
       const finalText = await adapter.run({
         engine: spec.engine,
@@ -115,6 +153,7 @@ export class LocalWorkerNode implements WorkerNode {
               outputTokens += event.outputTokens;
               break;
             case 'rate_limit':
+              this.pool.defer(spec.engine.id, event.cooldownMs);
               hooks.onRateLimit(spec.engine.id, event.message, event.cooldownMs);
               break;
             default:
@@ -134,6 +173,7 @@ export class LocalWorkerNode implements WorkerNode {
         steps,
       };
     } finally {
+      release?.();
       this.activeControllers.delete(spec.runId);
     }
   }

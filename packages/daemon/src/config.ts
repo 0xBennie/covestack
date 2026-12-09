@@ -85,6 +85,7 @@ export interface DaemonPaths {
   mcpConfigRoot: string;
   stallThresholdMs: number;
   heartbeatIntervalMs: number;
+  localCliSlots?: number;
 }
 
 function resolveDefaultDataDir(): string {
@@ -116,6 +117,7 @@ export function getDaemonPaths(): DaemonPaths {
     snapshotRoot: path.join(dataDir, 'snapshots'),
     mcpConfigRoot: path.join(dataDir, 'mcp-configs'),
     stallThresholdMs: Number(process.env.COVE_STALL_THRESHOLD_MS || 300_000),
+    localCliSlots: Number(process.env.COVE_LOCAL_CLI_SLOTS || 3),
     heartbeatIntervalMs: Number(process.env.COVE_HEARTBEAT_INTERVAL_MS || 10_000),
   };
 }

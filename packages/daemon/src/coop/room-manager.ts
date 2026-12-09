@@ -1,3 +1,4 @@
+import type { LocalWorkerNode } from '../workers/local-worker.js';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -150,6 +151,7 @@ export class CoopRoomManager {
 
   constructor(
     private readonly opts: {
+      localWorker: LocalWorkerNode;
       db: DbHandle;
       dataDir: string;
       worktreeRoot: string;
@@ -1093,7 +1095,6 @@ export class CoopRoomManager {
     let outputTokens = 0;
 
     try {
-      const adapter = getCliAdapter(engine.type);
       const principlesContract = spec.firstPrinciples.trim()
         ? `【主机 PMO 第一性原理与项目约束（必须严格遵守，严禁越界）】\n${spec.firstPrinciples.trim()}`
         : '';
@@ -1110,7 +1111,7 @@ export class CoopRoomManager {
         path.basename(engine.binaryPath || 'claude') === 'claude' &&
         engine.envVars?.COVE_SKIP_RESTRICTED_FLAG !== '1';
 
-      const finalText = await adapter.run({
+      const finalText = await this.opts.localWorker.runGuestAdapter({
         engine,
         cwd: handle.sandboxDir,
         prompt: spec.prompt,

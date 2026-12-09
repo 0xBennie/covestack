@@ -257,6 +257,8 @@ export const ProjectBoard: React.FC = () => {
     decisions,
     sessions,
     activeRuns,
+    worktreeCollisions,
+    worktrees,
     roles,
     engines,
     coopState,
@@ -458,6 +460,16 @@ export const ProjectBoard: React.FC = () => {
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
+      {worktreeCollisions.length > 0 && (
+        <details className="shrink-0 px-6 py-2 text-sm text-amber-500">
+          <summary>合流预警 · {worktreeCollisions.length} 个文件被多个工作树修改</summary>
+          <ul className="max-h-28 overflow-auto">
+            {worktreeCollisions.map(({ file, worktreeIds }) => (
+              <li key={file}>{file}（{worktreeIds.map(id => worktrees.find(wt => wt.id === id)?.branchName ?? id).join('、')}）</li>
+            ))}
+          </ul>
+        </details>
+      )}
       {/* Header & First Principles Card */}
       <div className="shrink-0 border-b border-[var(--cw-border)] px-6 py-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
