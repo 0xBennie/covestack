@@ -30,6 +30,7 @@ import {
   CreateRoleSchema,
   CreateSessionSchema,
   DeliveryProfileSchema,
+  AutoConnectApiEngineSchema,
   LaunchTaskSchema,
   LeadDispatchSchema,
   ProbeApiEngineSchema,
@@ -54,6 +55,7 @@ import {
 } from '@coveworker/shared';
 import { checkAllEngines, getEngineById, listEngines } from '../adapters/registry.js';
 import {
+  autoDiscoverApiConnection,
   probeApiConnection,
   sanitizeEngineForClient,
   sanitizeEnginesForClient,
@@ -1512,6 +1514,116 @@ export function createDaemonRuntime(options: {
       model: d.model,
     });
     res.json(result);
+  });
+
+  app.post('/api/engines/autoconnect-api', async (req, res) => {
+    const actor = access.actor(req);
+    if (!actor || actor.kind !== 'owner') {
+      return res.status(403).json({ error: '仅工作区管理员可添加或修改直连 API 密钥' });
+    }
+    const parsed = AutoConnectApiEngineSchema.safeParse(req.body);
+    if (!parsed.success) return sendZodError(res, parsed.error);
+
+    const discovered = await autoDiscoverApiConnection({
+      apiKey: parsed.data.apiKey,
+      baseUrl: parsed.data.baseUrl,
+    });
+    if (!discovered.ok || !discovered.baseUrl || !discovered.apiFormat || !discovered.defaultModel) {
+      return res.json({
+        ok: false,
+        needBaseUrl: Boolean(discovered.needBaseUrl),
+        latencyMs: discovered.latencyMs,
+        message: discovered.message,
+      });
+    }
+
+    const existingAll = listEngines(db);
+    let targetId = parsed.data.engineId?.trim() || '';
+    const existingById = targetId ? getEngineById(db, targetId) : null;
+    const existingSameBase = !existingById
+      ? existingAll.find(
+          (e) =>
+            e.type === 'api' &&
+            (e.envVars?.COVE_API_BASE_URL || e.binaryPath || '').replace(/\/+$/, '') ===
+              discovered.baseUrl!.replace(/\/+$/, '')
+        )
+      : null;
+    const existing = existingById || existingSameBase;
+
+    const envVars: Record<string, string> = {
+      COVE_API_FORMAT: discovered.apiFormat,
+      COVE_API_BASE_URL: discovered.baseUrl,
+      ...(discovered.apiKey ? { COVE_API_KEY: discovered.apiKey } : {}),
+    };
+    const models =
+      discovered.availableModels && discovered.availableModels.length > 0
+        ? discovered.availableModels
+        : [discovered.defaultModel];
+    const displayName = discovered.providerName || 'Direct API';
+    const healthMsg = `${displayName} 直连就绪 · 默认 ${discovered.defaultModel}`;
+
+    if (existing) {
+      targetId = existing.id;
+      db.prepare(
+        `UPDATE engines SET
+          name = ?, binary_path = ?, default_model = ?, available_models = ?,
+          args_template = ?, env_vars = ?, health_status = 'ok', health_message = ?, fix_hint = NULL
+         WHERE id = ?`
+      ).run(
+        existingById ? existing.name : displayName,
+        discovered.baseUrl,
+        discovered.defaultModel,
+        JSON.stringify(models),
+        discovered.apiFormat,
+        JSON.stringify(envVars),
+        healthMsg,
+        targetId
+      );
+    } else {
+      const baseId = (discovered.idPrefix || 'direct-api')
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 36);
+      targetId = baseId || 'direct-api';
+      let suffix = 2;
+      while (getEngineById(db, targetId)) {
+        targetId = `${baseId}-${suffix++}`;
+      }
+      db.prepare(
+        `INSERT INTO engines (
+          id, name, type, binary_path, default_model, default_effort,
+          available_models, available_efforts, args_template, env_vars,
+          health_status, health_message, window_3h_limit_tokens, window_7d_limit_tokens
+        ) VALUES (?, ?, 'api', ?, ?, 'medium', ?, ?, ?, ?, 'ok', ?, 1000000, 10000000)`
+      ).run(
+        targetId,
+        displayName,
+        discovered.baseUrl,
+        discovered.defaultModel,
+        JSON.stringify(models),
+        JSON.stringify(['low', 'medium', 'high']),
+        discovered.apiFormat,
+        JSON.stringify(envVars),
+        healthMsg
+      );
+    }
+
+    const updatedEngines = listEngines(db);
+    broadcast({
+      type: 'engine:health',
+      payload: { engines: sanitizeEnginesForClient(updatedEngines) },
+    });
+    const saved = getEngineById(db, targetId);
+    res.json({
+      ok: true,
+      engine: saved ? sanitizeEngineForClient(saved) : null,
+      providerName: displayName,
+      defaultModel: discovered.defaultModel,
+      availableModels: models,
+      latencyMs: discovered.latencyMs,
+      message: discovered.message,
+    });
   });
 
   app.post('/api/engines', async (req, res) => {

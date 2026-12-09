@@ -647,6 +647,20 @@ export const api = {
 
   getEngines: () => request<EngineConfig[]>('/api/engines'),
   checkEngines: () => request<EngineConfig[]>('/api/engines/check', { method: 'POST' }),
+  autoConnectApiEngine: (body: { apiKey: string; baseUrl?: string; engineId?: string }) =>
+    request<{
+      ok: boolean;
+      needBaseUrl?: boolean;
+      engine?: EngineConfig | null;
+      providerName?: string;
+      defaultModel?: string;
+      availableModels?: string[];
+      latencyMs: number;
+      message: string;
+    }>('/api/engines/autoconnect-api', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   probeApiEngine: (body: {
     apiFormat: 'anthropic' | 'openai';
     baseUrl: string;

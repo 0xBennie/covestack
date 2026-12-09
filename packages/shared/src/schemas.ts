@@ -352,6 +352,12 @@ export const ProbeApiEngineSchema = z.object({
   model: z.string().min(1),
 });
 
+export const AutoConnectApiEngineSchema = z.object({
+  apiKey: z.string().min(1),
+  baseUrl: z.string().optional(),
+  engineId: z.string().optional(),
+});
+
 export const UpdateEngineSchema = z.object({
   name: z.string().min(1).optional(),
   binaryPath: z.string().min(1).optional(),

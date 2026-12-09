@@ -64,6 +64,25 @@ describe('Phase 5: Direct API Coding Engine (Anthropic & OpenAI-Compatible)', ()
         rawBody += chunk.toString('utf8');
       });
       req.on('end', () => {
+        if (req.method === 'GET' && req.url === '/v1/models') {
+          if (req.headers.authorization === 'Bearer sk-oa-test-secret-7766') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                data: [
+                  { id: 'text-embedding-3-small' },
+                  { id: 'gpt-4o-mini' },
+                  { id: 'gpt-5.4' },
+                  { id: 'whisper-1' },
+                ],
+              })
+            );
+            return;
+          }
+          res.writeHead(404).end('No models list');
+          return;
+        }
+
         const payload = JSON.parse(rawBody || '{}');
 
         // 1. Anthropic Messages API (/v1/messages)
@@ -419,5 +438,37 @@ describe('Phase 5: Direct API Coding Engine (Anthropic & OpenAI-Compatible)', ()
     expect(patchRes.status).toBe(200);
     expect(patchRes.json.filesChanged).toContain('api-created.ts');
     expect(patchRes.json.patch).toContain('viaOpenAiApi = true');
+  });
+
+  it('auto-discovers provider protocol & coding models from 1-paste API key without altering existing Genie role bindings', async () => {
+    const rolesBefore = (await apiCall('/api/roles', ownerKey)).json;
+
+    // 1-paste auto-connect against OpenAI-compatible relay discovers /v1/models, filters non-chat models, ranks gpt-5.4 first
+    const autoOa = await apiCall('/api/engines/autoconnect-api', ownerKey, {
+      apiKey: `${apiServerUrl} sk-oa-test-secret-7766`,
+    });
+    expect(autoOa.status).toBe(200);
+    expect(autoOa.json.ok).toBe(true);
+    expect(autoOa.json.defaultModel).toBe('gpt-5.4');
+    expect(autoOa.json.availableModels).toEqual(['gpt-5.4', 'gpt-4o-mini']);
+    expect(autoOa.json.engine.healthStatus).toBe('ok');
+    expect(autoOa.json.engine.envVars.COVE_API_KEY).toBeUndefined();
+    expect(autoOa.json.engine.envVars.COVE_API_KEY_HINT).toBe('sk-o••••7766');
+
+    // Genie role bindings remain 100% untouched until user chooses models themselves
+    const rolesAfter = (await apiCall('/api/roles', ownerKey)).json;
+    expect(
+      rolesAfter.map((r: any) => ({
+        id: r.id,
+        primaryEngineId: r.primaryEngineId,
+        primaryModel: r.primaryModel,
+      }))
+    ).toEqual(
+      rolesBefore.map((r: any) => ({
+        id: r.id,
+        primaryEngineId: r.primaryEngineId,
+        primaryModel: r.primaryModel,
+      }))
+    );
   });
 });

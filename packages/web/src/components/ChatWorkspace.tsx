@@ -50,6 +50,7 @@ import { resolveRoleVisual } from '../lib/roleVisuals';
 import { useCoveStore } from '../store/useCoveStore';
 import { MarkdownContent } from './MarkdownContent';
 import { MascotAvatar } from './MascotAvatar';
+import { EngineBrandIcon, resolveEngineVendor } from './ui/EngineBrandIcon';
 import { GlassSelect } from './ui/GlassSelect';
 
 interface SlashMenuItem {
@@ -131,6 +132,7 @@ export const ChatWorkspace: React.FC = () => {
     sendChat,
     cancelSession,
     refreshBoard,
+    refreshRoles,
     showToast,
   } = useCoveStore();
 
@@ -1742,23 +1744,94 @@ export const ChatWorkspace: React.FC = () => {
                   />
                 )}
 
-                {!isWorkerCabin && (
-                  <GlassSelect
-                    size="sm"
-                    variant="ghost"
-                    placement="top"
-                    menuMinWidth={160}
-                    value={modelOverride || activeRole?.primaryModel || ''}
-                    onChange={(val) => setModelOverride(val)}
-                    options={(activeEngine?.availableModels.length
-                      ? activeEngine.availableModels
-                      : [activeRole?.primaryModel || 'default']
-                    ).map((m) => ({
-                      value: m,
-                      label: m,
-                    }))}
-                  />
-                )}
+                {!isWorkerCabin &&
+                  (() => {
+                    const currentEngId = activeEngine?.id || activeRole?.primaryEngineId || 'gemini';
+                    const currentModel = modelOverride || activeRole?.primaryModel || '';
+                    const candidateEngines = [
+                      ...(activeEngine ? [activeEngine] : []),
+                      ...engines.filter(
+                        (e) =>
+                          e.id !== 'mock' &&
+                          e.id !== activeEngine?.id &&
+                          (e.healthStatus === 'ok' || e.type === 'api')
+                      ),
+                    ];
+                    const multiEngine = candidateEngines.length > 1;
+                    const modelOptions =
+                      candidateEngines.length > 0
+                        ? candidateEngines.flatMap((eng) => {
+                            const models =
+                              eng.availableModels.length > 0
+                                ? eng.availableModels
+                                : [eng.defaultModel || 'default'];
+                            const vendor = resolveEngineVendor({
+                              id: eng.id,
+                              type: eng.type,
+                              name: eng.name,
+                              baseUrl: eng.envVars?.COVE_API_BASE_URL,
+                            });
+                            return models.map((m) => ({
+                              value: `${eng.id}::${m}`,
+                              label: m,
+                              subLabel: multiEngine ? eng.name : undefined,
+                              icon: multiEngine ? (
+                                <EngineBrandIcon
+                                  vendor={vendor}
+                                  size={13}
+                                  className="text-[var(--cw-text-muted)]"
+                                />
+                              ) : undefined,
+                            }));
+                          })
+                        : [
+                            {
+                              value: `${currentEngId}::${currentModel || 'default'}`,
+                              label: currentModel || 'default',
+                            },
+                          ];
+
+                    return (
+                      <GlassSelect
+                        size="sm"
+                        variant="ghost"
+                        placement="top"
+                        menuMinWidth={220}
+                        value={`${currentEngId}::${currentModel}`}
+                        onChange={(compositeVal) => {
+                          const sepIdx = compositeVal.indexOf('::');
+                          const chosenEngId =
+                            sepIdx >= 0 ? compositeVal.slice(0, sepIdx) : currentEngId;
+                          const chosenModel =
+                            sepIdx >= 0 ? compositeVal.slice(sepIdx + 2) : compositeVal;
+                          if (
+                            activeRole &&
+                            chosenEngId &&
+                            chosenEngId !== activeRole.primaryEngineId
+                          ) {
+                            setModelOverride('');
+                            void api
+                              .updateRole(activeRole.id, {
+                                primaryEngineId: chosenEngId,
+                                primaryModel: chosenModel,
+                              })
+                              .then(() => refreshRoles())
+                              .then(() => {
+                                const engName =
+                                  engines.find((e) => e.id === chosenEngId)?.name || chosenEngId;
+                                showToast(`已为「${activeRole.name}」切换模型至 ${chosenModel} (${engName})`);
+                              })
+                              .catch((err) =>
+                                showToast(err instanceof Error ? err.message : '切换模型失败')
+                              );
+                          } else {
+                            setModelOverride(chosenModel);
+                          }
+                        }}
+                        options={modelOptions}
+                      />
+                    );
+                  })()}
 
                 {/* Owner Execution Node Picker (when launching a task or choosing SSH target) */}
                 {!isWorkerCabin && (nodes.length > 1 || draftTask) && (

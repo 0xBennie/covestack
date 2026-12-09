@@ -1,15 +1,18 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  Eye,
+  EyeOff,
   GitBranch,
-  Globe,
   KeyRound,
   Laptop,
-  Pencil,
+  Loader2,
   Plus,
   RefreshCw,
   Server,
@@ -17,10 +20,10 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { ApiWireFormat, EngineConfig, ExecNode, NodeProbeResult } from '@coveworker/shared';
+import type { EngineConfig, ExecNode, NodeProbeResult } from '@coveworker/shared';
 import { api } from '../lib/api';
 import { useCoveStore } from '../store/useCoveStore';
-import { EngineBrandIcon, resolveEngineVendor } from './ui/EngineBrandIcon';
+import { EngineBrandIcon, resolveEngineVendor, type EngineVendorKey } from './ui/EngineBrandIcon';
 
 const ENGINE_CAPABILITIES: Record<string, string[]> = {
   claude: ['订阅 CLI', 'MCP', '多轮会话续接'],
@@ -31,85 +34,35 @@ const ENGINE_CAPABILITIES: Record<string, string[]> = {
   dsh: ['Shell 终端', '控制面 HTTP'],
 };
 
-interface ApiPreset {
-  key: string;
-  label: string;
-  idPrefix: string;
-  name: string;
-  apiFormat: ApiWireFormat;
-  baseUrl: string;
-  models: string[];
-  envPlaceholder: string;
-}
-
-const API_PRESETS: ApiPreset[] = [
-  {
-    key: 'anthropic',
-    label: 'Anthropic Claude',
-    idPrefix: 'anthropic-api',
-    name: 'Claude Direct API',
-    apiFormat: 'anthropic',
-    baseUrl: 'https://api.anthropic.com',
-    models: ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-haiku-4-5'],
-    envPlaceholder: 'ANTHROPIC_API_KEY',
-  },
-  {
-    key: 'openai',
-    label: 'OpenAI',
-    idPrefix: 'openai-api',
-    name: 'OpenAI Direct API',
-    apiFormat: 'openai',
-    baseUrl: 'https://api.openai.com/v1',
-    models: ['gpt-5.4', 'gpt-5.4-mini', 'o3'],
-    envPlaceholder: 'OPENAI_API_KEY',
-  },
-  {
-    key: 'deepseek',
-    label: 'DeepSeek',
-    idPrefix: 'deepseek-api',
-    name: 'DeepSeek API',
-    apiFormat: 'openai',
-    baseUrl: 'https://api.deepseek.com/v1',
-    models: ['deepseek-chat', 'deepseek-reasoner'],
-    envPlaceholder: 'DEEPSEEK_API_KEY',
-  },
-  {
-    key: 'openrouter',
-    label: 'OpenRouter',
-    idPrefix: 'openrouter-api',
-    name: 'OpenRouter API',
-    apiFormat: 'openai',
-    baseUrl: 'https://openrouter.ai/api/v1',
-    models: [
-      'anthropic/claude-sonnet-4.6',
-      'openai/gpt-5.4',
-      'deepseek/deepseek-chat-v3',
-    ],
-    envPlaceholder: 'OPENROUTER_API_KEY',
-  },
-  {
-    key: 'gemini-api',
-    label: 'Google Gemini',
-    idPrefix: 'gemini-api',
-    name: 'Gemini Direct API',
-    apiFormat: 'openai',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
-    envPlaceholder: 'GEMINI_API_KEY',
-  },
-  {
-    key: 'custom',
-    label: '自定义中转 / 本地接口',
-    idPrefix: 'custom-api',
-    name: '自定义 API 节点',
-    apiFormat: 'openai',
-    baseUrl: 'https://api.example.com/v1',
-    models: ['claude-sonnet-4-6', 'gpt-5.4'],
-    envPlaceholder: 'CUSTOM_API_KEY',
-  },
-];
-
 const BUILTIN_IDS = new Set(['claude', 'codex', 'gemini', 'catpaw', 'dsh', 'mock']);
+
+function detectLiveKeyPreview(
+  rawKey: string,
+  rawUrl: string
+): { vendor: EngineVendorKey; label: string } | null {
+  const k = rawKey.trim().replace(/^Bearer\s+/i, '');
+  const u = rawUrl.trim().toLowerCase();
+  if (!k && !u) return null;
+  if (/^sk-ant-/i.test(k) || u.includes('anthropic')) {
+    return { vendor: 'claude', label: 'Claude' };
+  }
+  if (/^AIza[0-9A-Za-z_-]{6,}/.test(k) || u.includes('googleapis')) {
+    return { vendor: 'gemini', label: 'Gemini' };
+  }
+  if (/^sk-or-/i.test(k) || u.includes('openrouter')) {
+    return { vendor: 'openrouter', label: 'OpenRouter' };
+  }
+  if (u.includes('deepseek')) {
+    return { vendor: 'deepseek', label: 'DeepSeek' };
+  }
+  if (/^sk-(?:proj|svcacct)-/i.test(k) || u.includes('openai.com')) {
+    return { vendor: 'openai', label: 'OpenAI' };
+  }
+  if (u) {
+    return { vendor: 'api', label: '自定义接口' };
+  }
+  return { vendor: 'api', label: '自动识别' };
+}
 
 const HEALTH_LABEL: Record<
   EngineConfig['healthStatus'],
@@ -186,7 +139,6 @@ export const EngineQuotaView: React.FC = () => {
     engines,
     quotas,
     nodes,
-    roles,
     activeProjectId,
     refreshEnginesAndQuota,
     refreshCollaboration,
@@ -207,29 +159,20 @@ export const EngineQuotaView: React.FC = () => {
     '--cwd {{cwd}} --model {{model}} --prompt {{prompt}}'
   );
 
-  // Direct API Engine Modal State (Create & Edit)
-  const [apiModalOpen, setApiModalOpen] = useState(false);
-  const [editingApiEngine, setEditingApiEngine] = useState<EngineConfig | null>(null);
-  const [selectedPresetKey, setSelectedPresetKey] = useState<string>('anthropic');
-  const [apiId, setApiId] = useState('anthropic-api');
-  const [apiName, setApiName] = useState('Claude Direct API');
-  const [apiFormat, setApiFormat] = useState<ApiWireFormat>('anthropic');
-  const [apiBaseUrl, setApiBaseUrl] = useState('https://api.anthropic.com');
-  const [apiKeyInput, setApiKeyInput] = useState('');
-  const [apiKeyEnv, setApiKeyEnv] = useState('');
-  const [apiModelsText, setApiModelsText] = useState(
-    'claude-sonnet-4-6, claude-opus-4-6, claude-haiku-4-5'
-  );
-  const [bindRoleTarget, setBindRoleTarget] = useState<'none' | 'backend' | 'pmo' | 'all_coding'>(
-    'none'
-  );
-  const [probingApi, setProbingApi] = useState(false);
-  const [apiProbeResult, setApiProbeResult] = useState<{
+  // Inline 1-Paste Direct API Auto-Connect State
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const relayUrlInputRef = useRef<HTMLInputElement | null>(null);
+  const [inlineApiOpen, setInlineApiOpen] = useState(false);
+  const [updatingApiEngine, setUpdatingApiEngine] = useState<EngineConfig | null>(null);
+  const [inlineApiKey, setInlineApiKey] = useState('');
+  const [showApiKeyPlain, setShowApiKeyPlain] = useState(false);
+  const [showCustomRelay, setShowCustomRelay] = useState(false);
+  const [inlineRelayUrl, setInlineRelayUrl] = useState('');
+  const [connectingApi, setConnectingApi] = useState(false);
+  const [inlineApiFeedback, setInlineApiFeedback] = useState<{
     ok: boolean;
     message: string;
-    endpoint?: string;
   } | null>(null);
-  const [savingApi, setSavingApi] = useState(false);
 
   // SSH Execution Node Modal State (default concurrency = 1 for safe personal subscription hosting)
   const [addingNode, setAddingNode] = useState(false);
@@ -264,164 +207,64 @@ export const EngineQuotaView: React.FC = () => {
     Boolean(draftProbe?.ok) &&
     probedSignature === currentDraftSignature;
 
-  const applyApiPreset = (preset: ApiPreset) => {
-    setSelectedPresetKey(preset.key);
-    setEditingApiEngine(null);
-    const exists = engines.some((e) => e.id === preset.idPrefix);
-    const nextId = exists
-      ? `${preset.idPrefix}-${Math.floor(100 + Math.random() * 900)}`
-      : preset.idPrefix;
-    setApiId(nextId);
-    setApiName(preset.name);
-    setApiFormat(preset.apiFormat);
-    setApiBaseUrl(preset.baseUrl);
-    setApiKeyInput('');
-    setApiKeyEnv('');
-    setApiModelsText(preset.models.join(', '));
-    setApiProbeResult(null);
-  };
-
-  const openCreateApiModal = (presetKey = 'anthropic') => {
-    const preset = API_PRESETS.find((p) => p.key === presetKey) || API_PRESETS[0];
-    applyApiPreset(preset);
-    setBindRoleTarget('none');
-    setApiModalOpen(true);
-  };
-
-  const openEditApiModal = (eng: EngineConfig) => {
-    setEditingApiEngine(eng);
-    setSelectedPresetKey('custom');
-    setApiId(eng.id);
-    setApiName(eng.name);
-    const fmt =
-      (eng.envVars?.COVE_API_FORMAT as ApiWireFormat | undefined) ||
-      (/anthropic\.com/i.test(eng.binaryPath) ? 'anthropic' : 'openai');
-    setApiFormat(fmt === 'anthropic' ? 'anthropic' : 'openai');
-    setApiBaseUrl(eng.envVars?.COVE_API_BASE_URL || eng.binaryPath || '');
-    setApiKeyInput('');
-    setApiKeyEnv(eng.envVars?.COVE_API_KEY_ENV || '');
-    setApiModelsText(
-      (eng.availableModels.length > 0 ? eng.availableModels : [eng.defaultModel]).join(', ')
-    );
-    setBindRoleTarget('none');
-    setApiProbeResult(null);
-    setApiModalOpen(true);
-  };
-
-  const parseModelsList = (): string[] => {
-    const list = apiModelsText
-      .split(/[,，\n]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    return list.length > 0 ? Array.from(new Set(list)) : ['default'];
-  };
-
-  const handleProbeApi = async () => {
-    const models = parseModelsList();
-    if (!apiBaseUrl.trim() || probingApi) return;
-    setProbingApi(true);
-    setApiProbeResult(null);
-    try {
-      const res = await api.probeApiEngine({
-        apiFormat,
-        baseUrl: apiBaseUrl.trim(),
-        apiKey: apiKeyInput.trim() || undefined,
-        apiKeyEnv: apiKeyEnv.trim() || undefined,
-        engineId: editingApiEngine?.id,
-        model: models[0],
-      });
-      setApiProbeResult({
-        ok: res.ok,
-        message: res.message,
-        endpoint: res.endpoint,
-      });
-      if (res.ok) {
-        showToast(res.message);
-      }
-    } catch (err) {
-      setApiProbeResult({
-        ok: false,
-        message: err instanceof Error ? err.message : '连接测试失败',
-      });
-    } finally {
-      setProbingApi(false);
-    }
-  };
-
-  const handleSaveApiEngine = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (savingApi) return;
-    const models = parseModelsList();
-    const defaultModel = models[0];
-    const cleanUrl = apiBaseUrl.trim().replace(/\/+$/, '');
-    const envVars: Record<string, string> = {
-      COVE_API_FORMAT: apiFormat,
-      COVE_API_BASE_URL: cleanUrl,
-      ...(apiKeyEnv.trim() ? { COVE_API_KEY_ENV: apiKeyEnv.trim() } : {}),
-      ...(apiKeyInput.trim() ? { COVE_API_KEY: apiKeyInput.trim() } : {}),
-    };
-
-    setSavingApi(true);
-    try {
-      let targetEngineId = apiId.trim().toLowerCase();
-      if (editingApiEngine) {
-        targetEngineId = editingApiEngine.id;
-        await api.updateEngine(editingApiEngine.id, {
-          name: apiName.trim(),
-          binaryPath: cleanUrl,
-          defaultModel,
-          availableModels: models,
-          argsTemplate: apiFormat,
-          envVars,
-        });
-      } else {
-        await api.createEngine({
-          id: targetEngineId,
-          name: apiName.trim(),
-          type: 'api',
-          binaryPath: cleanUrl,
-          defaultModel,
-          defaultEffort: 'medium',
-          availableModels: models,
-          availableEfforts: ['low', 'medium', 'high'],
-          argsTemplate: apiFormat,
-          envVars,
-        });
-      }
-
-      if (bindRoleTarget !== 'none') {
-        const targetRoleIds =
-          bindRoleTarget === 'backend'
-            ? ['role-backend']
-            : bindRoleTarget === 'pmo'
-              ? ['role-pmo']
-              : ['role-pmo', 'role-backend', 'role-frontend', 'role-reviewer'];
-        await Promise.all(
-          roles
-            .filter((r) => targetRoleIds.includes(r.id))
-            .map((r) =>
-              api.updateRole(r.id, {
-                primaryEngineId: targetEngineId,
-                primaryModel: defaultModel,
-              })
-            )
+  const focusInlineApiInput = (targetEngine: EngineConfig | null = null) => {
+    setUpdatingApiEngine(targetEngine);
+    setInlineApiOpen(true);
+    setInlineApiFeedback(null);
+    if (targetEngine) {
+      const existingBase = targetEngine.envVars?.COVE_API_BASE_URL || targetEngine.binaryPath || '';
+      const isStandardOfficial =
+        /api\.anthropic\.com|api\.openai\.com|api\.deepseek\.com|openrouter\.ai|generativelanguage\.googleapis\.com|api\.moonshot\.cn|dashscope\.aliyuncs\.com|api\.siliconflow\.cn|open\.bigmodel\.cn|api\.x\.ai|api\.groq\.com/i.test(
+          existingBase
         );
-        await refreshRoles();
+      setInlineRelayUrl(isStandardOfficial ? '' : existingBase);
+      setShowCustomRelay(!isStandardOfficial && Boolean(existingBase));
+    } else {
+      setInlineRelayUrl('');
+      setShowCustomRelay(false);
+    }
+    setInlineApiKey('');
+    setTimeout(() => {
+      apiKeyInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      apiKeyInputRef.current?.focus();
+    }, 30);
+  };
+
+  const handleAutoConnectApi = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (connectingApi || (!inlineApiKey.trim() && !inlineRelayUrl.trim())) return;
+    setConnectingApi(true);
+    setInlineApiFeedback(null);
+    try {
+      const res = await api.autoConnectApiEngine({
+        apiKey: inlineApiKey.trim() || 'local',
+        baseUrl: showCustomRelay && inlineRelayUrl.trim() ? inlineRelayUrl.trim() : undefined,
+        engineId: updatingApiEngine?.id,
+      });
+      if (!res.ok) {
+        setInlineApiFeedback({ ok: false, message: res.message });
+        if (res.needBaseUrl) {
+          setShowCustomRelay(true);
+          setTimeout(() => relayUrlInputRef.current?.focus(), 40);
+        }
+        return;
       }
 
-      setApiModalOpen(false);
-      setEditingApiEngine(null);
-      setApiKeyInput('');
+      setInlineApiKey('');
+      setInlineRelayUrl('');
+      setShowCustomRelay(false);
+      setUpdatingApiEngine(null);
+      setInlineApiOpen(false);
+      setInlineApiFeedback(null);
       await refreshEnginesAndQuota();
-      showToast(
-        editingApiEngine
-          ? `已更新直连 API「${apiName.trim()}」`
-          : `已接入直连 API「${apiName.trim()}」`
-      );
+      showToast(`${res.message} · 可在 Genies 工牌或对话模型栏中按需选用`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '保存直连 API 失败');
+      setInlineApiFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : '自动连接失败，请检查网络或密钥',
+      });
     } finally {
-      setSavingApi(false);
+      setConnectingApi(false);
     }
   };
 
@@ -576,7 +419,7 @@ export const EngineQuotaView: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => openCreateApiModal('anthropic')}
+            onClick={() => focusInlineApiInput(null)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
           >
             <KeyRound className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
@@ -600,174 +443,301 @@ export const EngineQuotaView: React.FC = () => {
 
       <div className="flex-1 overflow-y-auto px-8 py-6">
         <div className="mx-auto max-w-4xl space-y-8">
-          {/* Section 1: Direct API Engines (Zero CLI install required) */}
-          <section className="space-y-2.5">
+          {/* Section 1: Direct API Engines (Inline 1-Paste Auto-Connect, Zero Form Friction) */}
+          <section className="space-y-3">
             <div className="flex items-center justify-between px-1">
-              <div className="flex items-baseline gap-2">
+              <div className="flex flex-wrap items-baseline gap-2">
                 <h2 className="text-[13px] font-semibold text-[var(--cw-text)]">直连 API 引擎</h2>
                 <span className="text-xs text-[var(--cw-text-faint)]">
-                  无需安装 CLI，通过 Base URL + API Key 直接读写隔离工作树与运行测试
+                  粘贴 API Key 自动识别服务商与可用模型，连接后不改现有配置，按需为各 Genie 选择模型
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => openCreateApiModal('anthropic')}
-                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>新建 API 连接</span>
-              </button>
+              {apiEngines.length > 0 && !inlineApiOpen && (
+                <button
+                  type="button"
+                  onClick={() => focusInlineApiInput(null)}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>添加另一个 Key</span>
+                </button>
+              )}
             </div>
 
-            {apiEngines.length === 0 ? (
-              <div className="cw-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-4 text-xs">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)]">
-                    <Globe className="h-4 w-4" strokeWidth={1.75} />
-                  </div>
-                  <div>
-                    <div className="text-[13px] font-medium text-[var(--cw-text)]">
-                      通过 API Key 直接连接大模型
-                    </div>
-                    <div className="mt-0.5 text-[11.5px] text-[var(--cw-text-faint)]">
-                      内置文件检索、编辑、新建与终端执行工具，支持官方接口与任意兼容中转站
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {API_PRESETS.slice(0, 5).map((preset) => (
-                    <button
-                      key={preset.key}
-                      type="button"
-                      onClick={() => openCreateApiModal(preset.key)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
-                    >
-                      <EngineBrandIcon
-                        vendor={resolveEngineVendor({
-                          id: preset.key,
-                          name: preset.label,
-                          baseUrl: preset.baseUrl,
-                          type: 'api',
-                        })}
-                        size={13}
-                        className="text-[var(--cw-text-muted)]"
-                      />
-                      <span>+ {preset.label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              <div className="cw-glass divide-y divide-[var(--cw-border)] overflow-hidden rounded-2xl">
+            {apiEngines.length > 0 && (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {apiEngines.map((eng) => {
                   const health = HEALTH_LABEL[eng.healthStatus] || HEALTH_LABEL.missing;
                   const q = quotaMap.get(eng.id);
-                  const hasUsage =
-                    Boolean(q) && (q!.window3hUsedTokens > 0 || q!.window7dUsedTokens > 0);
-                  const fmt =
-                    eng.envVars?.COVE_API_FORMAT === 'anthropic' ? 'Anthropic 协议' : 'OpenAI 兼容';
+                  const used3h = q ? (q.window3hUsedTokens / 1000).toFixed(1) : '0.0';
+                  const used7d = q ? (q.window7dUsedTokens / 1000).toFixed(1) : '0.0';
                   const keyHint = eng.envVars?.COVE_API_KEY_HINT;
-                  const keyEnv = eng.envVars?.COVE_API_KEY_ENV;
+                  const vendor = resolveEngineVendor({
+                    id: eng.id,
+                    type: eng.type,
+                    name: eng.name,
+                    baseUrl: eng.envVars?.COVE_API_BASE_URL,
+                  });
 
                   return (
                     <div
                       key={eng.id}
-                      className="flex items-center justify-between gap-4 px-5 py-3.5 text-xs transition hover:bg-[var(--cw-surface-hover)]/45"
+                      className="cw-glass group flex min-w-0 flex-col justify-between rounded-2xl p-4 text-xs transition hover:border-[var(--cw-border-strong)]"
                     >
-                      <div className="flex min-w-0 items-start gap-3.5">
-                        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[var(--cw-text)]">
-                          <EngineBrandIcon
-                            vendor={resolveEngineVendor({
-                              id: eng.id,
-                              type: eng.type,
-                              name: eng.name,
-                              baseUrl: eng.envVars?.COVE_API_BASE_URL,
-                            })}
-                            size={17}
-                          />
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex min-w-0 items-start gap-3">
+                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[var(--cw-text)]">
+                            <EngineBrandIcon vendor={vendor} size={19} />
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--cw-text)]">
+                                {eng.name}
+                              </span>
+                              <span
+                                className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${toneBadgeClass(
+                                  health.tone
+                                )}`}
+                              >
+                                {health.label}
+                              </span>
+                              {keyHint && (
+                                <span className="font-mono text-[10.5px] text-[var(--cw-text-faint)]">
+                                  {keyHint}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="mt-1 flex items-center gap-1.5 truncate text-[11px] text-[var(--cw-text-muted)]">
+                              <span className="truncate font-mono">
+                                默认 {eng.defaultModel}
+                              </span>
+                              <span className="text-[var(--cw-text-faint)]">·</span>
+                              <span className="shrink-0 text-[var(--cw-text-faint)]">
+                                {eng.availableModels.length} 个模型
+                              </span>
+                            </div>
+                          </div>
                         </div>
 
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-[13.5px] font-medium text-[var(--cw-text)]">
-                              {eng.name}
-                            </span>
-                            <span
-                              className={`rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${toneBadgeClass(
-                                health.tone
-                              )}`}
-                            >
-                              {health.label}
-                            </span>
-                            <span className="rounded-md border border-[var(--cw-border)] px-1.5 py-0.5 text-[10.5px] text-[var(--cw-text-muted)]">
-                              {fmt}
-                            </span>
-                            <span className="font-mono text-[11px] text-[var(--cw-text-faint)]">
-                              默认 {eng.defaultModel}
-                            </span>
-                          </div>
-
-                          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--cw-text-muted)]">
-                            <span className="max-w-[340px] truncate font-mono text-[var(--cw-text-faint)]">
-                              {eng.envVars?.COVE_API_BASE_URL || eng.binaryPath}
-                            </span>
-                            {keyHint && (
-                              <>
-                                <span className="text-[var(--cw-text-faint)]">·</span>
-                                <span className="font-mono text-[11px] text-[var(--cw-text-faint)]">
-                                  密钥 {keyHint}
-                                </span>
-                              </>
-                            )}
-                            {!keyHint && keyEnv && (
-                              <>
-                                <span className="text-[var(--cw-text-faint)]">·</span>
-                                <span className="font-mono text-[11px] text-[var(--cw-text-faint)]">
-                                  ${keyEnv}
-                                </span>
-                              </>
-                            )}
-                            {eng.healthStatus !== 'ok' && eng.fixHint && (
-                              <>
-                                <span className="text-[var(--cw-text-faint)]">·</span>
-                                <span>{eng.fixHint}</span>
-                              </>
-                            )}
-                          </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => focusInlineApiInput(eng)}
+                            title="粘贴新密钥并刷新可用模型"
+                            className="rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
+                          >
+                            更换密钥
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteCustomEngine(eng)}
+                            title="移除该 API 连接"
+                            className="rounded-lg p-1.5 text-[var(--cw-text-faint)] transition hover:bg-rose-500/12 hover:text-rose-500"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-2">
-                        {hasUsage && q && (
-                          <span className="font-mono text-[11px] tabular-nums text-[var(--cw-text-muted)]">
-                            3h {(q.window3hUsedTokens / 1000).toFixed(1)}k · 7d{' '}
-                            {(q.window7dUsedTokens / 1000).toFixed(1)}k
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => openEditApiModal(eng)}
-                          title="编辑接口地址、模型或密钥"
-                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
+                      <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-[var(--cw-border)] pt-2.5 text-[11px]">
+                        <span
+                          title={eng.envVars?.COVE_API_BASE_URL || eng.binaryPath}
+                          className="truncate font-mono text-[10.5px] text-[var(--cw-text-faint)]"
                         >
-                          <Pencil className="h-3 w-3 text-[var(--cw-text-muted)]" />
-                          <span>编辑</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteCustomEngine(eng)}
-                          title="移除该 API 连接"
-                          className="rounded-lg p-1.5 text-[var(--cw-text-faint)] transition hover:bg-rose-500/12 hover:text-rose-500"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                          {eng.envVars?.COVE_API_BASE_URL || eng.binaryPath}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--cw-text-faint)]">
+                          3h {used3h}k · 7d {used7d}k
+                        </span>
                       </div>
                     </div>
                   );
                 })}
               </div>
             )}
+
+            {(apiEngines.length === 0 || inlineApiOpen) &&
+              (() => {
+                const livePreview = detectLiveKeyPreview(inlineApiKey, inlineRelayUrl);
+                return (
+                  <form
+                    onSubmit={handleAutoConnectApi}
+                    className="cw-glass space-y-2.5 rounded-2xl p-4 text-xs"
+                  >
+                    {updatingApiEngine && (
+                      <div className="flex items-center justify-between text-[11.5px] text-[var(--cw-text-muted)]">
+                        <span>
+                          正在更新 <strong className="text-[var(--cw-text)]">{updatingApiEngine.name}</strong> 的密钥并重新拉取可用模型
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUpdatingApiEngine(null);
+                            setInlineApiOpen(false);
+                            setInlineApiFeedback(null);
+                          }}
+                          className="text-[var(--cw-text-faint)] hover:text-[var(--cw-text)]"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2">
+                      <div className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3.5 py-2 transition focus-within:border-[var(--cw-text)]">
+                        {livePreview ? (
+                          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-[var(--cw-card-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--cw-text)]">
+                            <EngineBrandIcon vendor={livePreview.vendor} size={13} />
+                            <span>{livePreview.label}</span>
+                          </span>
+                        ) : (
+                          <KeyRound className="h-4 w-4 shrink-0 text-[var(--cw-text-faint)]" />
+                        )}
+
+                        <input
+                          ref={apiKeyInputRef}
+                          type={showApiKeyPlain ? 'text' : 'password'}
+                          autoComplete="off"
+                          spellCheck={false}
+                          disabled={connectingApi}
+                          value={inlineApiKey}
+                          onChange={(e) => {
+                            setInlineApiKey(e.target.value);
+                            if (inlineApiFeedback) setInlineApiFeedback(null);
+                          }}
+                          placeholder="粘贴 API Key 即可一键自动连接（支持 Claude / OpenAI / Gemini / DeepSeek / OpenRouter / Kimi / Qwen…）"
+                          className="min-w-0 flex-1 bg-transparent font-mono text-[12.5px] text-[var(--cw-text)] outline-none placeholder:font-sans placeholder:text-[var(--cw-text-faint)]"
+                        />
+
+                        {inlineApiKey && (
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={() => setShowApiKeyPlain((v) => !v)}
+                            title={showApiKeyPlain ? '隐藏密钥' : '查看密钥'}
+                            className="shrink-0 rounded p-1 text-[var(--cw-text-faint)] transition hover:text-[var(--cw-text)]"
+                          >
+                            {showApiKeyPlain ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={
+                          connectingApi || (!inlineApiKey.trim() && !inlineRelayUrl.trim())
+                        }
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--cw-text)] px-4 py-2.5 text-xs font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-35"
+                      >
+                        {connectingApi && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        <span>
+                          {connectingApi
+                            ? '自动识别连接中…'
+                            : updatingApiEngine
+                              ? '更新并连接'
+                              : '连接'}
+                        </span>
+                      </button>
+
+                      {apiEngines.length > 0 && !updatingApiEngine && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInlineApiOpen(false);
+                            setInlineApiFeedback(null);
+                          }}
+                          className="shrink-0 rounded-xl px-2.5 py-2 text-xs text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                        >
+                          收起
+                        </button>
+                      )}
+                    </div>
+
+                    {showCustomRelay && (
+                      <div className="flex items-center gap-2 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] px-3.5 py-2">
+                        <span className="shrink-0 text-[11px] font-medium text-[var(--cw-text-muted)]">
+                          中转 / 本地地址
+                        </span>
+                        <input
+                          ref={relayUrlInputRef}
+                          type="text"
+                          spellCheck={false}
+                          disabled={connectingApi}
+                          value={inlineRelayUrl}
+                          onChange={(e) => {
+                            setInlineRelayUrl(e.target.value);
+                            if (inlineApiFeedback) setInlineApiFeedback(null);
+                          }}
+                          placeholder="https://api.your-relay.com/v1 或 http://127.0.0.1:11434/v1（官方 Key 留空即可）"
+                          className="min-w-0 flex-1 bg-transparent font-mono text-xs text-[var(--cw-text)] outline-none placeholder:font-sans placeholder:text-[var(--cw-text-faint)]"
+                        />
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px] text-[var(--cw-text-faint)]">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="inline-flex items-center gap-1">
+                          <EngineBrandIcon vendor="claude" size={12} />
+                          <span>Claude</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <EngineBrandIcon vendor="openai" size={12} />
+                          <span>OpenAI</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <EngineBrandIcon vendor="gemini" size={12} />
+                          <span>Gemini</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <EngineBrandIcon vendor="deepseek" size={12} />
+                          <span>DeepSeek</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <EngineBrandIcon vendor="openrouter" size={12} />
+                          <span>OpenRouter</span>
+                        </span>
+                        <span>· 自动识别协议并同步可用模型列表，密钥本地脱敏保存</span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowCustomRelay((v) => !v)}
+                        className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
+                      >
+                        <span>{showCustomRelay ? '收起中转地址' : '第三方中转地址 (可选)'}</span>
+                        {showCustomRelay ? (
+                          <ChevronUp className="h-3 w-3" />
+                        ) : (
+                          <ChevronDown className="h-3 w-3" />
+                        )}
+                      </button>
+                    </div>
+
+                    {inlineApiFeedback && (
+                      <div
+                        className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-[11.5px] ${
+                          inlineApiFeedback.ok
+                            ? 'border-emerald-500/30 bg-emerald-500/8 text-emerald-600 dark:text-emerald-400'
+                            : 'border-rose-500/30 bg-rose-500/8 text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {inlineApiFeedback.ok ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        ) : (
+                          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                        <span>{inlineApiFeedback.message}</span>
+                      </div>
+                    )}
+                  </form>
+                );
+              })()}
           </section>
 
           {/* Section 2: Execution Nodes (macOS System Settings Inset Group) */}
@@ -1146,277 +1116,6 @@ export const EngineQuotaView: React.FC = () => {
           </section>
         </div>
       </div>
-
-      {/* Add / Edit Direct API Engine Sheet */}
-      {apiModalOpen && (
-        <div
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setApiModalOpen(false);
-          }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm"
-        >
-          <form
-            onSubmit={handleSaveApiEngine}
-            className="cw-popover cw-modal-pop w-full max-w-xl rounded-2xl p-6 text-xs"
-          >
-            <div className="mb-4 flex items-start justify-between gap-3">
-              <div>
-                <h3 className="text-[15px] font-semibold text-[var(--cw-text)]">
-                  {editingApiEngine ? `编辑直连 API · ${editingApiEngine.name}` : '添加直连 API 引擎'}
-                </h3>
-                <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--cw-text-muted)]">
-                  支持 Anthropic 官方与兼容中转站（/v1/messages）、OpenAI / DeepSeek / OpenRouter / Gemini 兼容接口（/v1/chat/completions），自带隔离工作树读写与终端工具集
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setApiModalOpen(false)}
-                className="rounded-lg p-1.5 text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            {!editingApiEngine && (
-              <div className="mb-4">
-                <div className="mb-1.5 text-[11px] font-medium text-[var(--cw-text-muted)]">
-                  快速填入服务商模板
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {API_PRESETS.map((preset) => (
-                    <button
-                      key={preset.key}
-                      type="button"
-                      onClick={() => applyApiPreset(preset)}
-                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                        selectedPresetKey === preset.key
-                          ? 'border-[var(--cw-text)] bg-[var(--cw-text)] text-[var(--cw-bg)]'
-                          : 'border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)] hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]'
-                      }`}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="space-y-3.5">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div className="sm:col-span-2">
-                  <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                    显示名称
-                  </label>
-                  <input
-                    required
-                    value={apiName}
-                    onChange={(e) => setApiName(e.target.value)}
-                    placeholder="例如：Claude Direct API"
-                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 outline-none focus:border-[var(--cw-border-strong)]"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                    引擎唯一 ID
-                  </label>
-                  <input
-                    required
-                    disabled={Boolean(editingApiEngine)}
-                    value={apiId}
-                    onChange={(e) => setApiId(e.target.value)}
-                    placeholder="anthropic-api"
-                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)] disabled:opacity-55"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div>
-                  <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                    协议类型
-                  </label>
-                  <div className="grid grid-cols-2 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setApiFormat('anthropic')}
-                      className={`rounded-lg py-1.5 text-[11px] font-medium transition ${
-                        apiFormat === 'anthropic'
-                          ? 'bg-[var(--cw-surface-strong)] text-[var(--cw-text)] shadow-xs'
-                          : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
-                      }`}
-                    >
-                      Anthropic
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setApiFormat('openai')}
-                      className={`rounded-lg py-1.5 text-[11px] font-medium transition ${
-                        apiFormat === 'openai'
-                          ? 'bg-[var(--cw-surface-strong)] text-[var(--cw-text)] shadow-xs'
-                          : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
-                      }`}
-                    >
-                      OpenAI 兼容
-                    </button>
-                  </div>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                    API Base URL
-                  </label>
-                  <input
-                    required
-                    value={apiBaseUrl}
-                    onChange={(e) => setApiBaseUrl(e.target.value)}
-                    placeholder={
-                      apiFormat === 'anthropic'
-                        ? 'https://api.anthropic.com'
-                        : 'https://api.openai.com/v1'
-                    }
-                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div className="sm:col-span-2">
-                  <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                    API Key（加密脱敏落库，接口不回显明文）
-                  </label>
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    value={apiKeyInput}
-                    onChange={(e) => setApiKeyInput(e.target.value)}
-                    placeholder={
-                      editingApiEngine?.envVars?.COVE_API_KEY_HINT
-                        ? `已保存 (${editingApiEngine.envVars.COVE_API_KEY_HINT})，留空则保持原密钥`
-                        : 'sk-...'
-                    }
-                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                    或读环境变量（可选）
-                  </label>
-                  <input
-                    value={apiKeyEnv}
-                    onChange={(e) => setApiKeyEnv(e.target.value)}
-                    placeholder={
-                      API_PRESETS.find((p) => p.key === selectedPresetKey)?.envPlaceholder ||
-                      'ANTHROPIC_API_KEY'
-                    }
-                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                  可用模型（逗号分隔，首项作为默认模型）
-                </label>
-                <input
-                  required
-                  value={apiModelsText}
-                  onChange={(e) => setApiModelsText(e.target.value)}
-                  placeholder="claude-sonnet-4-6, claude-opus-4-6"
-                  className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                  保存后快捷绑定至 Genie 角色
-                </label>
-                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-                  {[
-                    { key: 'none' as const, label: '暂不修改角色' },
-                    { key: 'backend' as const, label: '后端大师' },
-                    { key: 'pmo' as const, label: '主工作台 (项目经理)' },
-                    { key: 'all_coding' as const, label: '全部编码 Genie' },
-                  ].map((opt) => (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      onClick={() => setBindRoleTarget(opt.key)}
-                      className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
-                        bindRoleTarget === opt.key
-                          ? 'border-[var(--cw-text)] bg-[var(--cw-active-pill)] text-[var(--cw-text)]'
-                          : 'border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {apiProbeResult && (
-                <div
-                  className={`rounded-xl border p-3 ${
-                    apiProbeResult.ok
-                      ? 'border-emerald-500/30 bg-emerald-500/8'
-                      : 'border-rose-500/30 bg-rose-500/8'
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5 font-medium">
-                    {apiProbeResult.ok ? (
-                      <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                    ) : (
-                      <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-400" />
-                    )}
-                    <span
-                      className={
-                        apiProbeResult.ok
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-rose-600 dark:text-rose-400'
-                      }
-                    >
-                      {apiProbeResult.message}
-                    </span>
-                  </div>
-                  {apiProbeResult.endpoint && (
-                    <div className="mt-1 truncate font-mono text-[10.5px] text-[var(--cw-text-faint)]">
-                      POST {apiProbeResult.endpoint}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="mt-5 flex items-center justify-between gap-2">
-              <button
-                type="button"
-                disabled={!apiBaseUrl.trim() || probingApi}
-                onClick={() => void handleProbeApi()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3.5 py-2 font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)] disabled:opacity-40"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${probingApi ? 'animate-spin' : ''}`} />
-                <span>{probingApi ? '连接测试中…' : '测试 API 连通性'}</span>
-              </button>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setApiModalOpen(false)}
-                  className="rounded-lg px-3.5 py-2 text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={!apiName.trim() || !apiBaseUrl.trim() || savingApi}
-                  className="rounded-lg bg-[var(--cw-text)] px-4 py-2 font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-35"
-                >
-                  {savingApi ? '保存中…' : editingApiEngine ? '保存更新' : '保存并启用'}
-                </button>
-              </div>
-            </div>
-          </form>
-        </div>
-      )}
 
       {/* Add Remote SSH Execution Node Sheet */}
       {addingNode && (
