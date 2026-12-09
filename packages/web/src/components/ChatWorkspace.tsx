@@ -131,6 +131,7 @@ export const ChatWorkspace: React.FC = () => {
     mergeWorktreeLocal,
     sendChat,
     cancelSession,
+    deleteSession,
     refreshBoard,
     refreshRoles,
     showToast,
@@ -2159,13 +2160,29 @@ export const ChatWorkspace: React.FC = () => {
             )}
 
             {!isMember && isReadOnlyShift && (
-              <button
-                type="button"
-                onClick={() => void openPmoConsole()}
-                className="rounded-full bg-blue-600 px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:bg-blue-500"
-              >
-                回到当班
-              </button>
+              <>
+                {session?.pmoRole === 'archived_readonly' && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await deleteSession(session.id);
+                      showToast(`已删除历史版本「${session.title}」`);
+                    }}
+                    title="删除此历史版本"
+                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] text-rose-500 transition hover:bg-rose-500/12"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>删除此版本</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void openPmoConsole()}
+                  className="rounded-full bg-[var(--cw-text)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--cw-bg)] transition hover:opacity-90"
+                >
+                  回到主工作台
+                </button>
+              </>
             )}
 
             {!isMember && activeGoal && (

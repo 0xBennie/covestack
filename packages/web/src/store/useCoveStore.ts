@@ -1076,17 +1076,28 @@ export const useCoveStore = create<CoveState>((set, get) => ({
 
   deleteSession: async (sessionId) => {
     await api.deleteSession(sessionId);
+    let switchedToId = '';
     set((s) => {
       const nextSessions = s.sessions.filter((x) => x.id !== sessionId);
-      const nextActiveId =
-        s.activeSessionId === sessionId
-          ? nextSessions.find((x) => x.mode !== 'side_ask' && !x.archived)?.id || ''
-          : s.activeSessionId;
+      let nextActiveId = s.activeSessionId;
+      if (s.activeSessionId === sessionId) {
+        nextActiveId =
+          nextSessions.find((x) => x.pmoRole === 'primary')?.id ||
+          nextSessions.find((x) => x.mode !== 'side_ask' && !x.archived)?.id ||
+          '';
+        switchedToId = nextActiveId;
+      }
       return {
         sessions: nextSessions,
         activeSessionId: nextActiveId,
       };
     });
+    if (switchedToId && !get().messagesBySession[switchedToId]) {
+      const msgs = await api.getMessages(switchedToId).catch(() => []);
+      set((s) => ({
+        messagesBySession: { ...s.messagesBySession, [switchedToId]: msgs },
+      }));
+    }
   },
 
   cleanupEmptySessions: async () => {

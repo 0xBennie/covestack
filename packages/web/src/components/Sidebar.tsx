@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity,
@@ -94,6 +94,53 @@ export const Sidebar: React.FC = () => {
   const [needsYouOpen, setNeedsYouOpen] = useState(true);
   const [collapsedGoalTrees, setCollapsedGoalTrees] = useState<Record<string, boolean>>({});
   const [summonGoalId, setSummonGoalId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    title?: string;
+    items: Array<{
+      label: string;
+      icon?: React.ReactNode;
+      danger?: boolean;
+      onClick: () => void | Promise<void>;
+    }>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
+
+  const openContextMenu = (
+    e: React.MouseEvent,
+    items: Array<{
+      label: string;
+      icon?: React.ReactNode;
+      danger?: boolean;
+      onClick: () => void | Promise<void>;
+    }>,
+    title?: string
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (items.length === 0) return;
+    const menuWidth = 188;
+    const menuHeight = items.length * 34 + (title ? 28 : 12);
+    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
+    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
+    setContextMenu({ x: Math.max(8, x), y: Math.max(8, y), title, items });
+  };
 
   const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0];
   const activeSession = sessions.find((s) => s.id === activeSessionId);
@@ -314,6 +361,47 @@ export const Sidebar: React.FC = () => {
     }
   };
 
+  const handleDeleteGoalCleanly = async (goal: Goal) => {
+    try {
+      const childGoalSessions = sessions.filter((s) => s.goalId === goal.id);
+      await api.deleteGoal(goal.id);
+      await Promise.all(childGoalSessions.map((s) => deleteSession(s.id).catch(() => {})));
+      await Promise.all([refreshBoard(), selectProject(activeProjectId)]);
+      showToast(`已删除「${goal.title}」`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '删除任务失败');
+    }
+  };
+
+  const handleDeleteArchivedSession = async (sess: Session, labelPrefix = '') => {
+    try {
+      await deleteSession(sess.id);
+      showToast(`已删除${labelPrefix}「${sess.title}」`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '删除会话失败');
+    }
+  };
+
+  const handleClearAllArchived = async () => {
+    try {
+      for (const g of doneGoals) {
+        const childGoalSessions = sessions.filter((s) => s.goalId === g.id);
+        await api.deleteGoal(g.id).catch(() => {});
+        await Promise.all(childGoalSessions.map((s) => deleteSession(s.id).catch(() => {})));
+      }
+      await Promise.all(
+        [...pmoArchivedShifts, ...archivedNonPmoSessions].map((s) =>
+          deleteSession(s.id).catch(() => {})
+        )
+      );
+      await refreshBoard();
+      setArchivedOpen(false);
+      showToast('已清空全部归档与旧版本');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '清空归档失败');
+    }
+  };
+
   const renderMemberSessionPill = (sess: Session, sharedFromTeammate = false) => {
     const isSelected = activeNav === 'chat' && !draftTask && activeSessionId === sess.id;
     const vis = resolveRoleVisual(sess.roleId, roles);
@@ -382,6 +470,35 @@ export const Sidebar: React.FC = () => {
       <div key={goal.id} className="relative">
         <div
           onClick={() => void openTaskCabin(goal.id)}
+          onContextMenu={(e) => {
+            if (isMember) return;
+            openContextMenu(
+              e,
+              [
+                {
+                  label: '召唤 Genie 子会话',
+                  icon: <Plus className="h-3.5 w-3.5" />,
+                  onClick: () => setSummonGoalId(goal.id),
+                },
+                {
+                  label: '完成并归档',
+                  icon: <Check className="h-3.5 w-3.5" />,
+                  onClick: async () => {
+                    await api.updateGoal(goal.id, { status: 'done' });
+                    await Promise.all([refreshBoard(), selectProject(activeProjectId)]);
+                    showToast(`已完成并归档「${goal.title}」`);
+                  },
+                },
+                {
+                  label: '删除任务',
+                  icon: <Trash2 className="h-3.5 w-3.5" />,
+                  danger: true,
+                  onClick: () => handleDeleteGoalCleanly(goal),
+                },
+              ],
+              goal.title
+            );
+          }}
           className={`group flex w-full cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1.5 text-left text-[12.5px] transition ${
             isMainSelected
               ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)]'
@@ -474,15 +591,7 @@ export const Sidebar: React.FC = () => {
               <button
                 type="button"
                 title="删除任务"
-                onClick={async () => {
-                  try {
-                    await api.deleteGoal(goal.id);
-                    await Promise.all([refreshBoard(), selectProject(activeProjectId)]);
-                    showToast(`已删除「${goal.title}」`);
-                  } catch (err) {
-                    showToast(err instanceof Error ? err.message : '删除任务失败');
-                  }
-                }}
+                onClick={() => void handleDeleteGoalCleanly(goal)}
                 className="flex h-5 w-5 items-center justify-center rounded-full text-[var(--cw-text-faint)] transition hover:bg-rose-500/15 hover:text-rose-400"
               >
                 <Trash2 className="h-3 w-3" />
@@ -545,6 +654,26 @@ export const Sidebar: React.FC = () => {
               return (
                 <div
                   key={gs.id}
+                  onContextMenu={(e) => {
+                    if (isMember) return;
+                    openContextMenu(
+                      e,
+                      [
+                        {
+                          label: '归档该分支对话',
+                          icon: <Archive className="h-3.5 w-3.5" />,
+                          onClick: () => archiveSession(gs.id, true),
+                        },
+                        {
+                          label: '删除该分支对话',
+                          icon: <Trash2 className="h-3.5 w-3.5" />,
+                          danger: true,
+                          onClick: () => handleDeleteArchivedSession(gs),
+                        },
+                      ],
+                      label
+                    );
+                  }}
                   className={`group flex items-center gap-1 rounded-full pr-1 transition ${
                     isSubSelected
                       ? 'bg-[var(--cw-active-pill)] text-[var(--cw-active-pill-text)]'
@@ -613,6 +742,7 @@ export const Sidebar: React.FC = () => {
 
   return (
     <aside
+      onContextMenu={(e) => e.preventDefault()}
       className={`cw-floating-sidebar m-2.5 mr-0 flex w-[256px] shrink-0 flex-col overflow-hidden rounded-[22px] select-none ${
         isTauriDesktop ? 'mt-8 h-[calc(100%-42px)]' : 'h-[calc(100%-20px)]'
       }`}
@@ -884,6 +1014,41 @@ export const Sidebar: React.FC = () => {
                     {/* 1-Click Direct Workspace Folder Row */}
                     <div
                       title={proj.repoPath}
+                      onContextMenu={(e) => {
+                        const menuItems: Array<{
+                          label: string;
+                          icon?: React.ReactNode;
+                          danger?: boolean;
+                          onClick: () => void | Promise<void>;
+                        }> = [
+                          {
+                            label: '新建任务',
+                            icon: <Plus className="h-3.5 w-3.5" />,
+                            onClick: async () => {
+                              if (!isCurrent) await selectProject(proj.id);
+                              setCollapsedProjects((prev) => ({ ...prev, [proj.id]: false }));
+                              startDraftTask('main');
+                            },
+                          },
+                          {
+                            label: '工作区设置…',
+                            icon: <Settings2 className="h-3.5 w-3.5" />,
+                            onClick: () => openManageProject(proj),
+                          },
+                        ];
+                        if (projects.length > 1) {
+                          menuItems.push({
+                            label: '移除此工作区',
+                            icon: <Trash2 className="h-3.5 w-3.5" />,
+                            danger: true,
+                            onClick: async () => {
+                              await deleteProject(proj.id);
+                              showToast(`已移除工作区「${proj.name}」`);
+                            },
+                          });
+                        }
+                        openContextMenu(e, menuItems, proj.name);
+                      }}
                       onClick={() => {
                         if (!isCurrent) {
                           setCollapsedProjects((prev) => ({ ...prev, [proj.id]: false }));
@@ -954,6 +1119,19 @@ export const Sidebar: React.FC = () => {
                         {/* Primary PMO Workbench inside this Workspace */}
                         <div
                           onClick={() => void openPmoConsole()}
+                          onContextMenu={(e) =>
+                            openContextMenu(
+                              e,
+                              [
+                                {
+                                  label: '新建工作台会话（旧会话归档）',
+                                  icon: <RotateCw className="h-3.5 w-3.5" />,
+                                  onClick: () => rotatePrimaryPmo(),
+                                },
+                              ],
+                              '主工作台'
+                            )
+                          }
                           className={`group flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-[12.5px] transition ${
                             activeNav === 'chat' &&
                             !draftTask &&
@@ -1027,6 +1205,33 @@ export const Sidebar: React.FC = () => {
                                   onClick={() => {
                                     if (!isRenaming) void selectSession(sess.id);
                                   }}
+                                  onContextMenu={(e) =>
+                                    openContextMenu(
+                                      e,
+                                      [
+                                        {
+                                          label: '重命名',
+                                          icon: <Pencil className="h-3.5 w-3.5" />,
+                                          onClick: () => {
+                                            setEditingSessionId(sess.id);
+                                            setEditingSessionTitle(sess.title);
+                                          },
+                                        },
+                                        {
+                                          label: '归档',
+                                          icon: <Archive className="h-3.5 w-3.5" />,
+                                          onClick: () => archiveSession(sess.id, true),
+                                        },
+                                        {
+                                          label: '删除对话',
+                                          icon: <Trash2 className="h-3.5 w-3.5" />,
+                                          danger: true,
+                                          onClick: () => handleDeleteArchivedSession(sess),
+                                        },
+                                      ],
+                                      sess.title
+                                    )
+                                  }
                                   className={`group flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12px] transition ${
                                     isSelected
                                       ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)]'
@@ -1100,24 +1305,82 @@ export const Sidebar: React.FC = () => {
                         {/* Done Goals + Archived */}
                         {completedAndArchivedCount > 0 && (
                           <div>
-                            <button
-                              type="button"
-                              onClick={() => setArchivedOpen((v) => !v)}
-                              className="flex w-full items-center gap-1 px-2 py-1 text-[10.5px] font-medium text-[var(--cw-text-faint)] hover:text-[var(--cw-text-muted)]"
-                            >
-                              {archivedOpen ? (
-                                <ChevronDown className="h-3 w-3" />
-                              ) : (
-                                <ChevronRight className="h-3 w-3" />
-                              )}
-                              <span>已完成 / 归档 ({completedAndArchivedCount})</span>
-                            </button>
+                            <div className="group flex items-center justify-between pr-1">
+                              <button
+                                type="button"
+                                onClick={() => setArchivedOpen((v) => !v)}
+                                onContextMenu={(e) =>
+                                  openContextMenu(
+                                    e,
+                                    [
+                                      {
+                                        label: '清空全部归档与旧版本',
+                                        icon: <Trash2 className="h-3.5 w-3.5" />,
+                                        danger: true,
+                                        onClick: () => handleClearAllArchived(),
+                                      },
+                                    ],
+                                    `已完成 / 归档 (${completedAndArchivedCount})`
+                                  )
+                                }
+                                className="flex min-w-0 flex-1 items-center gap-1 px-2 py-1 text-[10.5px] font-medium text-[var(--cw-text-faint)] hover:text-[var(--cw-text-muted)]"
+                              >
+                                {archivedOpen ? (
+                                  <ChevronDown className="h-3 w-3 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="h-3 w-3 shrink-0" />
+                                )}
+                                <span className="truncate">
+                                  已完成 / 归档 ({completedAndArchivedCount})
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                title="清空全部归档与旧版本"
+                                onClick={() => void handleClearAllArchived()}
+                                className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] text-[var(--cw-text-faint)] transition hover:bg-rose-500/12 hover:text-rose-500 ${
+                                  archivedOpen ? 'inline-flex' : 'hidden group-hover:inline-flex'
+                                }`}
+                              >
+                                清空
+                              </button>
+                            </div>
                             {archivedOpen && (
                               <div className="mt-0.5 space-y-0.5">
                                 {doneGoals.map((g) => (
                                   <div
                                     key={g.id}
                                     onClick={() => void openTaskCabin(g.id)}
+                                    onContextMenu={(e) =>
+                                      openContextMenu(
+                                        e,
+                                        [
+                                          {
+                                            label: '恢复到进行中',
+                                            icon: <ArchiveRestore className="h-3.5 w-3.5" />,
+                                            onClick: async () => {
+                                              await api.updateGoal(g.id, { status: 'developing' });
+                                              const goalSess = sessions.find(
+                                                (s) =>
+                                                  s.goalId === g.id && s.pmoRole === 'task_overview'
+                                              );
+                                              if (goalSess?.archived) {
+                                                await archiveSession(goalSess.id, false);
+                                              }
+                                              await refreshBoard();
+                                              showToast(`已恢复「${g.title}」`);
+                                            },
+                                          },
+                                          {
+                                            label: '删除任务',
+                                            icon: <Trash2 className="h-3.5 w-3.5" />,
+                                            danger: true,
+                                            onClick: () => handleDeleteGoalCleanly(g),
+                                          },
+                                        ],
+                                        g.title
+                                      )
+                                    }
                                     className="group flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1 text-left text-[11.5px] text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text-muted)]"
                                   >
                                     <Check className="h-3 w-3 shrink-0 text-emerald-500/75" />
@@ -1154,17 +1417,7 @@ export const Sidebar: React.FC = () => {
                                       <button
                                         type="button"
                                         title="删除任务"
-                                        onClick={async () => {
-                                          try {
-                                            await api.deleteGoal(g.id);
-                                            await refreshBoard();
-                                            showToast(`已删除「${g.title}」`);
-                                          } catch (err) {
-                                            showToast(
-                                              err instanceof Error ? err.message : '删除任务失败'
-                                            );
-                                          }
-                                        }}
+                                        onClick={() => void handleDeleteGoalCleanly(g)}
                                         className="rounded-full p-1 hover:bg-rose-500/15 hover:text-rose-400"
                                       >
                                         <Trash2 className="h-3 w-3" />
@@ -1172,23 +1425,77 @@ export const Sidebar: React.FC = () => {
                                     </div>
                                   </div>
                                 ))}
-                                {pmoArchivedShifts.map((sess) => (
-                                  <button
-                                    key={sess.id}
-                                    type="button"
-                                    onClick={() => void selectSession(sess.id)}
-                                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1 text-left text-[11.5px] text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text-muted)]"
-                                  >
-                                    <span className="rounded bg-[var(--cw-surface-hover)] px-1.5 text-[9.5px]">
-                                      旧班
-                                    </span>
-                                    <span className="min-w-0 flex-1 truncate">{sess.title}</span>
-                                  </button>
-                                ))}
+                                {pmoArchivedShifts.map((sess) => {
+                                  const isShiftSelected =
+                                    activeNav === 'chat' &&
+                                    !draftTask &&
+                                    activeSessionId === sess.id;
+                                  return (
+                                    <div
+                                      key={sess.id}
+                                      onClick={() => void selectSession(sess.id)}
+                                      onContextMenu={(e) =>
+                                        openContextMenu(
+                                          e,
+                                          [
+                                            {
+                                              label: '删除此历史版本',
+                                              icon: <Trash2 className="h-3.5 w-3.5" />,
+                                              danger: true,
+                                              onClick: () =>
+                                                handleDeleteArchivedSession(sess, '历史版本'),
+                                            },
+                                          ],
+                                          `旧班 · ${sess.title}`
+                                        )
+                                      }
+                                      className={`group flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1 text-left text-[11.5px] transition ${
+                                        isShiftSelected
+                                          ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)]'
+                                          : 'text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text-muted)]'
+                                      }`}
+                                    >
+                                      <span className="shrink-0 rounded bg-[var(--cw-surface-hover)] px-1.5 text-[9.5px]">
+                                        旧班
+                                      </span>
+                                      <span className="min-w-0 flex-1 truncate">{sess.title}</span>
+                                      <button
+                                        type="button"
+                                        title="删除此历史版本"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void handleDeleteArchivedSession(sess, '历史版本');
+                                        }}
+                                        className="hidden shrink-0 rounded-full p-1 text-[var(--cw-text-faint)] transition hover:bg-rose-500/15 hover:text-rose-400 group-hover:inline-flex"
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  );
+                                })}
                                 {archivedNonPmoSessions.map((sess) => (
                                   <div
                                     key={sess.id}
                                     onClick={() => void selectSession(sess.id)}
+                                    onContextMenu={(e) =>
+                                      openContextMenu(
+                                        e,
+                                        [
+                                          {
+                                            label: '恢复会话',
+                                            icon: <ArchiveRestore className="h-3.5 w-3.5" />,
+                                            onClick: () => archiveSession(sess.id, false),
+                                          },
+                                          {
+                                            label: '删除会话',
+                                            icon: <Trash2 className="h-3.5 w-3.5" />,
+                                            danger: true,
+                                            onClick: () => handleDeleteArchivedSession(sess),
+                                          },
+                                        ],
+                                        sess.title
+                                      )
+                                    }
                                     className="group flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1 text-left text-[11.5px] text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text-muted)]"
                                   >
                                     <span className="min-w-0 flex-1 truncate">{sess.title}</span>
@@ -1207,7 +1514,7 @@ export const Sidebar: React.FC = () => {
                                       <button
                                         type="button"
                                         title="删除"
-                                        onClick={() => void deleteSession(sess.id)}
+                                        onClick={() => void handleDeleteArchivedSession(sess)}
                                         className="rounded-full p-1 hover:bg-rose-500/15 hover:text-rose-400"
                                       >
                                         <Trash2 className="h-3 w-3" />
@@ -1483,6 +1790,44 @@ export const Sidebar: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>,
+          document.body
+        )}
+
+      {/* Right-Click Context Menu Portal */}
+      {contextMenu &&
+        createPortal(
+          <div
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+            className="cw-popover fixed z-50 w-47 rounded-xl p-1.5 shadow-lg"
+          >
+            {contextMenu.title && (
+              <div className="mb-1 truncate border-b border-[var(--cw-border)] px-2.5 pb-1 text-[10.5px] font-medium text-[var(--cw-text-faint)]">
+                {contextMenu.title}
+              </div>
+            )}
+            <div className="space-y-0.5">
+              {contextMenu.items.map((item, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    void item.onClick();
+                  }}
+                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition ${
+                    item.danger
+                      ? 'text-rose-500 hover:bg-rose-500/12'
+                      : 'text-[var(--cw-text)] hover:bg-[var(--cw-surface-hover)]'
+                  }`}
+                >
+                  {item.icon && <span className="shrink-0">{item.icon}</span>}
+                  <span className="truncate">{item.label}</span>
+                </button>
+              ))}
+            </div>
           </div>,
           document.body
         )}
