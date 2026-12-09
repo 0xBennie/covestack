@@ -93,14 +93,22 @@ export function buildCodexExecArgs(
   if (model && model !== 'default') {
     args.push('-m', model);
   }
-  const effort = options.effort || options.engine.defaultEffort;
-  if (effort) {
+  const rawEffort = options.effort || options.engine.defaultEffort;
+  const allowed = model ? options.engine.modelEfforts?.[model] : undefined;
+  if (rawEffort && (!allowed || allowed.length > 0)) {
+    let effort = rawEffort;
+    if (allowed && allowed.length > 0 && !allowed.includes(effort)) {
+      effort = allowed[allowed.length - 1];
+    }
     args.push('-c', `model_reasoning_effort="${effort}"`);
   }
   if (options.mcpHttpUrl) {
     args.push('-c', `mcp_servers.coveworker.url=${JSON.stringify(options.mcpHttpUrl)}`);
     args.push('-c', 'mcp_servers.coveworker.enabled=true');
     args.push('-c', 'mcp_servers.coveworker.default_tools_approval_mode="approve"');
+  }
+  if (options.extraCliFlags && options.extraCliFlags.length > 0) {
+    args.push(...options.extraCliFlags);
   }
   if (resumeSessionId) {
     args.push(resumeSessionId);

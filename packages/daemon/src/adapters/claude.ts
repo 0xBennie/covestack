@@ -85,9 +85,15 @@ export class ClaudeAdapter implements CliAdapter {
       args.push('--model', model);
     }
 
-    const effort = options.effort || options.engine.defaultEffort;
-    if (effort) {
-      args.push('--effort', effort);
+    const allowedEfforts = model ? options.engine.modelEfforts?.[model] : undefined;
+    if (!allowedEfforts || allowedEfforts.length > 0) {
+      let effort = options.effort || options.engine.defaultEffort;
+      if (effort && allowedEfforts && allowedEfforts.length > 0 && !allowedEfforts.includes(effort)) {
+        effort = allowedEfforts[allowedEfforts.length - 1];
+      }
+      if (effort) {
+        args.push('--effort', effort);
+      }
     }
 
     if (options.systemPrompt) {
@@ -102,9 +108,17 @@ export class ClaudeAdapter implements CliAdapter {
       args.push('--mcp-config', options.mcpConfigPath);
     }
 
+    const extraFlags = options.extraCliFlags || [];
+    const isRestricted = extraFlags.includes('--restricted');
+    for (const flag of extraFlags) {
+      if (flag && !args.includes(flag)) {
+        args.push(flag);
+      }
+    }
+
     if (options.permission === 'read_only' || options.permissionPreset === 'read_only') {
       args.push('--permission-mode', 'plan');
-    } else if (options.permissionPreset === 'skip_confirm') {
+    } else if (options.permissionPreset === 'skip_confirm' && !isRestricted) {
       args.push('--dangerously-skip-permissions');
     } else {
       args.push('--permission-mode', 'acceptEdits');

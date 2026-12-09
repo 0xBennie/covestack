@@ -42,6 +42,7 @@ export interface AdapterRunOptions {
   mcpConfigPath?: string | null;
   mcpHttpUrl?: string | null;
   mcpEnv?: Record<string, string>;
+  extraCliFlags?: string[];
   roleSlug?: string;
   abortSignal?: AbortSignal;
   onEvent: (event: AdapterEvent) => void;

@@ -1,6 +1,8 @@
 import { Access,isAllowedControlOrigin,isAllowedControlRequest,loopback,unauthorized } from './access.js';
+import { mountCoopRoutes } from './coop-routes.js';
 import { ensurePeerTables, isAuthenticatedPeerRequest, mountPeerAndProfileRoutes } from './peer-bridge.js';
 import { mountCollaboration } from './collaboration.js';
+import { CoopRoomManager } from '../coop/room-manager.js';
 import { CollaborationStore } from '../db/collaboration.js';
 import { PublishedRuns } from '../orchestrator/published-runs.js';
 import { publishedReadTools, readTools } from '../mcp/scope.js';
@@ -146,6 +148,7 @@ export interface DaemonRuntime {
   deliveryEngine: DeliveryEngine;
   remoteChannels: RemoteChannelManager;
   autoUpdater: AppAutoUpdater;
+  coopManager: CoopRoomManager;
   close: () => Promise<void>;
 }
 
@@ -250,12 +253,18 @@ export function createDaemonRuntime(options: {
     if(!actor) return ws.terminate();
     actors.set(ws,actor);
   });
+  let coopManagerRef: CoopRoomManager | null = null;
   const broadcast = (event: ServerWsEvent) => {
     const raw = JSON.stringify(event);
     for (const client of wss.clients) {
       if (client.readyState === WebSocket.OPEN && actors.has(client) && access.event(actors.get(client)!,event)) {
         client.send(raw);
       }
+    }
+    if (event.type === 'board:updated') {
+      coopManagerRef?.broadcastBoardToRoomIfHost(event.payload.projectId);
+    } else if (event.type === 'engine:health') {
+      coopManagerRef?.syncLocalOffersIfConnected();
     }
   };
 
@@ -315,6 +324,18 @@ export function createDaemonRuntime(options: {
   mountCollaboration(app,access,publishedRuns,pmo,id=>{
     for(const client of wss.clients) if(actors.get(client)?.id===id) client.terminate();
   }, decision=>void remoteChannels.notifyDecision(decision));
+
+  const coopManager = new CoopRoomManager({
+    db,
+    dataDir: options.paths.dataDir,
+    worktreeRoot: options.paths.worktreeRoot,
+    snapshotRoot: options.paths.snapshotRoot,
+    pmo,
+    broadcast,
+    notifyDecision: (decision) => void remoteChannels.notifyDecision(decision),
+  });
+  coopManagerRef = coopManager;
+  mountCoopRoutes({ app, access, coopManager });
 
   // Health
   app.get('/api/health', (_req, res) => {
@@ -1144,9 +1165,38 @@ export function createDaemonRuntime(options: {
     res.status(201).json(decision);
   });
 
-  app.post('/api/decisions/:id/resolve', (req, res) => {
+  app.post('/api/decisions/:id/resolve', async (req, res) => {
     const parsed = ResolveDecisionSchema.safeParse(req.body);
     if (!parsed.success) return sendZodError(res, parsed.error);
+    const existingRow = db
+      .prepare('SELECT * FROM decisions WHERE id = ?')
+      .get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existingRow) return res.status(404).json({ error: 'Decision not found' });
+    const existingDecision = mapDecisionRow(existingRow);
+
+    if (
+      parsed.data.status === 'approved' &&
+      parsed.data.resolvedOptionId === 'merge_main' &&
+      existingDecision.goalId
+    ) {
+      const coopMatch = coopManager
+        .getState()
+        .assignments.find((a) => a.decisionId === existingDecision.id);
+      if (coopMatch) {
+        try {
+          await coopManager.mergeAssignmentWorktree(existingDecision.goalId);
+          const refreshed = db
+            .prepare('SELECT * FROM decisions WHERE id = ?')
+            .get(req.params.id) as Record<string, unknown>;
+          return res.json(mapDecisionRow(refreshed));
+        } catch (err) {
+          return res.status(409).json({
+            error: err instanceof Error ? err.message : '合并联机隔离分支失败',
+          });
+        }
+      }
+    }
+
     const decision = resolveDecisionRecord(db, broadcast, req.params.id, parsed.data);
     if (!decision) return res.status(404).json({ error: 'Decision not found' });
     if (parsed.data.status === 'approved' && decision.goalId) {
@@ -2676,7 +2726,9 @@ export function createDaemonRuntime(options: {
     deliveryEngine,
     remoteChannels,
     autoUpdater,
+    coopManager,
     close: async () => {
+      await coopManager.leaveRoom(false);
       pmo.dispose();
       pmo.markGracefulShutdownInterruptedRuns();
       heartbeatWatchdog.stop();

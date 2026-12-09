@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { PlanItem, SubagentTraceInfo } from '@coveworker/shared';
 import {
@@ -12,11 +13,13 @@ import {
 } from './base.js';
 
 const AGY_FALLBACK_BINARIES = [
-  '/Applications/Gemini.app/Contents/Helpers/agy',
+  path.join(os.homedir(), '.local', 'bin', 'agy'),
   '/Applications/Antigravity.app/Contents/Helpers/agy',
+  '/Applications/Gemini.app/Contents/Helpers/agy',
 ];
 
-const AGY_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const AGY_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+const AGY_EFFORTS = new Set(AGY_EFFORT_ORDER);
 const AGY_MODEL_EFFORT_SUFFIX_RE = /^(.*)-(low|medium|high|xhigh|max)$/i;
 
 function isAgyBinary(bin: string): boolean {
@@ -433,11 +436,12 @@ export class GeminiAdapter implements CliAdapter {
     };
   }
 
-  private async runAttempt(
+    private async runAttempt(
     bin: string,
     useAgy: boolean,
     options: AdapterRunOptions,
-    resumeSessionId: string | null | undefined
+    resumeSessionId: string | null | undefined,
+    suppressEffortFlag = false
   ): Promise<{
     code: number;
     accumulated: string;
@@ -458,13 +462,33 @@ export class GeminiAdapter implements CliAdapter {
       const suffixMatch = model.match(AGY_MODEL_EFFORT_SUFFIX_RE);
       if (suffixMatch) {
         const [, baseModel, suffixEffort] = suffixMatch;
-        if (effort && AGY_EFFORTS.has(effort) && effort !== suffixEffort.toLowerCase()) {
-          const swappedModel = `${baseModel}-${effort}`;
+        const normalizedEffort = effort === 'ultra' ? 'max' : effort;
+        if (
+          normalizedEffort &&
+          AGY_EFFORTS.has(normalizedEffort) &&
+          normalizedEffort !== suffixEffort.toLowerCase()
+        ) {
+          const swappedModel = `${baseModel}-${normalizedEffort}`;
           if (options.engine.availableModels.includes(swappedModel)) {
             model = swappedModel;
+          } else {
+            const targetIdx = AGY_EFFORT_ORDER.indexOf(normalizedEffort);
+            for (let i = targetIdx - 1; i >= 0; i--) {
+              const candidate = `${baseModel}-${AGY_EFFORT_ORDER[i]}`;
+              if (options.engine.availableModels.includes(candidate)) {
+                model = candidate;
+                break;
+              }
+            }
           }
         }
-      } else if (effort && AGY_EFFORTS.has(effort)) {
+      }
+      // Note: non-suffixed agy models (such as gemini-pro-orchestrator*) reject `--effort` with
+      // "invalid model selection: --effort is not supported for model ...", while suffixed agy models
+      // select effort directly via the model suffix above. So never pass `--effort` when `--model` is set.
+    } else if (useAgy && !suppressEffortFlag && (!model || model === 'default') && effort) {
+      const clamped = effort === 'ultra' ? 'max' : effort;
+      if (AGY_EFFORTS.has(clamped)) {
         appendEffortFlag = true;
       }
     }
@@ -478,7 +502,7 @@ export class GeminiAdapter implements CliAdapter {
         args.push('--add-dir', options.cwd);
       }
       if (appendEffortFlag) {
-        args.push('--effort', effort);
+        args.push('--effort', effort === 'ultra' ? 'max' : effort);
       }
 
       const isReadOnly =
@@ -639,7 +663,17 @@ export class GeminiAdapter implements CliAdapter {
 
     const useAgy = isAgyBinary(bin);
     let attempt = await this.runAttempt(bin, useAgy, options, options.resumeSessionId);
-    const combinedErr = `${attempt.resultError}\n${attempt.stderrLines.join('\n')}`;
+    let combinedErr = `${attempt.resultError}\n${attempt.stderrLines.join('\n')}`;
+
+    if (
+      useAgy &&
+      !options.abortSignal?.aborted &&
+      !attempt.accumulated &&
+      /effort is not supported/i.test(combinedErr)
+    ) {
+      attempt = await this.runAttempt(bin, useAgy, options, options.resumeSessionId, true);
+      combinedErr = `${attempt.resultError}\n${attempt.stderrLines.join('\n')}`;
+    }
 
     if (
       options.resumeSessionId &&

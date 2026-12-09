@@ -11,6 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@coveworker/relay": "*",
     "@coveworker/shared": "*",
     "@modelcontextprotocol/sdk": "^1.4.0",
     "better-sqlite3": "^11.7.0",

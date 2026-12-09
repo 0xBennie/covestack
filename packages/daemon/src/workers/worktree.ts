@@ -385,6 +385,42 @@ export async function mergeWorktreeToLocal(
     throw new Error('工作树已归档或目录不存在，无法合并');
   }
 
+  // Fast-path: if the isolated worktree itself is 100% clean AND at the exact same commit as target HEAD
+  // (e.g. a pure MCP / Genie configuration task with zero repository file edits), archive it cleanly
+  // without blocking on unrelated uncommitted changes in the host checkout.
+  const wtDirty = await runGit(wt.path, ['status', '--porcelain']);
+  if (!wtDirty.stdout.trim()) {
+    const [wtHead, hostHead, targetBranch] = await Promise.all([
+      runGit(wt.path, ['rev-parse', 'HEAD']),
+      runGit(opts.repoPath, ['rev-parse', 'HEAD']),
+      getCurrentBranch(opts.repoPath),
+    ]);
+    if (wtHead.stdout.trim() === hostHead.stdout.trim()) {
+      const shortSha = hostHead.stdout.trim().slice(0, 7);
+      const cleaned = await archiveAndRemoveWorktree({
+        db: opts.db,
+        snapshotRoot: opts.snapshotRoot,
+        worktreeId: wt.id,
+        repoPath: opts.repoPath,
+        deleteBranch: true,
+        reason: 'no-op-clean-worktree',
+      });
+      const now = Date.now();
+      opts.db
+        .prepare('UPDATE goals SET worktree_id = NULL, updated_at = ? WHERE worktree_id = ?')
+        .run(now, wt.id);
+      opts.db
+        .prepare('UPDATE sessions SET worktree_id = NULL, updated_at = ? WHERE worktree_id = ?')
+        .run(now, wt.id);
+      return {
+        worktree: cleaned,
+        mergedBranch: wt.branchName,
+        targetBranch,
+        commitSha: shortSha,
+      };
+    }
+  }
+
   const hostStatus = await runGit(opts.repoPath, ['status', '--porcelain', '--untracked-files=no']);
   if (hostStatus.stdout.trim()) {
     throw new Error('主工作区存在未提交改动，为防止污染本地现场已拒绝直接合并，请先提交/暂存主目录改动或改用创建 PR');
