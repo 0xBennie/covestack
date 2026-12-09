@@ -10,7 +10,7 @@ import {
   Laptop,
   Play,
   Send,
-  SlidersHorizontal,
+  ShieldCheck,
   Zap,
 } from 'lucide-react';
 import type { DeliveryProfile, RemoteChannelId } from '@coveworker/shared';
@@ -22,8 +22,8 @@ const STAGE_LABEL: Record<string, { label: string; cls: string }> = {
   review_gate: { label: '自动审查中', cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)]' },
   pr_create: { label: '创建 PR', cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text)]' },
   merge: { label: '合入主分支', cls: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400' },
-  deploy: { label: '自动发布中', cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text)]' },
-  smoke_verify: { label: '健康校验', cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)]' },
+  deploy: { label: '编译检查中', cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text)]' },
+  smoke_verify: { label: '状态校验', cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)]' },
   done: { label: '检查通过', cls: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400' },
   blocked: { label: '待你确认', cls: 'bg-amber-500/15 text-amber-600 dark:text-amber-400' },
   failed: { label: '未通过', cls: 'bg-rose-500/15 text-rose-600 dark:text-rose-400' },
@@ -56,8 +56,6 @@ const DELIVERY_MODES: Array<{
     patch: {
       autoCreatePr: false,
       autoMergeLowRisk: false,
-      autoCleanupWorktree: true,
-      blockDestructiveDb: true,
       maxReviewRounds: 1,
     },
   },
@@ -66,13 +64,11 @@ const DELIVERY_MODES: Array<{
     title: '自动提 GitHub PR',
     tag: '团队协作',
     summary: '任务完成并通过自检后，自动推送新分支并创建 GitHub Pull Request，由你在网页确认合并',
-    highlights: ['自动识别 GitHub 仓库', '自动审查与删库拦截'],
+    highlights: ['自动连接当前仓库', '自动代码审查把关'],
     icon: <GitPullRequest className="h-4 w-4" />,
     patch: {
       autoCreatePr: true,
       autoMergeLowRisk: false,
-      autoCleanupWorktree: true,
-      blockDestructiveDb: true,
       maxReviewRounds: 2,
     },
   },
@@ -80,18 +76,39 @@ const DELIVERY_MODES: Array<{
     id: 'full_auto',
     title: '全自动闭环迭代',
     tag: '无人值守',
-    summary: '常规低风险改动经审查通过后自动合入主分支并清理临时分支；仅遇到删表等高危变更停下问你',
+    summary: '常规低风险改动经审查通过后自动合入主分支并清理临时分支；仅遇到高危变更时停下问你',
     highlights: ['小改动自动合入主分支', '高危变更强制停下请示'],
     icon: <Zap className="h-4 w-4" />,
     patch: {
       autoCreatePr: true,
       autoMergeLowRisk: true,
-      autoCleanupWorktree: true,
-      blockDestructiveDb: true,
       maxReviewRounds: 2,
     },
   },
 ];
+
+const AppleSwitch: React.FC<{
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+}> = ({ checked, disabled, onChange }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    disabled={disabled}
+    onClick={() => onChange(!checked)}
+    className={`relative inline-flex h-5.5 w-10 shrink-0 items-center rounded-full transition-colors disabled:opacity-45 ${
+      checked ? 'bg-[var(--cw-text)]' : 'bg-zinc-400/35'
+    }`}
+  >
+    <span
+      className={`inline-block h-4 w-4 transform rounded-full bg-[var(--cw-bg)] shadow transition-transform ${
+        checked ? 'translate-x-5' : 'translate-x-1'
+      }`}
+    />
+  </button>
+);
 
 export const DeliveryProfileView: React.FC = () => {
   const {
@@ -119,8 +136,8 @@ export const DeliveryProfileView: React.FC = () => {
   } | null>(null);
   const [saving, setSaving] = useState(false);
   const [runningGate, setRunningGate] = useState(false);
+  const [guardsOpen, setGuardsOpen] = useState(false);
   const [notifyOpen, setNotifyOpen] = useState(false);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const tgChannel = channels.find((c) => c.id === 'telegram');
   const fsChannel = channels.find((c) => c.id === 'feishu');
@@ -153,37 +170,32 @@ export const DeliveryProfileView: React.FC = () => {
   }, [tgChannel, fsChannel]);
 
   const currentMode = resolveDeliveryMode(profile);
-  const activeRepoName = profile.githubRepo?.trim() || diag?.detectedGithubRepo || null;
+  const autoVerifyEnabled = Boolean(profile.deployCommand?.trim());
   const anyChannelEnabled = Boolean(tgEnabled || fsEnabled);
 
-  const handleSelectMode = async (mode: (typeof DELIVERY_MODES)[number]) => {
+  const patchAndAutoSave = async (patch: Partial<DeliveryProfile>, toastText?: string) => {
     const nextProfile: DeliveryProfile = {
       ...profile,
-      ...mode.patch,
+      ...patch,
+      githubRepo: '',
+      previewUrl: '',
+      healthcheckUrl: '',
     };
     setProfile(nextProfile);
     setSaving(true);
     try {
       await api.updateDeliveryProfile(activeProjectId, nextProfile);
       await refreshBoard();
-      showToast(`已切换为「${mode.title}」模式并自动保存`);
+      if (toastText) showToast(toastText);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '保存交付模式失败');
+      showToast(err instanceof Error ? err.message : '保存设置失败');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleSaveAdvanced = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    try {
-      await api.updateDeliveryProfile(activeProjectId, profile);
-      await refreshBoard();
-      showToast('高级发布参数已保存');
-    } finally {
-      setSaving(false);
-    }
+  const handleSelectMode = async (mode: (typeof DELIVERY_MODES)[number]) => {
+    await patchAndAutoSave(mode.patch, `已切换为「${mode.title}」`);
   };
 
   const handleRunGate = async () => {
@@ -191,7 +203,6 @@ export const DeliveryProfileView: React.FC = () => {
     try {
       const run = await api.triggerDeliveryRun(activeProjectId, { dryRun: true });
       await refreshBoard();
-      setAdvancedOpen(true);
       showToast(
         run.stage === 'blocked'
           ? '发现需确认项，已生成拍板提醒'
@@ -204,34 +215,58 @@ export const DeliveryProfileView: React.FC = () => {
     }
   };
 
-  const saveChannel = async (id: RemoteChannelId) => {
+  const toggleChannelSwitch = async (id: RemoteChannelId, nextEnabled: boolean) => {
     if (id === 'telegram') {
-      await api.updateChannel('telegram', {
-        enabled: tgEnabled,
-        config: { botToken: tgToken.trim(), chatId: tgChatId.trim() },
-      });
+      setTgEnabled(nextEnabled);
+      if (!nextEnabled) {
+        await api.updateChannel('telegram', {
+          enabled: false,
+          config: { botToken: tgToken.trim(), chatId: tgChatId.trim() },
+        });
+        await bootstrap();
+        showToast('已关闭 Telegram 提醒');
+      }
     } else {
-      await api.updateChannel('feishu', {
-        enabled: fsEnabled,
-        config: { webhookUrl: fsWebhook.trim() },
-      });
+      setFsEnabled(nextEnabled);
+      if (!nextEnabled) {
+        await api.updateChannel('feishu', {
+          enabled: false,
+          config: { webhookUrl: fsWebhook.trim() },
+        });
+        await bootstrap();
+        showToast('已关闭飞书提醒');
+      }
     }
-    await bootstrap();
-    showToast(`${id === 'telegram' ? 'Telegram' : '飞书'}通知已保存`);
   };
 
-  const testChannel = async (id: RemoteChannelId) => {
+  const connectAndTestChannel = async (id: RemoteChannelId) => {
     setTestingChannel(id);
     try {
-      await saveChannel(id);
+      if (id === 'telegram') {
+        await api.updateChannel('telegram', {
+          enabled: true,
+          config: { botToken: tgToken.trim(), chatId: tgChatId.trim() },
+        });
+      } else {
+        await api.updateChannel('feishu', {
+          enabled: true,
+          config: { webhookUrl: fsWebhook.trim() },
+        });
+      }
+      await bootstrap();
       const res = await api.testChannel(id);
       showToast(res.message);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '测试发送失败');
+      showToast(err instanceof Error ? err.message : '连接测试失败');
     } finally {
       setTestingChannel(null);
     }
   };
+
+  const enabledGuardCount =
+    (profile.blockDestructiveDb ? 1 : 0) +
+    (profile.autoCleanupWorktree ? 1 : 0) +
+    (autoVerifyEnabled ? 1 : 0);
 
   return (
     <div className="flex h-full min-w-0 flex-col overflow-hidden">
@@ -241,7 +276,7 @@ export const DeliveryProfileView: React.FC = () => {
             交付迭代方式
           </h1>
           <p className="mt-0.5 text-xs leading-relaxed text-[var(--cw-text-muted)]">
-            选一种最顺手的代码交付节奏，点选即自动保存生效，无需手动填仓库参数
+            点选一种最顺手的交付节奏即可自动生效，全程无需填写命令或网址
           </p>
         </div>
 
@@ -251,14 +286,16 @@ export const DeliveryProfileView: React.FC = () => {
           onClick={() => void handleRunGate()}
           className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)] disabled:opacity-45"
         >
-          <Play className={`h-3.5 w-3.5 text-[var(--cw-text-muted)] ${runningGate ? 'animate-spin' : ''}`} />
+          <Play
+            className={`h-3.5 w-3.5 text-[var(--cw-text-muted)] ${runningGate ? 'animate-spin' : ''}`}
+          />
           <span>{runningGate ? '安全自检中…' : '试跑一次安全自检'}</span>
         </button>
       </header>
 
       <div className="flex-1 overflow-y-auto px-8 py-6">
-        <div className="mx-auto max-w-4xl space-y-6 text-xs">
-          {/* Auto-Detected Repo & GitHub Status Strip */}
+        <div className="mx-auto max-w-4xl space-y-5 text-xs">
+          {/* Clean Auto-Detected Status Bar (No Raw Repo/URL Prefills) */}
           {diag && (
             <div className="cw-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
               <div className="flex flex-wrap items-center gap-4 text-[12px]">
@@ -266,20 +303,10 @@ export const DeliveryProfileView: React.FC = () => {
                   <GitBranch className="h-3.5 w-3.5 text-emerald-500" />
                   <span>
                     {diag.isGitRepo
-                      ? `本地分支：${diag.currentBranch || 'main'}`
-                      : '当前目录尚未初始化 Git'}
+                      ? `当前主分支：${diag.currentBranch || 'main'}`
+                      : '当前工作区未启用 Git 分支'}
                   </span>
                 </span>
-
-                {activeRepoName && (
-                  <span className="inline-flex items-center gap-1.5 text-[var(--cw-text-muted)]">
-                    <span>·</span>
-                    <span>已自动识别 GitHub：</span>
-                    <code className="rounded bg-[var(--cw-card-soft)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--cw-text)]">
-                      {activeRepoName}
-                    </code>
-                  </span>
-                )}
 
                 <span className="inline-flex items-center gap-1.5 text-[var(--cw-text-muted)]">
                   <CheckCircle2
@@ -289,14 +316,14 @@ export const DeliveryProfileView: React.FC = () => {
                   />
                   <span>
                     {diag.ghCliAuthed
-                      ? 'GitHub 已授权（支持自动提 PR）'
-                      : 'GitHub 未登录（本地确认合并可直接使用）'}
+                      ? 'GitHub 账号已就绪（支持自动提 PR）'
+                      : '本地 Git 模式（合并改动无需登录 GitHub）'}
                   </span>
                 </span>
               </div>
 
               {saving && (
-                <span className="text-[11px] text-[var(--cw-text-faint)]">正在保存…</span>
+                <span className="text-[11px] text-[var(--cw-text-faint)]">已自动保存</span>
               )}
             </div>
           )}
@@ -369,7 +396,7 @@ export const DeliveryProfileView: React.FC = () => {
 
                       {active && needsGhHint && (
                         <p className="pt-1 text-[11px] text-amber-600 dark:text-amber-400">
-                          首次自动提 PR 前，在终端运行一次 <code className="font-mono">gh auth login</code> 登录 GitHub 即可
+                          首次自动提 PR 前需先在本机登录 GitHub 授权
                         </p>
                       )}
                     </div>
@@ -379,7 +406,103 @@ export const DeliveryProfileView: React.FC = () => {
             </div>
           </section>
 
-          {/* Optional Folded Section 1: Mobile Notifications (Telegram / Feishu) */}
+          {/* Zero-Input 1-Click Safety & Post-Merge Switches */}
+          <div className="cw-glass overflow-hidden rounded-2xl">
+            <button
+              type="button"
+              onClick={() => setGuardsOpen((v) => !v)}
+              className="flex w-full items-center justify-between px-5 py-3.5 text-left transition hover:bg-[var(--cw-surface-hover)]/45"
+            >
+              <div className="flex items-center gap-2.5">
+                <ShieldCheck className="h-4 w-4 text-[var(--cw-text-muted)]" />
+                <div>
+                  <span className="text-[13px] font-semibold text-[var(--cw-text)]">
+                    自动保护与合并清理
+                  </span>
+                  <span className="ml-2 text-xs text-[var(--cw-text-faint)]">
+                    一键开关，无需填写任何命令或地址
+                  </span>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--cw-text-muted)]">
+                <span>已开启 {enabledGuardCount} 项</span>
+                {guardsOpen ? (
+                  <ChevronDown className="h-4 w-4" />
+                ) : (
+                  <ChevronRight className="h-4 w-4" />
+                )}
+              </div>
+            </button>
+
+            {guardsOpen && (
+              <div className="divide-y divide-[var(--cw-border)] border-t border-[var(--cw-border)] px-5">
+                <div className="flex items-center justify-between gap-4 py-3.5">
+                  <div>
+                    <div className="text-[12.5px] font-medium text-[var(--cw-text)]">
+                      拦截删表等高危数据库改动
+                    </div>
+                    <p className="mt-0.5 text-[11.5px] text-[var(--cw-text-muted)]">
+                      检测到删除数据表或字段时自动暂停，必须由你点确认才放行
+                    </p>
+                  </div>
+                  <AppleSwitch
+                    checked={Boolean(profile.blockDestructiveDb)}
+                    disabled={saving}
+                    onChange={(next) =>
+                      void patchAndAutoSave(
+                        { blockDestructiveDb: next },
+                        next ? '已开启高危改动拦截' : '已关闭高危改动拦截'
+                      )
+                    }
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4 py-3.5">
+                  <div>
+                    <div className="text-[12.5px] font-medium text-[var(--cw-text)]">
+                      合并后自动清理临时分支
+                    </div>
+                    <p className="mt-0.5 text-[11.5px] text-[var(--cw-text-muted)]">
+                      代码合并完成后自动回收临时工作目录，不留多余历史分支
+                    </p>
+                  </div>
+                  <AppleSwitch
+                    checked={Boolean(profile.autoCleanupWorktree)}
+                    disabled={saving}
+                    onChange={(next) =>
+                      void patchAndAutoSave(
+                        { autoCleanupWorktree: next },
+                        next ? '已开启临时分支自动清理' : '已关闭临时分支自动清理'
+                      )
+                    }
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4 py-3.5">
+                  <div>
+                    <div className="text-[12.5px] font-medium text-[var(--cw-text)]">
+                      合并后自动编译验证
+                    </div>
+                    <p className="mt-0.5 text-[11.5px] text-[var(--cw-text-muted)]">
+                      自动识别当前项目类型并运行一次编译检查，无需手写构建脚本
+                    </p>
+                  </div>
+                  <AppleSwitch
+                    checked={autoVerifyEnabled}
+                    disabled={saving}
+                    onChange={(next) =>
+                      void patchAndAutoSave(
+                        { deployCommand: next ? '@auto' : '' },
+                        next ? '已开启合并后自动编译验证' : '已关闭合并后自动编译验证'
+                      )
+                    }
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Optional Folded Section: Mobile Notifications (Clean Switches, Zero Inputs When Off) */}
           <div className="cw-glass overflow-hidden rounded-2xl">
             <button
               type="button"
@@ -393,12 +516,12 @@ export const DeliveryProfileView: React.FC = () => {
                     手机通知提醒（可选）
                   </span>
                   <span className="ml-2 text-xs text-[var(--cw-text-faint)]">
-                    遇到需要你拍板的问题时，自动推送到飞书或 Telegram
+                    需要你确认时发消息到飞书或 Telegram
                   </span>
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--cw-text-muted)]">
-                <span>{anyChannelEnabled ? '已开启' : '默认关闭'}</span>
+                <span>{anyChannelEnabled ? '已开启' : '未开启'}</span>
                 {notifyOpen ? (
                   <ChevronDown className="h-4 w-4" />
                 ) : (
@@ -408,249 +531,135 @@ export const DeliveryProfileView: React.FC = () => {
             </button>
 
             {notifyOpen && (
-              <div className="grid grid-cols-1 gap-4 border-t border-[var(--cw-border)] p-5 md:grid-cols-2">
-                {/* Telegram */}
-                <div className="space-y-3 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)]/50 p-4">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 font-semibold text-[var(--cw-text)]">
-                      <span>Telegram 机器人</span>
-                      <span className="rounded-md bg-[var(--cw-surface)] px-2 py-0.5 text-[10px] font-normal text-[var(--cw-text-muted)]">
-                        {tgChannel?.statusMessage || (tgEnabled ? '已开启' : '未开启')}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={tgEnabled}
-                      onClick={() => setTgEnabled((v) => !v)}
-                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                        tgEnabled ? 'bg-[var(--cw-text)]' : 'bg-zinc-400/40'
-                      }`}
-                    >
-                      <span
-                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[var(--cw-bg)] shadow transition-transform ${
-                          tgEnabled ? 'translate-x-4.5' : 'translate-x-1'
-                        }`}
-                      />
-                    </button>
-                  </div>
-                  <input
-                    value={tgToken}
-                    onChange={(e) => setTgToken(e.target.value)}
-                    placeholder="Bot Token (来自 @BotFather)"
-                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono text-[11px] outline-none focus:border-[var(--cw-border-strong)]"
-                  />
-                  <input
-                    value={tgChatId}
-                    onChange={(e) => setTgChatId(e.target.value)}
-                    placeholder="你的 Chat ID"
-                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono text-[11px] outline-none focus:border-[var(--cw-border-strong)]"
-                  />
-                  <div className="flex justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void saveChannel('telegram')}
-                      className="rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-1.5 hover:bg-[var(--cw-surface-hover)]"
-                    >
-                      保存
-                    </button>
-                    <button
-                      type="button"
-                      disabled={testingChannel === 'telegram'}
-                      onClick={() => void testChannel('telegram')}
-                      className="inline-flex items-center gap-1 rounded-lg bg-[var(--cw-text)] px-3 py-1.5 font-medium text-[var(--cw-bg)] hover:opacity-90"
-                    >
-                      <Send className="h-3 w-3" />
-                      <span>测试发送</span>
-                    </button>
-                  </div>
-                </div>
-
+              <div className="divide-y divide-[var(--cw-border)] border-t border-[var(--cw-border)] px-5">
                 {/* Feishu */}
-                <div className="space-y-3 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)]/50 p-4">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 font-semibold text-[var(--cw-text)]">
-                      <span>飞书群机器人</span>
-                      <span className="rounded-md bg-[var(--cw-surface)] px-2 py-0.5 text-[10px] font-normal text-[var(--cw-text-muted)]">
-                        {fsChannel?.statusMessage || (fsEnabled ? '已开启' : '未开启')}
-                      </span>
+                <div className="py-3.5">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-[12.5px] font-medium text-[var(--cw-text)]">
+                        飞书群消息提醒
+                      </div>
+                      <p className="mt-0.5 text-[11.5px] text-[var(--cw-text-muted)]">
+                        开启后粘贴飞书群机器人地址即可推送提醒卡片
+                      </p>
                     </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={fsEnabled}
-                      onClick={() => setFsEnabled((v) => !v)}
-                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                        fsEnabled ? 'bg-[var(--cw-text)]' : 'bg-zinc-400/40'
-                      }`}
-                    >
-                      <span
-                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[var(--cw-bg)] shadow transition-transform ${
-                          fsEnabled ? 'translate-x-4.5' : 'translate-x-1'
-                        }`}
+                    <AppleSwitch
+                      checked={fsEnabled}
+                      onChange={(next) => void toggleChannelSwitch('feishu', next)}
+                    />
+                  </div>
+
+                  {fsEnabled && (
+                    <div className="mt-3 flex items-center gap-2">
+                      <input
+                        value={fsWebhook}
+                        onChange={(e) => setFsWebhook(e.target.value)}
+                        placeholder="粘贴飞书群机器人地址"
+                        className="min-w-0 flex-1 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 text-[12px] outline-none focus:border-[var(--cw-border-strong)]"
                       />
-                    </button>
+                      <button
+                        type="button"
+                        disabled={testingChannel === 'feishu' || !fsWebhook.trim()}
+                        onClick={() => void connectAndTestChannel('feishu')}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[var(--cw-text)] px-3.5 py-2 font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-45"
+                      >
+                        <Send className="h-3 w-3" />
+                        <span>连接并测试</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Telegram */}
+                <div className="py-3.5">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-[12.5px] font-medium text-[var(--cw-text)]">
+                        Telegram 消息提醒
+                      </div>
+                      <p className="mt-0.5 text-[11.5px] text-[var(--cw-text-muted)]">
+                        开启后填入机器人凭证与会话编号即可接收提醒
+                      </p>
+                    </div>
+                    <AppleSwitch
+                      checked={tgEnabled}
+                      onChange={(next) => void toggleChannelSwitch('telegram', next)}
+                    />
                   </div>
-                  <input
-                    value={fsWebhook}
-                    onChange={(e) => setFsWebhook(e.target.value)}
-                    placeholder="飞书自定义机器人 Webhook 地址"
-                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono text-[11px] outline-none focus:border-[var(--cw-border-strong)]"
-                  />
-                  <div className="flex justify-end gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => void saveChannel('feishu')}
-                      className="rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-1.5 hover:bg-[var(--cw-surface-hover)]"
-                    >
-                      保存
-                    </button>
-                    <button
-                      type="button"
-                      disabled={testingChannel === 'feishu'}
-                      onClick={() => void testChannel('feishu')}
-                      className="inline-flex items-center gap-1 rounded-lg bg-[var(--cw-text)] px-3 py-1.5 font-medium text-[var(--cw-bg)] hover:opacity-90"
-                    >
-                      <Send className="h-3 w-3" />
-                      <span>测试发送</span>
-                    </button>
-                  </div>
+
+                  {tgEnabled && (
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <input
+                        value={tgToken}
+                        onChange={(e) => setTgToken(e.target.value)}
+                        placeholder="粘贴机器人凭证"
+                        className="min-w-[180px] flex-1 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 text-[12px] outline-none focus:border-[var(--cw-border-strong)]"
+                      />
+                      <input
+                        value={tgChatId}
+                        onChange={(e) => setTgChatId(e.target.value)}
+                        placeholder="粘贴会话编号"
+                        className="w-40 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 text-[12px] outline-none focus:border-[var(--cw-border-strong)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={
+                          testingChannel === 'telegram' || !tgToken.trim() || !tgChatId.trim()
+                        }
+                        onClick={() => void connectAndTestChannel('telegram')}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[var(--cw-text)] px-3.5 py-2 font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-45"
+                      >
+                        <Send className="h-3 w-3" />
+                        <span>连接并测试</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
           </div>
 
-          {/* Optional Folded Section 2: Advanced Deploy Hook & Check History */}
-          <div className="cw-glass overflow-hidden rounded-2xl">
-            <button
-              type="button"
-              onClick={() => setAdvancedOpen((v) => !v)}
-              className="flex w-full items-center justify-between px-5 py-3.5 text-left transition hover:bg-[var(--cw-surface-hover)]/45"
-            >
-              <div className="flex items-center gap-2.5">
-                <SlidersHorizontal className="h-4 w-4 text-[var(--cw-text-muted)]" />
-                <div>
-                  <span className="text-[13px] font-semibold text-[var(--cw-text)]">
-                    高级选项与自检记录（可选）
-                  </span>
-                  <span className="ml-2 text-xs text-[var(--cw-text-faint)]">
-                    合并后自动部署脚本、本地预览地址与历史检查日志，一般保持留空即可
-                  </span>
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--cw-text-muted)]">
-                {deliveryRuns.length > 0 && <span>{deliveryRuns.length} 条记录</span>}
-                {advancedOpen ? (
-                  <ChevronDown className="h-4 w-4" />
-                ) : (
-                  <ChevronRight className="h-4 w-4" />
-                )}
-              </div>
-            </button>
-
-            {advancedOpen && (
-              <div className="space-y-5 border-t border-[var(--cw-border)] p-5">
-                <form onSubmit={handleSaveAdvanced} className="space-y-3.5">
-                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-[var(--cw-text-muted)]">
-                        合并后自动执行命令（留空则不自动部署）
-                      </label>
-                      <input
-                        value={profile.deployCommand || ''}
-                        onChange={(e) => setProfile({ ...profile, deployCommand: e.target.value })}
-                        placeholder="例如：npm run build"
-                        className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[var(--cw-text-muted)]">
-                        自定义 GitHub 仓库（留空自动读取 git remote）
-                      </label>
-                      <input
-                        value={profile.githubRepo || ''}
-                        onChange={(e) => setProfile({ ...profile, githubRepo: e.target.value })}
-                        placeholder={diag?.detectedGithubRepo || 'owner/repo（自动识别）'}
-                        className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-[var(--cw-text-muted)]">
-                        前端预览地址（选填）
-                      </label>
-                      <input
-                        value={profile.previewUrl || ''}
-                        onChange={(e) => setProfile({ ...profile, previewUrl: e.target.value })}
-                        placeholder="http://localhost:5173"
-                        className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[var(--cw-text-muted)]">
-                        上线后健康检查地址（选填）
-                      </label>
-                      <input
-                        value={profile.healthcheckUrl || ''}
-                        onChange={(e) => setProfile({ ...profile, healthcheckUrl: e.target.value })}
-                        placeholder="http://localhost:3000/health"
-                        className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex justify-end">
-                    <button
-                      type="submit"
-                      disabled={saving}
-                      className="rounded-xl bg-[var(--cw-text)] px-4 py-1.5 font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-45"
+          {/* Self-Check History (Only Shown When Records Exist) */}
+          {deliveryRuns.length > 0 && (
+            <div className="cw-glass space-y-2.5 rounded-2xl p-5">
+              <div className="text-[13px] font-semibold text-[var(--cw-text)]">近期自检记录</div>
+              <div className="space-y-2">
+                {deliveryRuns.slice(0, 5).map((run) => {
+                  const meta = STAGE_LABEL[run.stage] || {
+                    label: run.stage,
+                    cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)]',
+                  };
+                  return (
+                    <div
+                      key={run.id}
+                      className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)]/50 p-3"
                     >
-                      保存高级参数
-                    </button>
-                  </div>
-                </form>
-
-                {deliveryRuns.length > 0 && (
-                  <div className="space-y-2 border-t border-[var(--cw-border)] pt-4">
-                    <div className="font-semibold text-[var(--cw-text)]">近期自检记录</div>
-                    {deliveryRuns.slice(0, 6).map((run) => {
-                      const meta = STAGE_LABEL[run.stage] || {
-                        label: run.stage,
-                        cls: 'bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)]',
-                      };
-                      return (
-                        <div
-                          key={run.id}
-                          className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)]/50 p-3"
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium ${meta.cls}`}
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium ${meta.cls}`}>
-                              {meta.label}
-                            </span>
-                            <span className="text-[10.5px] text-[var(--cw-text-faint)]">
-                              {new Date(run.createdAt).toLocaleString()}
-                            </span>
-                          </div>
-                          {run.smokeStatus && (
-                            <p className="mt-1.5 text-[11px] text-[var(--cw-text-muted)]">
-                              {run.smokeStatus}
-                            </p>
-                          )}
-                          {run.reviewSummary && (
-                            <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--cw-text-muted)]">
-                              {run.reviewSummary}
-                            </p>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+                          {meta.label}
+                        </span>
+                        <span className="text-[10.5px] text-[var(--cw-text-faint)]">
+                          {new Date(run.createdAt).toLocaleString()}
+                        </span>
+                      </div>
+                      {run.smokeStatus && (
+                        <p className="mt-1.5 text-[11px] text-[var(--cw-text-muted)]">
+                          {run.smokeStatus}
+                        </p>
+                      )}
+                      {run.reviewSummary && (
+                        <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--cw-text-muted)]">
+                          {run.reviewSummary}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </div>
     </div>
