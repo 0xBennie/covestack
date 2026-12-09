@@ -8,6 +8,7 @@ import {
   GitBranch,
   GitPullRequest,
   Laptop,
+  Loader2,
   Play,
   Send,
   ShieldCheck,
@@ -270,7 +271,7 @@ export const DeliveryProfileView: React.FC = () => {
 
   return (
     <div className="flex h-full min-w-0 flex-col overflow-hidden">
-      <header className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--cw-border)] px-8 py-4">
+      <header className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--cw-border)] bg-[var(--cw-bg)] px-8 py-4">
         <div className="min-w-0 flex-1">
           <h1 className="text-[15px] font-semibold tracking-tight text-[var(--cw-text)]">
             交付迭代方式
@@ -284,12 +285,14 @@ export const DeliveryProfileView: React.FC = () => {
           type="button"
           disabled={runningGate}
           onClick={() => void handleRunGate()}
-          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)] disabled:opacity-45"
+          className="inline-flex min-w-[104px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)] disabled:cursor-wait disabled:text-[var(--cw-text-muted)]"
         >
-          <Play
-            className={`h-3.5 w-3.5 text-[var(--cw-text-muted)] ${runningGate ? 'animate-spin' : ''}`}
-          />
-          <span>{runningGate ? '安全自检中…' : '试跑一次安全自检'}</span>
+          {runningGate ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cw-text-muted)]" />
+          ) : (
+            <Play className="h-3.5 w-3.5 shrink-0 text-[var(--cw-text-muted)]" />
+          )}
+          <span>{runningGate ? '安全自检中' : '安全自检'}</span>
         </button>
       </header>
 

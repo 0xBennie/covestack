@@ -78,7 +78,7 @@ export const SkillsView: React.FC = () => {
           type="button"
           onClick={() => void handleRescan()}
           disabled={scanning}
-          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)] disabled:opacity-50"
+          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)] disabled:cursor-wait disabled:text-[var(--cw-text-muted)]"
         >
           <RefreshCw className={`h-3.5 w-3.5 text-[var(--cw-text-muted)] ${scanning ? 'animate-spin' : ''}`} />
           <span>重新扫描</span>
