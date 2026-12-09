@@ -4,6 +4,9 @@ import type {
   ChatAttachment,
   ChatMessage,
   CliInjectionPreview,
+  CoopGeniePermission,
+  CoopRoomState,
+  CoopTaskAssignment,
   Decision,
   DeliveryDiagnostics,
   DeliveryProfile,
@@ -816,5 +819,84 @@ export const api = {
     request<AppUpdateState>('/api/system/update/config', {
       method: 'PATCH',
       body: JSON.stringify(body),
+    }),
+
+  // Co-op Room & Subscription / API Task-Isolated Sharing
+  getCoopStatus: () => request<CoopRoomState>('/api/coop/status'),
+  hostCoopRoom: (body: {
+    projectId: string;
+    hostName: string;
+    relayUrl?: string;
+    enablePublicTunnel?: boolean;
+    passcode?: string;
+    roomCode?: string;
+  }) =>
+    request<CoopRoomState>('/api/coop/host', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  joinCoopRoom: (body: {
+    roomCode: string;
+    peerName: string;
+    relayUrl: string;
+    passcode?: string;
+    permissions?: Record<string, CoopGeniePermission>;
+    dailyRunLimit?: number;
+  }) =>
+    request<CoopRoomState>('/api/coop/join', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  leaveCoopRoom: () =>
+    request<CoopRoomState>('/api/coop/leave', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  updateCoopPermissions: (body: {
+    permissions: Record<string, CoopGeniePermission>;
+    dailyRunLimit?: number;
+  }) =>
+    request<CoopRoomState>('/api/coop/permissions', {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  respondCoopApproval: (requestId: string, approved: boolean) =>
+    request<CoopRoomState>(`/api/coop/approvals/${requestId}`, {
+      method: 'POST',
+      body: JSON.stringify({ approved }),
+    }),
+  dispatchCoopTask: (body: {
+    projectId: string;
+    goalId?: string;
+    title?: string;
+    prompt: string;
+    targetPeerId: string;
+    offerId: string;
+    modelOverride?: string;
+  }) =>
+    request<{ goal: Goal; assignment: CoopTaskAssignment }>('/api/coop/dispatch', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  claimCoopGoal: (
+    goalId: string,
+    body: { engineId: string; roleId?: string; prompt?: string; modelOverride?: string }
+  ) =>
+    request<{ ok: boolean }>(`/api/coop/goals/${goalId}/claim`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  mergeCoopGoal: (goalId: string) =>
+    request<{ mergedBranch: string; targetBranch: string; commitSha: string }>(
+      `/api/coop/goals/${goalId}/merge`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    ),
+  handoffCoopHost: (targetPeerId: string) =>
+    request<CoopRoomState>('/api/coop/handoff', {
+      method: 'POST',
+      body: JSON.stringify({ targetPeerId }),
     }),
 };

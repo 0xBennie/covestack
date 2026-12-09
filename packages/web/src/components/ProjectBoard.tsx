@@ -14,6 +14,7 @@ import {
   EyeOff,
   FileText,
   GitBranch,
+  GitMerge,
   KanbanSquare,
   ListTree,
   MessageSquarePlus,
@@ -257,6 +258,11 @@ export const ProjectBoard: React.FC = () => {
     sessions,
     activeRuns,
     roles,
+    engines,
+    coopState,
+    setCoopModalOpen,
+    refreshCoopState,
+    openWorktreeReview,
     goalActivityByGoalId,
     refreshBoard,
     setActiveDecisionModal,
@@ -354,7 +360,19 @@ export const ProjectBoard: React.FC = () => {
     return { overviewSess, subSessions, runningRunBySession, stalledRunBySession };
   };
 
-  const filteredGoals = goals.filter((g) => {
+  const isPeerBoardMode =
+    Boolean(coopState && coopState.mode === 'peer' && coopState.remoteBoardSnapshot);
+  const effectiveGoals = isPeerBoardMode
+    ? coopState!.remoteBoardSnapshot!.goals
+    : goals;
+  const coopAssignmentByGoal = new Map(
+    (coopState?.assignments || []).map((a) => [a.goalId, a])
+  );
+  const readyLocalEngine = engines.find(
+    (e) => e.id !== 'mock' && e.envVars?.COVE_PEER_AGENT !== '1' && e.healthStatus === 'ok'
+  );
+
+  const filteredGoals = effectiveGoals.filter((g) => {
     if (horizonFilter !== 'all' && g.horizon !== horizonFilter) return false;
     if (onlyStalled && g.runtimeHealth !== 'stalled') return false;
     return true;
@@ -577,6 +595,34 @@ export const ProjectBoard: React.FC = () => {
           )}
         </div>
 
+        {/* Co-op Room Active Banner & File Collision Alert */}
+        {coopState && coopState.mode !== 'offline' && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3.5 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono font-semibold text-[var(--cw-text)]">
+                {coopState.roomCode}
+              </span>
+              <span className="text-[var(--cw-text-muted)]">
+                {isPeerBoardMode
+                  ? `镜像显示房主「${coopState.hostName || 'Host'}」的项目看板 · 可直接认领任务并用本机引擎沙箱执行`
+                  : `联机房间已开启（在线 ${coopState.peers.filter((p) => p.online).length} 人）· 远端补丁统一经本机 PMO 审核后合并`}
+              </span>
+              {coopState.collisions.length > 0 && (
+                <span className="rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-500">
+                  重叠修改预警：{coopState.collisions.map((c) => c.filePath).join(', ')}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setCoopModalOpen(true)}
+              className="rounded-lg border border-[var(--cw-border)] bg-[var(--cw-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)] hover:bg-[var(--cw-surface-hover)]"
+            >
+              管理联机与算力
+            </button>
+          </div>
+        )}
+
         {/* Filters */}
         <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
           {(
@@ -763,6 +809,21 @@ export const ProjectBoard: React.FC = () => {
                                         需复测
                                       </span>
                                     )}
+                                    {coopAssignmentByGoal.get(g.id) && (
+                                      <span className="whitespace-nowrap rounded-full border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--cw-text)]">
+                                        {coopAssignmentByGoal.get(g.id)!.assigneeName} ·{' '}
+                                        {coopAssignmentByGoal.get(g.id)!.engineName}{' '}
+                                        {coopAssignmentByGoal.get(g.id)!.status === 'patch_ready'
+                                          ? '（补丁待 PMO 审核）'
+                                          : coopAssignmentByGoal.get(g.id)!.status === 'running'
+                                            ? '（沙箱执行中）'
+                                            : coopAssignmentByGoal.get(g.id)!.status === 'merged'
+                                              ? '（已合入）'
+                                              : coopAssignmentByGoal.get(g.id)!.status === 'node_offline'
+                                                ? '（节点离线）'
+                                                : ''}
+                                      </span>
+                                    )}
                                   </div>
 
                                   {/* Dynamic Multi-Genie Collaboration Status Bar */}
@@ -857,6 +918,81 @@ export const ProjectBoard: React.FC = () => {
 
                               {/* Right Actions */}
                               <div className="flex shrink-0 items-center gap-1.5">
+                                {isPeerBoardMode &&
+                                  g.status !== 'done' &&
+                                  !coopAssignmentByGoal.get(g.id) &&
+                                  readyLocalEngine && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void api
+                                          .claimCoopGoal(g.id, {
+                                            engineId: readyLocalEngine.id,
+                                          })
+                                          .then(() => {
+                                            void refreshCoopState();
+                                            showToast(
+                                              `已认领任务「${g.title}」，正在本机隔离沙箱调用 ${readyLocalEngine.name}`
+                                            );
+                                          })
+                                          .catch((err) =>
+                                            showToast(
+                                              err instanceof Error ? err.message : '认领失败'
+                                            )
+                                          );
+                                      }}
+                                      className="whitespace-nowrap rounded-xl bg-[var(--cw-text)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--cw-bg)] transition hover:opacity-90"
+                                    >
+                                      认领并用 {readyLocalEngine.name} 执行
+                                    </button>
+                                  )}
+                                {coopState?.mode === 'host' &&
+                                  coopAssignmentByGoal.get(g.id)?.status === 'patch_ready' && (
+                                    <>
+                                      {coopAssignmentByGoal.get(g.id)?.worktreeId && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            openWorktreeReview(
+                                              coopAssignmentByGoal.get(g.id)!.worktreeId!,
+                                              'diff'
+                                            );
+                                            setActiveNav('chat');
+                                          }}
+                                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--cw-text)] hover:bg-[var(--cw-surface-hover)]"
+                                        >
+                                          <GitBranch className="h-3 w-3" />
+                                          <span>审阅 Diff</span>
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void api
+                                            .mergeCoopGoal(g.id)
+                                            .then((res) => {
+                                              void refreshBoard();
+                                              void refreshCoopState();
+                                              showToast(
+                                                `PMO 审核合入成功：已合并至 ${res.targetBranch} (${res.commitSha})`
+                                              );
+                                            })
+                                            .catch((err) =>
+                                              showToast(
+                                                err instanceof Error ? err.message : '合并失败'
+                                              )
+                                            );
+                                        }}
+                                        className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl bg-emerald-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-emerald-500"
+                                      >
+                                        <GitMerge className="h-3 w-3" />
+                                        <span>PMO 合并</span>
+                                      </button>
+                                    </>
+                                  )}
                                 {dec && (
                                   <button
                                     type="button"

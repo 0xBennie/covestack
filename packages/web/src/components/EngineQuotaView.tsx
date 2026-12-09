@@ -29,6 +29,7 @@ import type { EngineConfig, ExecNode, NodeProbeResult } from '@coveworker/shared
 import { api } from '../lib/api';
 import { useCoveStore } from '../store/useCoveStore';
 import { EngineBrandIcon, resolveEngineVendor, type EngineVendorKey } from './ui/EngineBrandIcon';
+import { GlassSelect } from './ui/GlassSelect';
 
 const ENGINE_CAPABILITIES: Record<string, string[]> = {
   claude: ['订阅 CLI', 'MCP', '多轮会话续接'],
@@ -160,6 +161,7 @@ export const EngineQuotaView: React.FC = () => {
     refreshCollaboration,
     refreshRoles,
     openShareModal,
+    setCoopModalOpen,
     setSetupWizardStep,
     showToast,
   } = useCoveStore();
@@ -649,8 +651,8 @@ export const EngineQuotaView: React.FC = () => {
 
   return (
     <div className="flex h-full min-w-0 w-full flex-col overflow-hidden">
-      <header className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--cw-border)] px-8 py-4">
-        <div className="min-w-0 flex-1">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--cw-border)] px-8 py-4">
+        <div className="min-w-[240px]">
           <h1 className="text-[15px] font-semibold tracking-tight text-[var(--cw-text)]">
             引擎与节点
           </h1>
@@ -658,7 +660,7 @@ export const EngineQuotaView: React.FC = () => {
             保存多把 API 与多个订阅账号，在对话中按轮次自由切换模型
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => void handleRecheck()}
@@ -687,11 +689,11 @@ export const EngineQuotaView: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => openRemoteModal('paste-link')}
+            onClick={() => setCoopModalOpen(true)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cw-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cw-bg)] transition hover:opacity-90"
           >
-            <Link2 className="h-3.5 w-3.5" />
-            <span>连接好友 Agent / 远程</span>
+            <Share2 className="h-3.5 w-3.5" />
+            <span>联机与好友算力（免组网）</span>
           </button>
         </div>
       </header>
@@ -712,11 +714,11 @@ export const EngineQuotaView: React.FC = () => {
               <div className="flex shrink-0 items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => openRemoteModal('paste-link')}
+                  onClick={() => setCoopModalOpen(true)}
                   className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
                 >
-                  <Link2 className="h-3.5 w-3.5" />
-                  <span>粘贴好友链接</span>
+                  <Share2 className="h-3.5 w-3.5" />
+                  <span>联机共享好友订阅 / API</span>
                 </button>
                 {apiEngines.length > 0 && !inlineApiOpen && (
                   <button
@@ -808,6 +810,46 @@ export const EngineQuotaView: React.FC = () => {
                           >
                             改备注
                           </button>
+                          {!isPeer &&
+                            (() => {
+                              const isNativeCliActive =
+                                Boolean(eng.version && eng.version.includes('原生 Harness')) ||
+                                eng.envVars?.COVE_API_HARNESS === 'native_cli';
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const nextMode = isNativeCliActive ? 'builtin' : 'native_cli';
+                                    try {
+                                      await api.updateEngine(eng.id, {
+                                        envVars: {
+                                          ...(eng.envVars || {}),
+                                          COVE_API_HARNESS: nextMode,
+                                        },
+                                      });
+                                      await refreshEnginesAndQuota();
+                                      showToast(
+                                        nextMode === 'native_cli'
+                                          ? '已开启借壳本机原生 CLI Harness（不与本机订阅登录冲突）'
+                                          : '已切换为内置 HTTP 直连模式'
+                                      );
+                                    } catch (err) {
+                                      showToast(
+                                        err instanceof Error ? err.message : '切换 Harness 模式失败'
+                                      );
+                                    }
+                                  }}
+                                  title="一键切换借壳本机 Claude/Codex 原生 CLI Harness 或内置 HTTP 直连"
+                                  className={`rounded-lg border px-2 py-1 text-[10.5px] font-medium transition ${
+                                    isNativeCliActive
+                                      ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                                      : 'border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)] hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]'
+                                  }`}
+                                >
+                                  {isNativeCliActive ? '原生 CLI Harness' : 'HTTP 直连'}
+                                </button>
+                              );
+                            })()}
                           {!isPeer && (
                             <button
                               type="button"
@@ -1069,11 +1111,11 @@ export const EngineQuotaView: React.FC = () => {
               <div className="flex items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => openRemoteModal('paste-link')}
+                  onClick={() => openRemoteModal('ssh-advanced')}
                   className="inline-flex items-center gap-1 text-xs text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
                 >
-                  <BookOpen className="h-3.5 w-3.5" />
-                  <span>好友连接与远程教程</span>
+                  <Server className="h-3.5 w-3.5" />
+                  <span>添加 SSH 远程机器</span>
                 </button>
                 <button
                   type="button"
@@ -1730,17 +1772,14 @@ export const EngineQuotaView: React.FC = () => {
                     <label className="mb-1.5 block font-medium text-[var(--cw-text-muted)]">
                       选择要分享的本机引擎
                     </label>
-                    <select
+                    <GlassSelect
                       value={shareEngineId}
-                      onChange={(e) => setShareEngineId(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 text-xs text-[var(--cw-text)] outline-none focus:border-[var(--cw-border-strong)]"
-                    >
-                      {shareableEngines.map((eng) => (
-                        <option key={eng.id} value={eng.id}>
-                          {eng.name} ({eng.healthStatus === 'ok' ? '已就绪' : '待登录/未就绪'})
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setShareEngineId}
+                      options={shareableEngines.map((eng) => ({
+                        value: eng.id,
+                        label: `${eng.name} (${eng.healthStatus === 'ok' ? '已就绪' : '待登录/未就绪'})`,
+                      }))}
+                    />
                   </div>
 
                   <div>

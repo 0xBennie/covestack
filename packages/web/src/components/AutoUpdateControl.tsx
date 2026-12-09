@@ -73,7 +73,7 @@ const AppleSwitch: React.FC<{
   </button>
 );
 
-export const AutoUpdateControl: React.FC = () => {
+export const AutoUpdateControl: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
   const {
     appUpdate,
     daemonOnline,
@@ -117,65 +117,92 @@ export const AutoUpdateControl: React.FC = () => {
 
   return (
     <>
-      <div className="mx-2.5 mb-1">
-        {isUpdating ? (
-          <button
-            type="button"
-            onClick={() => setModalOpen(true)}
-            className="flex w-full items-center justify-between rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-2 text-xs text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
-          >
-            <span className="flex min-w-0 items-center gap-2">
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cw-text-muted)]" />
-              <span className="truncate font-medium">
-                {appUpdate?.stepLabel || '正在更新版本…'}
-              </span>
-            </span>
-            <span className="ml-2 shrink-0 text-[10.5px] text-[var(--cw-text-muted)]">查看</span>
-          </button>
-        ) : hasUpdate ? (
-          <div
-            onClick={() => setModalOpen(true)}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                setModalOpen(true);
-              }
-            }}
-            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-2 text-xs transition hover:bg-[var(--cw-surface-hover)]"
-          >
-            <span className="flex min-w-0 items-center gap-2 font-medium text-[var(--cw-text)]">
-              <ArrowUpCircle className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-              <span className="truncate">发现新版本</span>
-            </span>
+      {compact ? (
+        <button
+          type="button"
+          onClick={() => setModalOpen(true)}
+          title={
+            isUpdating
+              ? appUpdate?.stepLabel || '正在更新版本…'
+              : hasUpdate
+                ? `发现新版本，点击升级 (${versionText})`
+                : `软件更新 (${daemonOnline ? versionText : '离线'})`
+          }
+          className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition ${
+            hasUpdate
+              ? 'bg-emerald-500/12 text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-400'
+              : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+          }`}
+        >
+          {isUpdating || isChecking ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : hasUpdate ? (
+            <ArrowUpCircle className="h-4 w-4" />
+          ) : (
+            <RefreshCw className="h-3.5 w-3.5" />
+          )}
+        </button>
+      ) : (
+        <div className="mx-2.5 mb-1">
+          {isUpdating ? (
             <button
               type="button"
-              onClick={handleQuickApply}
-              className="shrink-0 rounded-lg bg-[var(--cw-text)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-bg)] transition hover:opacity-90"
+              onClick={() => setModalOpen(true)}
+              className="flex w-full items-center justify-between rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-2 text-xs text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
             >
-              更新
+              <span className="flex min-w-0 items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--cw-text-muted)]" />
+                <span className="truncate font-medium">
+                  {appUpdate?.stepLabel || '正在更新版本…'}
+                </span>
+              </span>
+              <span className="ml-2 shrink-0 text-[10.5px] text-[var(--cw-text-muted)]">查看</span>
             </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setModalOpen(true)}
-            title="查看当前版本与自动更新设置"
-            className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-xs text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
-          >
-            <span className="flex items-center gap-2">
-              <RefreshCw
-                className={`h-3.5 w-3.5 text-[var(--cw-text-muted)] ${isChecking ? 'animate-spin' : ''}`}
-              />
-              <span>{isChecking ? '检查更新中' : '软件更新'}</span>
-            </span>
-            <span className="text-[11px] text-[var(--cw-text-faint)]">
-              {daemonOnline ? versionText : '离线'}
-            </span>
-          </button>
-        )}
-      </div>
+          ) : hasUpdate ? (
+            <div
+              onClick={() => setModalOpen(true)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setModalOpen(true);
+                }
+              }}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-2 text-xs transition hover:bg-[var(--cw-surface-hover)]"
+            >
+              <span className="flex min-w-0 items-center gap-2 font-medium text-[var(--cw-text)]">
+                <ArrowUpCircle className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span className="truncate">发现新版本</span>
+              </span>
+              <button
+                type="button"
+                onClick={handleQuickApply}
+                className="shrink-0 rounded-lg bg-[var(--cw-text)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-bg)] transition hover:opacity-90"
+              >
+                更新
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setModalOpen(true)}
+              title="查看当前版本与自动更新设置"
+              className="flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-xs text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+            >
+              <span className="flex items-center gap-2">
+                <RefreshCw
+                  className={`h-3.5 w-3.5 text-[var(--cw-text-muted)] ${isChecking ? 'animate-spin' : ''}`}
+                />
+                <span>{isChecking ? '检查更新中' : '软件更新'}</span>
+              </span>
+              <span className="text-[11px] text-[var(--cw-text-faint)]">
+                {daemonOnline ? versionText : '离线'}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
 
       {modalOpen &&
         createPortal(

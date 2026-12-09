@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Activity,
   AlertCircle,
   Archive,
   ArchiveRestore,
@@ -10,15 +9,16 @@ import {
   ChevronRight,
   FolderGit2,
   FolderOpen,
-  FolderPlus,
   GitMerge,
   HelpCircle,
   KanbanSquare,
   KeyRound,
   Lightbulb,
+  PanelLeftClose,
   Pencil,
   Plus,
   RotateCw,
+  Search,
   Settings2,
   Share2,
   ShieldAlert,
@@ -40,9 +40,11 @@ export const Sidebar: React.FC = () => {
     activeNav,
     setActiveNav,
     setAuthModalOpen,
-    openShareModal,
+    coopState,
+    setCoopModalOpen,
+    toggleSidebarCollapsed,
+    setCmdPaletteOpen,
     daemonOnline,
-    quotas,
     workers,
     projects,
     activeProjectId,
@@ -208,7 +210,6 @@ export const Sidebar: React.FC = () => {
     : [];
 
   const activeWorkerCount = workers.reduce((sum, w) => sum + w.activeRunCount, 0);
-  const visibleQuotas = quotas.filter((q) => q.engineType !== 'mock').slice(0, 3);
   const enabledPublishedCount = publishedAgents.filter((a) => a.enabled).length;
 
   const navItems: {
@@ -754,48 +755,77 @@ export const Sidebar: React.FC = () => {
   return (
     <aside
       onContextMenu={(e) => e.preventDefault()}
-      className={`cw-floating-sidebar m-2.5 mr-0 flex w-[256px] shrink-0 flex-col overflow-hidden rounded-[22px] select-none ${
-        isTauriDesktop ? 'mt-8 h-[calc(100%-42px)]' : 'h-[calc(100%-20px)]'
-      }`}
+      className="flex h-full w-[248px] shrink-0 flex-col overflow-hidden border-r border-[var(--cw-border)] bg-[var(--cw-sidebar)] select-none"
     >
-      {/* Brand Wordmark + Quick Header Actions */}
-      <div className="px-3.5 pt-3.5 pb-2">
-        <div className="flex items-center justify-between px-1">
-          <div className="flex items-center gap-2" aria-label="CoveStack">
-            <CoveStackLogo size={21} className="shrink-0 text-[var(--cw-text)]" />
-            <span className="text-[13.5px] font-semibold tracking-tight text-[var(--cw-text)]">
-              CoveStack
-            </span>
-          </div>
+      {isTauriDesktop && (
+        <div data-tauri-drag-region className="h-7 shrink-0 select-none" />
+      )}
 
-          <div className="flex items-center gap-0.5">
-            {!isMember && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => openShareModal({ tab: 'publish' })}
-                  title="团队共享与成员凭证"
-                  className="rounded-full p-1.5 text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-blue-500"
-                >
-                  <Users className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleQuickOpenFolder()}
-                  disabled={pickingFolder}
-                  title="添加工作区文件夹"
-                  className="rounded-full p-1.5 text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)] disabled:opacity-40"
-                >
-                  <FolderPlus className="h-3.5 w-3.5" />
-                </button>
-              </>
-            )}
-          </div>
+      {/* Brand Wordmark + Co-op + Search (⌘K) + Collapse Sidebar (⌘B) */}
+      <div className="flex shrink-0 items-center justify-between px-3.5 pt-2 pb-2">
+        <button
+          type="button"
+          onClick={() => setActiveNav('chat')}
+          className="flex items-center gap-2 rounded-lg px-1 py-0.5 text-left transition hover:opacity-85"
+          aria-label="CoveStack"
+        >
+          <CoveStackLogo size={20} className="shrink-0 text-[var(--cw-text)]" />
+          <span className="text-[13.5px] font-semibold tracking-tight text-[var(--cw-text)]">
+            CoveStack
+          </span>
+        </button>
+
+        <div className="flex items-center gap-0.5">
+          {!isMember && (
+            <button
+              type="button"
+              onClick={() => setCoopModalOpen(true)}
+              title="联机房间与订阅算力共享"
+              className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10.5px] font-medium transition ${
+                coopState && coopState.mode !== 'offline'
+                  ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                  : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  coopState && coopState.pendingApprovals.length > 0
+                    ? 'bg-amber-500'
+                    : coopState && coopState.mode !== 'offline'
+                      ? 'bg-emerald-500'
+                      : 'bg-[var(--cw-text-faint)]'
+                }`}
+              />
+              <span>
+                {coopState && coopState.mode !== 'offline'
+                  ? `${coopState.roomCode || '联机'} · ${
+                      coopState.peers.filter((p) => p.online).length || 1
+                    }`
+                  : '联机'}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setCmdPaletteOpen(true)}
+            title="搜索会话与工作区 (⌘K)"
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+          >
+            <Search className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={toggleSidebarCollapsed}
+            title="收起侧边栏 (⌘B)"
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+          >
+            <PanelLeftClose className="h-3.5 w-3.5" />
+          </button>
         </div>
       </div>
 
-      {/* Primary Actions + Global Views */}
-      <div className="space-y-0.5 px-2.5">
+      {/* Clear Labeled Primary Actions + Global Views */}
+      <div className="shrink-0 space-y-0.5 px-2.5 pb-1.5">
         <div className="mb-1 flex items-center gap-1.5">
           <button
             type="button"
@@ -955,7 +985,7 @@ export const Sidebar: React.FC = () => {
       )}
 
       {/* Scrollable Codex / Finder Style Workspace Folder Tree */}
-      <div className="mt-2 flex-1 space-y-2 overflow-y-auto border-t border-[var(--cw-border)]/70 px-2.5 pt-2.5 pb-2">
+      <div className="mt-1 flex-1 space-y-2 overflow-y-auto border-t border-[var(--cw-border)]/70 px-2.5 pt-2.5 pb-2">
         {isMember ? (
           <>
             <div className="mb-1.5 flex items-center justify-between rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs">
@@ -1557,9 +1587,9 @@ export const Sidebar: React.FC = () => {
         )}
       </div>
 
-      {/* Footer: Member Identity OR Owner Daemon + Settings */}
+      {/* Footer: Clear Labeled Software Update & Settings */}
       {isMember ? (
-        <div className="mx-2.5 mb-2.5 mt-1 space-y-1.5">
+        <div className="mx-2.5 mt-1 mb-2.5 space-y-1.5">
           <div className="cw-soft-card flex items-center justify-between px-3 py-2.5 text-xs">
             <div className="flex min-w-0 items-center gap-2">
               <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-500/15 text-[11px] font-semibold text-blue-500">
@@ -1583,9 +1613,9 @@ export const Sidebar: React.FC = () => {
           </div>
         </div>
       ) : (
-        <>
+        <div className="shrink-0 pt-1">
           <AutoUpdateControl />
-          <div className="mx-2.5 mb-2.5 mt-1 flex items-center gap-1 border-t border-[var(--cw-border)] pt-2">
+          <div className="mx-2.5 mt-1 mb-2.5 flex items-center gap-1 border-t border-[var(--cw-border)] pt-2">
             <button
               type="button"
               onClick={() =>
@@ -1622,7 +1652,7 @@ export const Sidebar: React.FC = () => {
               <KeyRound className="h-3.5 w-3.5" />
             </button>
           </div>
-        </>
+        </div>
       )}
 
       {/* Manage Target Project Modal */}

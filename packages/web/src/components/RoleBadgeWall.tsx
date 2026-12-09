@@ -544,10 +544,18 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
                   value={primaryEngineId}
                   onChange={handleEngineChange}
                   options={engines
-                    .filter((e) => e.id !== 'mock' || primaryEngineId === 'mock')
+                    .filter(
+                      (e) =>
+                        (e.id !== 'mock' &&
+                          (e.healthStatus === 'ok' || e.healthStatus === 'rate_limited')) ||
+                        e.id === primaryEngineId
+                    )
                     .map((eng) => ({
                       value: eng.id,
-                      label: eng.name.replace(/\s*\([^)]*\)\s*$/, '').trim(),
+                      label:
+                        eng.healthStatus === 'ok' || eng.healthStatus === 'rate_limited'
+                          ? eng.name.replace(/\s*\([^)]*\)\s*$/, '').trim()
+                          : `${eng.name.replace(/\s*\([^)]*\)\s*$/, '').trim()} (未配置)`,
                       icon: (
                         <EngineBrandIcon
                           vendor={resolveEngineVendor({
@@ -585,9 +593,12 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
                   size="sm"
                   value={primaryEffort}
                   onChange={setPrimaryEffort}
-                  options={(selectedEngine?.availableEfforts.length
-                    ? selectedEngine.availableEfforts
-                    : ['low', 'medium', 'high', 'xhigh']
+                  options={(
+                    (selectedEngine?.modelEfforts?.[primaryModel]?.length
+                      ? selectedEngine.modelEfforts[primaryModel]
+                      : selectedEngine?.availableEfforts.length
+                        ? selectedEngine.availableEfforts
+                        : ['low', 'medium', 'high'])
                   ).map((ef) => ({ value: ef, label: ef }))}
                 />
               </div>
@@ -635,10 +646,17 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
                           };
                           setFallbackChain(copy);
                         }}
-                        options={engines.map((eng) => ({
-                          value: eng.id,
-                          label: eng.name,
-                        }))}
+                        options={engines
+                          .filter(
+                            (e) =>
+                              (e.id !== 'mock' &&
+                                (e.healthStatus === 'ok' || e.healthStatus === 'rate_limited')) ||
+                              e.id === fb.engineId
+                          )
+                          .map((eng) => ({
+                            value: eng.id,
+                            label: eng.name,
+                          }))}
                       />
                       <GlassSelect
                         className="w-40"

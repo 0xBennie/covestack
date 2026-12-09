@@ -4,6 +4,7 @@ import type {
   AppUpdateState,
   ChatAttachment,
   ChatMessage,
+  CoopRoomState,
   Decision,
   DeliveryRun,
   DiffLineAnnotation,
@@ -136,6 +137,9 @@ interface CoveState {
   rightPaneTab: RightPaneTab;
   reviewSubTab: 'preview' | 'diff';
   reviewWorktreeId: string;
+  sidebarCollapsed: boolean;
+  cmdPaletteOpen: boolean;
+  openTabIdsByProject: Record<string, string[]>;
   mobileSidebarOpen: boolean;
   daemonOnline: boolean;
   loading: boolean;
@@ -148,6 +152,8 @@ interface CoveState {
   shareModalOpen: boolean;
   shareModalTab: 'publish' | 'members';
   shareRoleId: string | null;
+  coopModalOpen: boolean;
+  coopState: CoopRoomState | null;
 
   nodes: ExecNode[];
   publishedAgents: PublishedAgent[];
@@ -201,10 +207,15 @@ interface CoveState {
   setReviewSubTab: (sub: 'preview' | 'diff') => void;
   setReviewWorktreeId: (wtId: string) => void;
   openWorktreeReview: (wtId?: string, sub?: 'diff' | 'preview') => void;
+  toggleSidebarCollapsed: () => void;
+  setCmdPaletteOpen: (open: boolean) => void;
+  closeSessionTab: (sessionId: string) => void;
   setMobileSidebarOpen: (open: boolean) => void;
   setAuthModalOpen: (open: boolean) => void;
   openShareModal: (opts?: { tab?: 'publish' | 'members'; roleId?: string | null }) => void;
   closeShareModal: () => void;
+  setCoopModalOpen: (open: boolean) => void;
+  refreshCoopState: () => Promise<void>;
   setSetupWizardStep: (step: 1 | 2 | null) => void;
   clearSessionPlan: (sessionId: string) => void;
   showToast: (msg: string) => void;
@@ -312,6 +323,9 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   rightPaneTab: 'overview',
   reviewSubTab: 'diff',
   reviewWorktreeId: '',
+  sidebarCollapsed: false,
+  cmdPaletteOpen: false,
+  openTabIdsByProject: {},
   mobileSidebarOpen: false,
   daemonOnline: true,
   loading: true,
@@ -324,6 +338,8 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   shareModalOpen: false,
   shareModalTab: 'publish',
   shareRoleId: null,
+  coopModalOpen: false,
+  coopState: null,
 
   nodes: [],
   publishedAgents: [],
@@ -392,6 +408,28 @@ export const useCoveStore = create<CoveState>((set, get) => ({
       reviewSubTab: sub,
       ...(wtId !== undefined ? { reviewWorktreeId: wtId } : {}),
     }),
+  toggleSidebarCollapsed: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+  setCmdPaletteOpen: (open) => set({ cmdPaletteOpen: open }),
+  closeSessionTab: (sessionId) => {
+    const pid = get().activeProjectId;
+    const currentTabs = get().openTabIdsByProject[pid] || [];
+    const remaining = currentTabs.filter((id) => id !== sessionId);
+    const primary = get().sessions.find((s) => s.pmoRole === 'primary');
+    const nextTabs =
+      remaining.length > 0
+        ? remaining
+        : primary
+          ? [primary.id]
+          : get().sessions[0]
+            ? [get().sessions[0].id]
+            : [];
+    set((s) => ({
+      openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+    }));
+    if (get().activeSessionId === sessionId && nextTabs[0] && nextTabs[0] !== sessionId) {
+      void get().selectSession(nextTabs[0]);
+    }
+  },
   setMobileSidebarOpen: (open) => set({ mobileSidebarOpen: open }),
   setAuthModalOpen: (open) => set({ authModalOpen: open }),
   openShareModal: (opts) =>
@@ -401,6 +439,15 @@ export const useCoveStore = create<CoveState>((set, get) => ({
       shareRoleId: opts?.roleId ?? null,
     }),
   closeShareModal: () => set({ shareModalOpen: false }),
+  setCoopModalOpen: (open) => set({ coopModalOpen: open }),
+  refreshCoopState: async () => {
+    try {
+      const coopState = await api.getCoopStatus();
+      set({ coopState });
+    } catch {
+      // ignore if older daemon
+    }
+  },
   clearSessionPlan: (sessionId) =>
     set((s) => {
       const next = { ...s.planBySession };
@@ -566,13 +613,18 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         api.getMessages(targetSid),
         api.getSessions(pid),
       ]);
-      set((s) => ({
-        sessions,
-        activeSessionId: targetSid,
-        activeNav: 'chat',
-        draftTask: null,
-        messagesBySession: { ...s.messagesBySession, [targetSid]: msgs },
-      }));
+      set((s) => {
+        const curTabs = s.openTabIdsByProject[pid] || [];
+        const nextTabs = curTabs.includes(targetSid) ? curTabs : [...curTabs, targetSid].slice(-8);
+        return {
+          sessions,
+          activeSessionId: targetSid,
+          activeNav: 'chat',
+          draftTask: null,
+          openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+          messagesBySession: { ...s.messagesBySession, [targetSid]: msgs },
+        };
+      });
       await get().refreshBoard(pid);
       get().showToast('已完成跨 Genie 接力并锁定代码快照');
     } finally {
@@ -632,13 +684,14 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         return;
       }
 
-      const [roles, engines, quotas, workers, channels, appUpdate] = await Promise.all([
+      const [roles, engines, quotas, workers, channels, appUpdate, coopState] = await Promise.all([
         api.getRoles(),
         api.getEngines(),
         api.getQuota(),
         api.getWorkers(),
         api.getChannels(),
         api.getUpdateState().catch(() => null),
+        api.getCoopStatus().catch(() => null),
       ]);
       set({
         actor,
@@ -653,6 +706,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         workers,
         channels,
         appUpdate,
+        coopState,
         daemonOnline: true,
       });
       await get().selectProject(activeProjectId);
@@ -716,25 +770,40 @@ export const useCoveStore = create<CoveState>((set, get) => ({
     const firstSessionId =
       primaryPmo?.id || ownActive[0]?.id || mainSessions[0]?.id || fallbackMain[0]?.id || '';
 
-    set((s) => ({
-      projects: s.projects.map((p) => (p.id === board.project.id ? board.project : p)),
-      goals: board.goals,
-      dependencies: board.dependencies ?? [],
-      ideas: board.ideas,
-      decisions: board.decisions,
-      worktrees: board.worktrees,
-      activeRuns: board.activeRuns,
-      openIncidents: board.openIncidents ?? [],
-      deliveryRuns,
-      pendingAnnotations,
-      sessions,
-      skills: skillScan.skills,
-      ruleFiles: skillScan.ruleFiles,
-      loops,
-      activeSessionId: firstSessionId,
-      draftTask: isMember && !firstSessionId ? { track: 'main', parentGoalId: null } : null,
-      sideAskSessionId: sideSession?.id || null,
-    }));
+    set((s) => {
+      const validIds = new Set(sessions.filter((x) => x.mode !== 'side_ask').map((x) => x.id));
+      const existingTabs = (s.openTabIdsByProject[projectId] || []).filter((id) =>
+        validIds.has(id)
+      );
+      const nextTabs =
+        existingTabs.length > 0
+          ? firstSessionId && !existingTabs.includes(firstSessionId)
+            ? [firstSessionId, ...existingTabs].slice(0, 8)
+            : existingTabs
+          : firstSessionId
+            ? [firstSessionId]
+            : [];
+      return {
+        projects: s.projects.map((p) => (p.id === board.project.id ? board.project : p)),
+        goals: board.goals,
+        dependencies: board.dependencies ?? [],
+        ideas: board.ideas,
+        decisions: board.decisions,
+        worktrees: board.worktrees,
+        activeRuns: board.activeRuns,
+        openIncidents: board.openIncidents ?? [],
+        deliveryRuns,
+        pendingAnnotations,
+        sessions,
+        skills: skillScan.skills,
+        ruleFiles: skillScan.ruleFiles,
+        loops,
+        activeSessionId: firstSessionId,
+        openTabIdsByProject: { ...s.openTabIdsByProject, [projectId]: nextTabs },
+        draftTask: isMember && !firstSessionId ? { track: 'main', parentGoalId: null } : null,
+        sideAskSessionId: sideSession?.id || null,
+      };
+    });
 
     if (firstSessionId) {
       const msgs = await api.getMessages(firstSessionId);
@@ -826,11 +895,17 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   },
 
   selectSession: async (sessionId) => {
-    set({
-      activeSessionId: sessionId,
-      activeNav: 'chat',
-      draftTask: null,
-      mobileSidebarOpen: false,
+    set((s) => {
+      const pid = s.activeProjectId;
+      const cur = s.openTabIdsByProject[pid] || [];
+      const nextTabs = cur.includes(sessionId) ? cur : [...cur, sessionId].slice(-8);
+      return {
+        activeSessionId: sessionId,
+        activeNav: 'chat',
+        draftTask: null,
+        mobileSidebarOpen: false,
+        openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+      };
     });
     const msgs = await api.getMessages(sessionId);
     set((s) => ({
@@ -855,13 +930,19 @@ export const useCoveStore = create<CoveState>((set, get) => ({
       pmoRole: 'primary',
       roleId: 'role-pmo',
     });
-    set((s) => ({
-      sessions: [created, ...s.sessions],
-      activeSessionId: created.id,
-      activeNav: 'chat',
-      draftTask: null,
-      mobileSidebarOpen: false,
-    }));
+    set((s) => {
+      const pid = s.activeProjectId;
+      const curTabs = s.openTabIdsByProject[pid] || [];
+      const nextTabs = curTabs.includes(created.id) ? curTabs : [created.id, ...curTabs].slice(0, 8);
+      return {
+        sessions: [created, ...s.sessions],
+        activeSessionId: created.id,
+        activeNav: 'chat',
+        draftTask: null,
+        mobileSidebarOpen: false,
+        openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+      };
+    });
   },
 
   openTaskCabin: async (goalId) => {
@@ -882,17 +963,23 @@ export const useCoveStore = create<CoveState>((set, get) => ({
       roleId: goal?.assignedRoleId || 'role-pmo',
       goalId,
     });
-    set((s) => ({
-      sessions: [created, ...s.sessions.filter((x) => x.id !== created.id)],
-      activeSessionId: created.id,
-      activeNav: 'chat',
-      draftTask: null,
-      mobileSidebarOpen: false,
-      messagesBySession: {
-        ...s.messagesBySession,
-        [created.id]: s.messagesBySession[created.id] || [],
-      },
-    }));
+    set((s) => {
+      const pid = s.activeProjectId;
+      const curTabs = s.openTabIdsByProject[pid] || [];
+      const nextTabs = curTabs.includes(created.id) ? curTabs : [...curTabs, created.id].slice(-8);
+      return {
+        sessions: [created, ...s.sessions.filter((x) => x.id !== created.id)],
+        activeSessionId: created.id,
+        activeNav: 'chat',
+        draftTask: null,
+        mobileSidebarOpen: false,
+        openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+        messagesBySession: {
+          ...s.messagesBySession,
+          [created.id]: s.messagesBySession[created.id] || [],
+        },
+      };
+    });
   },
 
   startDraftTask: (track = 'main', parentGoalId = null) => {
@@ -942,15 +1029,23 @@ export const useCoveStore = create<CoveState>((set, get) => ({
           api.getSessions(pid),
           firstBranchSid ? api.getMessages(firstBranchSid) : Promise.resolve([]),
         ]);
-        set((s) => ({
-          draftTask: null,
-          activeSessionId: firstBranchSid || s.activeSessionId,
-          activeNav: 'chat',
-          sessions,
-          ...(firstBranchSid
-            ? { messagesBySession: { ...s.messagesBySession, [firstBranchSid]: msgs } }
-            : {}),
-        }));
+        set((s) => {
+          const curTabs = s.openTabIdsByProject[pid] || [];
+          const branchIds = fanRes.branches.map((b) => b.session.id).filter(Boolean);
+          const mergedTabs = [...curTabs, ...branchIds.filter((id) => !curTabs.includes(id))].slice(
+            -8
+          );
+          return {
+            draftTask: null,
+            activeSessionId: firstBranchSid || s.activeSessionId,
+            activeNav: 'chat',
+            sessions,
+            openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: mergedTabs },
+            ...(firstBranchSid
+              ? { messagesBySession: { ...s.messagesBySession, [firstBranchSid]: msgs } }
+              : {}),
+          };
+        });
         await Promise.all([get().refreshBoard(pid), get().refreshEnginesAndQuota()]);
         get().showToast(`已并行启动 ${fanRes.branches.length} 个独立分支对比运行`);
         return;
@@ -966,13 +1061,20 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         api.getMessages(res.session.id),
         api.getSessions(pid),
       ]);
-      set((s) => ({
-        draftTask: null,
-        activeSessionId: res.session.id,
-        activeNav: 'chat',
-        sessions,
-        messagesBySession: { ...s.messagesBySession, [res.session.id]: msgs },
-      }));
+      set((s) => {
+        const curTabs = s.openTabIdsByProject[pid] || [];
+        const nextTabs = curTabs.includes(res.session.id)
+          ? curTabs
+          : [...curTabs, res.session.id].slice(-8);
+        return {
+          draftTask: null,
+          activeSessionId: res.session.id,
+          activeNav: 'chat',
+          sessions,
+          openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+          messagesBySession: { ...s.messagesBySession, [res.session.id]: msgs },
+        };
+      });
       await Promise.all([get().refreshBoard(pid), get().refreshEnginesAndQuota()]);
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : '启动新任务失败');
@@ -985,13 +1087,20 @@ export const useCoveStore = create<CoveState>((set, get) => ({
           sessions.find((s) => s.goalId === newestGoal.id);
         if (overview) {
           const msgs = await api.getMessages(overview.id).catch(() => []);
-          set((s) => ({
-            draftTask: null,
-            activeSessionId: overview.id,
-            activeNav: 'chat',
-            sessions,
-            messagesBySession: { ...s.messagesBySession, [overview.id]: msgs },
-          }));
+          set((s) => {
+            const curTabs = s.openTabIdsByProject[pid] || [];
+            const nextTabs = curTabs.includes(overview.id)
+              ? curTabs
+              : [...curTabs, overview.id].slice(-8);
+            return {
+              draftTask: null,
+              activeSessionId: overview.id,
+              activeNav: 'chat',
+              sessions,
+              openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+              messagesBySession: { ...s.messagesBySession, [overview.id]: msgs },
+            };
+          });
         }
       }
     } finally {
@@ -1012,13 +1121,22 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         api.getMessages(res.current.id),
         api.getSessions(pid),
       ]);
-      set((s) => ({
-        sessions,
-        activeSessionId: res.current.id,
-        activeNav: 'chat',
-        draftTask: null,
-        messagesBySession: { ...s.messagesBySession, [res.current.id]: msgs },
-      }));
+      set((s) => {
+        const curTabs = (s.openTabIdsByProject[pid] || []).filter(
+          (id) => id !== res.previous?.id
+        );
+        const nextTabs = curTabs.includes(res.current.id)
+          ? curTabs
+          : [res.current.id, ...curTabs].slice(0, 8);
+        return {
+          sessions,
+          activeSessionId: res.current.id,
+          activeNav: 'chat',
+          draftTask: null,
+          openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+          messagesBySession: { ...s.messagesBySession, [res.current.id]: msgs },
+        };
+      });
       get().showToast('已切换至新工作台会话，当前看板上下文已同步');
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : 'PMO 换班失败');
@@ -1028,12 +1146,18 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   summonTaskGenie: async (goalId, roleId) => {
     try {
       const sess = await api.summonTaskGenie(goalId, roleId);
-      set((s) => ({
-        sessions: [sess, ...s.sessions.filter((x) => x.id !== sess.id)],
-        activeSessionId: sess.id,
-        activeNav: 'chat',
-        draftTask: null,
-      }));
+      set((s) => {
+        const pid = s.activeProjectId;
+        const curTabs = s.openTabIdsByProject[pid] || [];
+        const nextTabs = curTabs.includes(sess.id) ? curTabs : [...curTabs, sess.id].slice(-8);
+        return {
+          sessions: [sess, ...s.sessions.filter((x) => x.id !== sess.id)],
+          activeSessionId: sess.id,
+          activeNav: 'chat',
+          draftTask: null,
+          openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+        };
+      });
       const msgs = await api.getMessages(sess.id);
       set((s) => ({
         messagesBySession: { ...s.messagesBySession, [sess.id]: msgs },
@@ -1050,11 +1174,19 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         api.getMessages(res.session.id),
         api.getSessions(get().activeProjectId),
       ]);
-      set((s) => ({
-        sessions,
-        activeSessionId: res.session.id,
-        messagesBySession: { ...s.messagesBySession, [res.session.id]: msgs },
-      }));
+      set((s) => {
+        const pid = s.activeProjectId;
+        const curTabs = s.openTabIdsByProject[pid] || [];
+        const nextTabs = curTabs.includes(res.session.id)
+          ? curTabs
+          : [...curTabs, res.session.id].slice(-8);
+        return {
+          sessions,
+          activeSessionId: res.session.id,
+          openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+          messagesBySession: { ...s.messagesBySession, [res.session.id]: msgs },
+        };
+      });
       await Promise.all([get().refreshBoard(), get().refreshEnginesAndQuota()]);
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : '推进下一阶段失败');
@@ -1085,15 +1217,23 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         roleId: 'role-pmo',
         goalId: goalId ?? null,
       });
-      set((s) => ({
-        sessions: [created, ...s.sessions.filter((x) => x.id !== created.id)],
-        activeSessionId: created.id,
-        activeNav: 'chat',
-        messagesBySession: {
-          ...s.messagesBySession,
-          [created.id]: s.messagesBySession[created.id] || [],
-        },
-      }));
+      set((s) => {
+        const pid = s.activeProjectId;
+        const curTabs = s.openTabIdsByProject[pid] || [];
+        const nextTabs = curTabs.includes(created.id)
+          ? curTabs
+          : [...curTabs, created.id].slice(-8);
+        return {
+          sessions: [created, ...s.sessions.filter((x) => x.id !== created.id)],
+          activeSessionId: created.id,
+          activeNav: 'chat',
+          openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+          messagesBySession: {
+            ...s.messagesBySession,
+            [created.id]: s.messagesBySession[created.id] || [],
+          },
+        };
+      });
     } finally {
       set({ creatingSession: false });
     }
@@ -1115,9 +1255,15 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         const nextCandidate = nextSessions.find((x) => x.mode !== 'side_ask' && !x.archived);
         nextActiveId = nextCandidate?.id || '';
       }
+      const pid = s.activeProjectId;
+      const curTabs = s.openTabIdsByProject[pid] || [];
+      const filteredTabs = archived ? curTabs.filter((id) => id !== sessionId) : curTabs;
+      const nextTabs =
+        filteredTabs.length > 0 ? filteredTabs : nextActiveId ? [nextActiveId] : [];
       return {
         sessions: nextSessions,
         activeSessionId: nextActiveId,
+        openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
       };
     });
   },
@@ -1135,9 +1281,14 @@ export const useCoveStore = create<CoveState>((set, get) => ({
           '';
         switchedToId = nextActiveId;
       }
+      const pid = s.activeProjectId;
+      const filteredTabs = (s.openTabIdsByProject[pid] || []).filter((id) => id !== sessionId);
+      const nextTabs =
+        filteredTabs.length > 0 ? filteredTabs : nextActiveId ? [nextActiveId] : [];
       return {
         sessions: nextSessions,
         activeSessionId: nextActiveId,
+        openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
       };
     });
     if (switchedToId && !get().messagesBySession[switchedToId]) {
@@ -1159,9 +1310,13 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         const nextActive = delSet.has(s.activeSessionId)
           ? nextSessions.find((x) => x.mode !== 'side_ask' && !x.archived)?.id || ''
           : s.activeSessionId;
+        const filteredTabs = (s.openTabIdsByProject[pid] || []).filter((id) => !delSet.has(id));
+        const nextTabs =
+          filteredTabs.length > 0 ? filteredTabs : nextActive ? [nextActive] : [];
         return {
           sessions: nextSessions,
           activeSessionId: nextActive,
+          openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
         };
       });
     }
@@ -1529,7 +1684,10 @@ export const useCoveStore = create<CoveState>((set, get) => ({
                   set((s) => ({
                     messagesBySession: { ...s.messagesBySession, [sessionId]: msgs },
                     ...(shouldClearStream
-                      ? { streamingBySession: { ...s.streamingBySession, [sessionId]: null } }
+                      ? {
+                          streamingBySession: { ...s.streamingBySession, [sessionId]: null },
+                          sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: false },
+                        }
                       : {}),
                   }));
                 });
@@ -1648,6 +1806,18 @@ export const useCoveStore = create<CoveState>((set, get) => ({
               } else if (update.phase === 'updated') {
                 get().showToast('CoveStack 已更新至最新版本');
               }
+              break;
+            }
+            case 'coop:state': {
+              set({ coopState: event.payload.state });
+              break;
+            }
+            case 'coop:approval_request': {
+              const reqItem = event.payload.request;
+              get().showToast(
+                `${reqItem.requesterName} 请求调用你的 ${reqItem.engineName} 处理「${reqItem.taskTitle}」`
+              );
+              void get().refreshCoopState();
               break;
             }
             case 'run:status': {
