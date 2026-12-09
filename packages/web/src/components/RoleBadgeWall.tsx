@@ -8,6 +8,7 @@ import {
   Shield,
   SlidersHorizontal,
   Terminal,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
@@ -315,6 +316,7 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [injectionPreview, setInjectionPreview] = useState<CliInjectionPreview | null>(null);
   const [saving, setSaving] = useState(false);
+  const [confirmDeleteRole, setConfirmDeleteRole] = useState(false);
 
   const toggleSkill = (skillName: string) => {
     setSkillNames((prev) =>
@@ -769,21 +771,67 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
           )}
         </div>
 
-        <div className="flex justify-end gap-2 border-t border-[var(--cw-border)] px-6 py-3.5">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg px-3.5 py-1.5 text-xs text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
-          >
-            取消
-          </button>
-          <button
-            type="submit"
-            disabled={saving}
-            className="rounded-lg bg-[var(--cw-text)] px-4 py-1.5 text-xs font-medium text-[var(--cw-bg)] hover:opacity-90 disabled:opacity-50"
-          >
-            {saving ? '保存中…' : '保存配置'}
-          </button>
+        <div className="flex items-center justify-between gap-2 border-t border-[var(--cw-border)] px-6 py-3.5">
+          <div>
+            {!isNew && role && !role.isCoordinator && role.id !== 'role-pmo' && (
+              confirmDeleteRole ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={async () => {
+                      setSaving(true);
+                      try {
+                        await api.deleteRole(role.id);
+                        await onSaved();
+                        showToast(`已删除 Genie「${role.name}」`);
+                        onClose();
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : '删除 Genie 失败');
+                      } finally {
+                        setSaving(false);
+                      }
+                    }}
+                    className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500"
+                  >
+                    确认删除
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteRole(false)}
+                    className="rounded-lg px-2.5 py-1.5 text-xs text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteRole(true)}
+                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-rose-500 transition hover:bg-rose-500/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>删除此 Genie</span>
+                </button>
+              )
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg px-3.5 py-1.5 text-xs text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-lg bg-[var(--cw-text)] px-4 py-1.5 text-xs font-medium text-[var(--cw-bg)] hover:opacity-90 disabled:opacity-50"
+            >
+              {saving ? '保存中…' : '保存配置'}
+            </button>
+          </div>
         </div>
       </form>
     </div>

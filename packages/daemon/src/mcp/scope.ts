@@ -17,4 +17,4 @@ export class RunTokens {
     return token;
   }
 }
-export const readTools=new Set(['board_read','context_read','artifact_read','ask_question','plan_update']);
+export const readTools=new Set(['board_read','genie_list','context_read','artifact_read','ask_question','plan_update']);

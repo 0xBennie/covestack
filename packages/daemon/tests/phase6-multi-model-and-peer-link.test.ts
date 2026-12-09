@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
 import { createDaemonRuntime, type DaemonRuntime } from '../src/api/server.js';
 
 describe('Phase 6: Multi-Account Pool, Per-Turn Cross-Model Context Relay & 1-Link Friend Agent Sharing', () => {
@@ -445,5 +446,109 @@ if (prompt.includes('[工具执行结果')) {
       }
     );
     expect(JSON.stringify(overQuotaRes.json)).toContain('24 小时共享调用上限');
+  });
+
+  it('exposes genie_list / genie_upsert / genie_delete MCP tools and pushes real-time roles:updated WebSocket events', async () => {
+    const wsUrl =
+      userBase.replace(/^http:/, 'ws:') + `/ws?token=${encodeURIComponent(userOwnerKey)}`;
+    const receivedRoleEvents: Array<{ count: number; slugs: string[] }> = [];
+
+    const ws = new WebSocket(wsUrl, {
+      headers: { Origin: userBase },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    ws.on('message', (raw) => {
+      try {
+        const ev = JSON.parse(String(raw));
+        if (ev.type === 'roles:updated' && Array.isArray(ev.payload?.roles)) {
+          receivedRoleEvents.push({
+            count: ev.payload.roles.length,
+            slugs: ev.payload.roles.map((r: any) => r.slug),
+          });
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    const runToken = userRuntime.pmo.runTokens.issue({
+      projectId: 'proj-coveworker',
+      sessionId: 'sess-test-mcp',
+      permission: 'worktree_write',
+    });
+
+    async function callMcp(method: string, params: Record<string, unknown> = {}) {
+      const res = await fetch(`${userBase}/mcp?projectId=proj-coveworker`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${runToken}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      const text = await res.text();
+      const dataLine = text
+        .split('\n')
+        .find((l) => l.startsWith('data: '))
+        ?.slice(6);
+      return JSON.parse(dataLine || text);
+    }
+
+    const listTools = await callMcp('tools/list');
+    const toolNames = listTools.result.tools.map((t: any) => t.name);
+    expect(toolNames).toContain('genie_list');
+    expect(toolNames).toContain('genie_upsert');
+    expect(toolNames).toContain('genie_delete');
+
+    // Create a new Genie via MCP genie_upsert
+    const createMcp = await callMcp('tools/call', {
+      name: 'genie_upsert',
+      arguments: {
+        slug: 'video-director',
+        name: '视频总导演',
+        title: '分镜与提示词统筹',
+        description: '负责分镜结构与多镜头视觉一致性把关',
+        permission: 'worktree_write',
+      },
+    });
+    const createdPayload = JSON.parse(createMcp.result.content[0].text);
+    expect(createdPayload.action).toBe('created');
+    expect(createdPayload.role.slug).toBe('video-director');
+
+    // Update existing Genie by slug via MCP genie_upsert
+    const updateMcp = await callMcp('tools/call', {
+      name: 'genie_upsert',
+      arguments: {
+        slug: 'video-director',
+        title: 'AI 影视与节奏总导',
+      },
+    });
+    const updatedPayload = JSON.parse(updateMcp.result.content[0].text);
+    expect(updatedPayload.action).toBe('updated');
+    expect(updatedPayload.role.title).toBe('AI 影视与节奏总导');
+
+    // Guard against deleting coordinator role-pmo
+    const delPmo = await callApi(userBase, '/api/roles/role-pmo', userOwnerKey, undefined, 'DELETE');
+    expect(delPmo.status).toBe(400);
+
+    // Delete custom Genie via MCP genie_delete
+    const delMcp = await callMcp('tools/call', {
+      name: 'genie_delete',
+      arguments: { slug: 'video-director' },
+    });
+    const delPayload = JSON.parse(delMcp.result.content[0].text);
+    expect(delPayload.ok).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 60));
+    ws.close();
+
+    // Must have received real-time roles:updated pushes for create, update, and delete!
+    expect(receivedRoleEvents.length).toBeGreaterThanOrEqual(3);
+    expect(receivedRoleEvents[0].slugs).toContain('video-director');
+    expect(receivedRoleEvents[receivedRoleEvents.length - 1].slugs).not.toContain('video-director');
   });
 });

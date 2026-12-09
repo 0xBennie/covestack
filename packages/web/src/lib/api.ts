@@ -353,6 +353,10 @@ export const api = {
     request<Role>('/api/roles', { method: 'POST', body: JSON.stringify(body) }),
   updateRole: (roleId: string, body: Partial<Role>) =>
     request<Role>(`/api/roles/${roleId}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteRole: (roleId: string) =>
+    request<{ ok: boolean; deletedId: string; roles: Role[] }>(`/api/roles/${roleId}`, {
+      method: 'DELETE',
+    }),
   getRoleRecommendations: () =>
     request<{
       onlineEngines: number;

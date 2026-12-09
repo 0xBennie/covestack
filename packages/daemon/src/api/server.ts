@@ -610,7 +610,9 @@ export function createDaemonRuntime(options: {
     const row = db
       .prepare('SELECT * FROM roles WHERE id = ?')
       .get(id) as Record<string, unknown>;
-    res.status(201).json(mapRoleRow(row));
+    const createdRole = mapRoleRow(row);
+    broadcast({ type: 'roles:updated', payload: { roles: pmo.listRoles() } });
+    res.status(201).json(createdRole);
   });
 
   app.patch('/api/roles/:id', (req, res) => {
@@ -649,7 +651,31 @@ export function createDaemonRuntime(options: {
     const row = db
       .prepare('SELECT * FROM roles WHERE id = ?')
       .get(req.params.id) as Record<string, unknown>;
-    res.json(mapRoleRow(row));
+    const updatedRole = mapRoleRow(row);
+    broadcast({ type: 'roles:updated', payload: { roles: pmo.listRoles() } });
+    res.json(updatedRole);
+  });
+
+  app.delete('/api/roles/:id', (req, res) => {
+    const existing = db
+      .prepare('SELECT * FROM roles WHERE id = ?')
+      .get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) return res.status(404).json({ error: 'Genie not found' });
+    const role = mapRoleRow(existing);
+    if (role.isCoordinator || role.id === 'role-pmo') {
+      return res.status(400).json({ error: '不能删除总控项目经理 Genie' });
+    }
+    const fallbackRoleId =
+      (db.prepare('SELECT id FROM roles WHERE is_coordinator = 1 LIMIT 1').get() as
+        | { id: string }
+        | undefined)?.id || 'role-pmo';
+    db.prepare('DELETE FROM published_agents WHERE role_id = ?').run(role.id);
+    db.prepare('UPDATE sessions SET role_id = ? WHERE role_id = ?').run(fallbackRoleId, role.id);
+    db.prepare('UPDATE goals SET assigned_role_id = NULL WHERE assigned_role_id = ?').run(role.id);
+    db.prepare('DELETE FROM roles WHERE id = ?').run(role.id);
+    const roles = pmo.listRoles();
+    broadcast({ type: 'roles:updated', payload: { roles } });
+    res.json({ ok: true, deletedId: role.id, roles });
   });
 
   app.get('/api/roles/:id/injection-preview', (req, res) => {
@@ -1853,7 +1879,9 @@ export function createDaemonRuntime(options: {
         item.roleId
       );
     }
-    res.json({ ok: true, roles: pmo.listRoles() });
+    const roles = pmo.listRoles();
+    broadcast({ type: 'roles:updated', payload: { roles } });
+    res.json({ ok: true, roles });
   });
 
   app.get('/api/workers', (_req, res) => {

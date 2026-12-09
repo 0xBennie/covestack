@@ -8,6 +8,7 @@ import type {
   PlanItem,
   QuotaWindowSummary,
   RemoteChannelConfig,
+  Role,
   Session,
   TaskRun,
   TraceStep,
@@ -126,5 +127,11 @@ export type ServerWsEvent =
         projectId: string;
         sessionId: string;
         loopJob?: LoopJob;
+      };
+    }
+  | {
+      type: 'roles:updated';
+      payload: {
+        roles: Role[];
       };
     };

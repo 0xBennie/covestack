@@ -1448,6 +1448,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
                 }
                 void get().refreshBoard();
                 void get().refreshEnginesAndQuota();
+                void get().refreshRoles();
               }
               break;
             }
@@ -1497,6 +1498,11 @@ export const useCoveStore = create<CoveState>((set, get) => ({
             case 'loop:updated':
               if (get().actor?.kind !== 'member') {
                 void api.getLoops().then((loops) => set({ loops })).catch(() => {});
+              }
+              break;
+            case 'roles:updated':
+              if (get().actor?.kind !== 'member') {
+                set({ roles: event.payload.roles });
               }
               break;
             case 'run:status': {

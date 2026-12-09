@@ -899,5 +899,182 @@ export function createCoveMcpServer(context: CoveMcpContext): McpServer {
     }
   );
 
+  if (!context.allowedTools || context.allowedTools.has('genie_list')) server.tool(
+    'genie_list',
+    '查询当前全部 Genie 角色列表（含 slug、职责、绑定引擎/模型、权限与技能）及当前可用引擎列表',
+    {},
+    async () => {
+      const [roles, engines] = await Promise.all([
+        api<Array<Record<string, unknown>>>('/api/roles'),
+        api<Array<Record<string, unknown>>>('/api/engines'),
+      ]);
+      return okJson({
+        roles,
+        engines: engines
+          .filter((e) => e.type !== 'mock')
+          .map((e) => ({
+            id: e.id,
+            name: e.name,
+            type: e.type,
+            healthStatus: e.healthStatus,
+            defaultModel: e.defaultModel,
+            availableModels: e.availableModels,
+          })),
+      });
+    }
+  );
+
+  if (!context.allowedTools || context.allowedTools.has('genie_upsert')) server.tool(
+    'genie_upsert',
+    '新建或更新 Genie 角色工牌（保存后后端会自动通过 WebSocket 实时同步刷新前端界面，无需用户手动刷新页面）',
+    {
+      roleId: z.string().optional().describe('更新现有 Genie 时传入 roleId；若省略但 slug 已存在也会自动更新对应 Genie'),
+      slug: z
+        .string()
+        .optional()
+        .describe('小写英文标识（仅限 a-z、0-9 与连字符，如 video-director、data-analyst）'),
+      name: z.string().optional().describe('Genie 显示名称（如「数据分析师」）'),
+      title: z.string().optional().describe('工牌头衔（如「指标与归因专家」）'),
+      description: z.string().optional().describe('工牌一句话职责简介'),
+      systemPrompt: z.string().optional().describe('该 Genie 的核心系统提示词与工作准则'),
+      permission: z.enum(['read_only', 'worktree_write', 'full_write']).optional(),
+      primaryEngineId: z.string().optional().describe('默认引擎 ID（可先通过 genie_list 查看；留空则自动继承项目经理当前可用引擎）'),
+      primaryModel: z.string().optional().describe('默认模型名（留空则自动使用对应引擎的默认模型）'),
+      primaryEffort: z.enum(['low', 'medium', 'high']).optional(),
+      avatarKey: z
+        .string()
+        .optional()
+        .describe('头像标识（可选 pmo / idea / frontend / backend / researcher / tester / reviewer / copywriter / checker）'),
+      accentColor: z.string().optional().describe('工牌主题色 Hex（如 #3b82f6）'),
+      skillNames: z.array(z.string()).optional().describe('默认绑定的 Skill 名称列表'),
+    },
+    async (input) => {
+      const [roles, engines] = await Promise.all([
+        api<
+          Array<{
+            id: string;
+            slug: string;
+            name: string;
+            primaryEngineId: string;
+            primaryModel: string;
+            isCoordinator?: boolean;
+          }>
+        >('/api/roles'),
+        api<
+          Array<{
+            id: string;
+            type: string;
+            healthStatus: string;
+            defaultModel: string;
+          }>
+        >('/api/engines'),
+      ]);
+
+      const normalizedSlug = input.slug
+        ? input.slug
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+        : undefined;
+
+      const existing =
+        (input.roleId ? roles.find((r) => r.id === input.roleId) : undefined) ||
+        (normalizedSlug ? roles.find((r) => r.slug === normalizedSlug) : undefined);
+
+      if (existing) {
+        const patchBody: Record<string, unknown> = {};
+        if (normalizedSlug) patchBody.slug = normalizedSlug;
+        if (input.name !== undefined) patchBody.name = input.name;
+        if (input.title !== undefined) patchBody.title = input.title;
+        if (input.description !== undefined) patchBody.description = input.description;
+        if (input.systemPrompt !== undefined) patchBody.systemPrompt = input.systemPrompt;
+        if (input.permission !== undefined) patchBody.permission = input.permission;
+        if (input.primaryEngineId !== undefined) patchBody.primaryEngineId = input.primaryEngineId;
+        if (input.primaryModel !== undefined) patchBody.primaryModel = input.primaryModel;
+        if (input.primaryEffort !== undefined) patchBody.primaryEffort = input.primaryEffort;
+        if (input.avatarKey !== undefined) patchBody.avatarKey = input.avatarKey;
+        if (input.accentColor !== undefined) patchBody.accentColor = input.accentColor;
+        if (input.skillNames !== undefined) patchBody.skillNames = input.skillNames;
+
+        const updated = await api(`/api/roles/${encodeURIComponent(existing.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(patchBody),
+        });
+        return okJson({ action: 'updated', role: updated });
+      }
+
+      if (!input.name) {
+        throw new Error('创建新 Genie 时必须提供 name。');
+      }
+      const pmoRole = roles.find((r) => r.isCoordinator) || roles[0];
+      const readyEngine =
+        (input.primaryEngineId
+          ? engines.find((e) => e.id === input.primaryEngineId)
+          : undefined) ||
+        engines.find((e) => e.id === pmoRole?.primaryEngineId && e.healthStatus === 'ready') ||
+        engines.find((e) => e.healthStatus === 'ready' && e.type !== 'mock') ||
+        engines[0];
+
+      const engineId = input.primaryEngineId || readyEngine?.id || pmoRole?.primaryEngineId || 'gemini';
+      const model =
+        input.primaryModel ||
+        (readyEngine && readyEngine.id === engineId ? readyEngine.defaultModel : undefined) ||
+        pmoRole?.primaryModel ||
+        'default';
+      const finalSlug =
+        normalizedSlug && normalizedSlug.length >= 2
+          ? normalizedSlug
+          : `genie-${Date.now().toString(36).slice(-5)}`;
+
+      const created = await api('/api/roles', {
+        method: 'POST',
+        body: JSON.stringify({
+          slug: finalSlug,
+          name: input.name.trim(),
+          title: (input.title || input.name).trim(),
+          avatarKey: input.avatarKey || 'researcher',
+          accentColor: input.accentColor || '#3b82f6',
+          permission: input.permission || 'worktree_write',
+          description: (input.description || `${input.name} 专项协作 Genie`).trim(),
+          systemPrompt: (
+            input.systemPrompt ||
+            `你是「${input.name}」（${input.title || input.name}）。请围绕当前工作区目标提供高质量、可验证的交付成果。`
+          ).trim(),
+          primaryEngineId: engineId,
+          primaryModel: model,
+          primaryEffort: input.primaryEffort || 'medium',
+          fallbackChain: [],
+          skillNames: input.skillNames || [],
+          isCoordinator: false,
+        }),
+      });
+      return okJson({ action: 'created', role: created });
+    }
+  );
+
+  if (!context.allowedTools || context.allowedTools.has('genie_delete')) server.tool(
+    'genie_delete',
+    '删除指定的自定义 Genie 角色（总控项目经理不可删除；删除后自动实时刷新前端界面）',
+    {
+      roleId: z.string().optional().describe('要删除的 Genie roleId'),
+      slug: z.string().optional().describe('或传入要删除的 Genie slug'),
+    },
+    async ({ roleId, slug }) => {
+      let targetId = roleId;
+      if (!targetId && slug) {
+        const roles = await api<Array<{ id: string; slug: string }>>('/api/roles');
+        targetId = roles.find((r) => r.slug === slug.trim().toLowerCase())?.id;
+      }
+      if (!targetId) {
+        throw new Error('未找到对应的 Genie（请传入有效的 roleId 或 slug）。');
+      }
+      const data = await api(`/api/roles/${encodeURIComponent(targetId)}`, {
+        method: 'DELETE',
+      });
+      return okJson(data);
+    }
+  );
+
   return server;
 }
