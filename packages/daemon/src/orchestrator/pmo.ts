@@ -1595,20 +1595,14 @@ export class PmoOrchestrator {
             | { title: string }
             | undefined)
         : undefined;
-      const severityIcon =
-        input.severity === 'blocker' || input.severity === 'error'
-          ? '🚨'
-          : input.severity === 'warning'
-            ? '⚠️'
-            : 'ℹ️';
       const detailSnippet = cleanDetail
-        ? `\n> ${cleanDetail.replace(/\s+/g, ' ').trim().slice(0, 220)}`
+        ? `\n> ${cleanDetail.replace(/\s+/g, ' ').trim().slice(0, 260)}`
         : '';
       this.insertMessage({
         sessionId: primary.id,
         senderType: 'system',
         roleId: input.roleId ?? null,
-        content: `${severityIcon} **${input.roleName}**${goalRow ? `（任务「${goalRow.title}」）` : ''}遇到问题：${cleanSummary}${detailSnippet}`,
+        content: `**${input.roleName}**${goalRow ? `（任务「${goalRow.title}」）` : ''}遇到问题：${cleanSummary}${detailSnippet}`,
         metadata: {
           kind: 'pmo_escalation',
           incidentId: incident.id,
@@ -1618,6 +1612,9 @@ export class PmoOrchestrator {
           sourceSessionId: input.sessionId ?? null,
           roleId: input.roleId ?? null,
           roleName: input.roleName,
+          goalTitle: goalRow?.title ?? null,
+          summary: cleanSummary,
+          detail: cleanDetail ? cleanDetail.slice(0, 800) : null,
         },
       });
     }

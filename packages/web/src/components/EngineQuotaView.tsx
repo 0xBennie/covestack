@@ -754,120 +754,115 @@ export const EngineQuotaView: React.FC = () => {
                       key={eng.id}
                       className="cw-glass group flex min-w-0 flex-col justify-between rounded-2xl p-4 text-xs transition hover:border-[var(--cw-border-strong)]"
                     >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex min-w-0 items-start gap-3">
-                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text)] shadow-2xs">
-                            <EngineBrandIcon vendor={vendor} size={22} />
+                      <div className="space-y-2.5">
+                        <div className="flex items-start justify-between gap-2.5">
+                          <div className="flex min-w-0 flex-1 items-center gap-3">
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text)] shadow-2xs">
+                              <EngineBrandIcon vendor={vendor} size={20} />
+                            </div>
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                {renderInlineRenameTitle(
+                                  eng,
+                                  'text-[13.5px] font-semibold tracking-tight text-[var(--cw-text)]'
+                                )}
+                                <span
+                                  className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${toneBadgeClass(
+                                    health.tone
+                                  )}`}
+                                >
+                                  {health.label}
+                                </span>
+                                {isPeer && (
+                                  <span className="shrink-0 rounded-md bg-blue-500/12 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
+                                    好友共享
+                                  </span>
+                                )}
+                              </div>
+                              {!isPeer && keyHint && (
+                                <div className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--cw-text-faint)]">
+                                  {keyHint}
+                                </div>
+                              )}
+                            </div>
                           </div>
 
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {renderInlineRenameTitle(
-                                eng,
-                                'text-[13.5px] font-semibold tracking-tight text-[var(--cw-text)]'
-                              )}
-                              <span
-                                className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${toneBadgeClass(
-                                  health.tone
-                                )}`}
+                          <div className="flex shrink-0 items-center gap-1">
+                            {!isPeer &&
+                              (() => {
+                                const isNativeCliActive =
+                                  Boolean(eng.version && eng.version.includes('原生 Harness')) ||
+                                  eng.envVars?.COVE_API_HARNESS === 'native_cli';
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      const nextMode = isNativeCliActive ? 'builtin' : 'native_cli';
+                                      try {
+                                        await api.updateEngine(eng.id, {
+                                          envVars: {
+                                            ...(eng.envVars || {}),
+                                            COVE_API_HARNESS: nextMode,
+                                          },
+                                        });
+                                        await refreshEnginesAndQuota();
+                                        showToast(
+                                          nextMode === 'native_cli'
+                                            ? '已开启借壳本机原生 CLI Harness（不与本机订阅登录冲突）'
+                                            : '已切换为内置 HTTP 直连模式'
+                                        );
+                                      } catch (err) {
+                                        showToast(
+                                          err instanceof Error ? err.message : '切换 Harness 模式失败'
+                                        );
+                                      }
+                                    }}
+                                    title="一键切换借壳本机 Claude/Codex 原生 CLI Harness 或内置 HTTP 直连"
+                                    className={`rounded-lg border px-2 py-1 text-[10.5px] font-medium transition ${
+                                      isNativeCliActive
+                                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                                        : 'border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)] hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]'
+                                    }`}
+                                  >
+                                    {isNativeCliActive ? '原生 CLI' : 'HTTP 直连'}
+                                  </button>
+                                );
+                              })()}
+                            {!isPeer && (
+                              <button
+                                type="button"
+                                onClick={() => focusInlineApiInput(eng)}
+                                title="粘贴新密钥并刷新可用模型"
+                                className="rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
                               >
-                                {health.label}
-                              </span>
-                              {isPeer ? (
-                                <span className="shrink-0 rounded-md bg-blue-500/12 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
-                                  好友共享
-                                </span>
-                              ) : (
-                                keyHint && (
-                                  <span className="font-mono text-[10.5px] text-[var(--cw-text-faint)]">
-                                    {keyHint}
-                                  </span>
-                                )
-                              )}
-                            </div>
-
-                            <div className="mt-1 flex items-center gap-1.5 truncate text-[11px] text-[var(--cw-text-muted)]">
-                              <span className="truncate font-mono">
-                                默认 {eng.defaultModel}
-                              </span>
-                              <span className="text-[var(--cw-text-faint)]">·</span>
-                              <span className="shrink-0 text-[var(--cw-text-faint)]">
-                                {eng.availableModels.length} 个模型
-                              </span>
-                            </div>
+                                换密钥
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteCustomEngine(eng)}
+                              title={isPeer ? '移除好友共享 Agent' : '移除该 API 连接'}
+                              className="rounded-lg p-1.5 text-[var(--cw-text-faint)] transition hover:bg-rose-500/12 hover:text-rose-500"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         </div>
 
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRenamingEngineId(eng.id);
-                              setRenameDraft(eng.name);
-                            }}
-                            title="修改备注名称"
-                            className="rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
-                          >
-                            改备注
-                          </button>
-                          {!isPeer &&
-                            (() => {
-                              const isNativeCliActive =
-                                Boolean(eng.version && eng.version.includes('原生 Harness')) ||
-                                eng.envVars?.COVE_API_HARNESS === 'native_cli';
-                              return (
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    const nextMode = isNativeCliActive ? 'builtin' : 'native_cli';
-                                    try {
-                                      await api.updateEngine(eng.id, {
-                                        envVars: {
-                                          ...(eng.envVars || {}),
-                                          COVE_API_HARNESS: nextMode,
-                                        },
-                                      });
-                                      await refreshEnginesAndQuota();
-                                      showToast(
-                                        nextMode === 'native_cli'
-                                          ? '已开启借壳本机原生 CLI Harness（不与本机订阅登录冲突）'
-                                          : '已切换为内置 HTTP 直连模式'
-                                      );
-                                    } catch (err) {
-                                      showToast(
-                                        err instanceof Error ? err.message : '切换 Harness 模式失败'
-                                      );
-                                    }
-                                  }}
-                                  title="一键切换借壳本机 Claude/Codex 原生 CLI Harness 或内置 HTTP 直连"
-                                  className={`rounded-lg border px-2 py-1 text-[10.5px] font-medium transition ${
-                                    isNativeCliActive
-                                      ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
-                                      : 'border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)] hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]'
-                                  }`}
-                                >
-                                  {isNativeCliActive ? '原生 CLI Harness' : 'HTTP 直连'}
-                                </button>
-                              );
-                            })()}
-                          {!isPeer && (
-                            <button
-                              type="button"
-                              onClick={() => focusInlineApiInput(eng)}
-                              title="粘贴新密钥并刷新可用模型"
-                              className="rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
-                            >
-                              换密钥
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteCustomEngine(eng)}
-                            title={isPeer ? '移除好友共享 Agent' : '移除该 API 连接'}
-                            className="rounded-lg p-1.5 text-[var(--cw-text-faint)] transition hover:bg-rose-500/12 hover:text-rose-500"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                        <div
+                          title={`默认模型：${eng.defaultModel}`}
+                          className="flex min-w-0 items-center justify-between gap-2 rounded-xl bg-[var(--cw-card-soft)] px-2.5 py-1.5 text-[11px]"
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5 text-[var(--cw-text-muted)]">
+                            <span className="shrink-0 text-[var(--cw-text-faint)]">默认</span>
+                            <span className="truncate font-mono font-medium text-[var(--cw-text)]">
+                              {eng.defaultModel}
+                            </span>
+                          </div>
+                          <span className="shrink-0 text-[10.5px] text-[var(--cw-text-faint)]">
+                            {eng.availableModels.length} 个模型
+                          </span>
                         </div>
                       </div>
 

@@ -1212,30 +1212,140 @@ export const ChatWorkspace: React.FC = () => {
 
     if (msg.metadata?.kind === 'pmo_escalation') {
       const severity = String(msg.metadata?.severity || 'blocker');
+      const category = String(msg.metadata?.category || '');
       const goalId = typeof msg.metadata?.goalId === 'string' ? msg.metadata.goalId : '';
       const sourceSessionId =
         typeof msg.metadata?.sourceSessionId === 'string' ? msg.metadata.sourceSessionId : '';
+      const metaRoleName =
+        typeof msg.metadata?.roleName === 'string' ? msg.metadata.roleName.trim() : '';
       const isError = severity === 'error';
+      const detailOpen = Boolean(expandedAnchors[msg.id]);
+
+      const rawLines = msg.content.split('\n');
+      const firstLineRaw = (rawLines[0] || '')
+        .replace(/^(?:🚨|⚠️|ℹ️)\s*/u, '')
+        .trim();
+      const quoteDetail = rawLines
+        .slice(1)
+        .map((line) => line.replace(/^>\s?/, '').trim())
+        .filter(Boolean)
+        .join('\n');
+
+      let parsedRole = metaRoleName;
+      let parsedTaskTitle = '';
+      let parsedIssue = firstLineRaw;
+
+      const headerMatch = firstLineRaw.match(
+        /^\*\*([^*]+)\*\*(?:（任务「([^」]+)」）)?(?:遇到问题：)?(.*)$/
+      );
+      if (headerMatch) {
+        parsedRole = parsedRole || headerMatch[1].trim();
+        parsedTaskTitle = (headerMatch[2] || '').trim();
+        parsedIssue = (headerMatch[3] || '').trim();
+      } else {
+        parsedIssue = firstLineRaw.replace(/\*\*/g, '').trim();
+      }
+
+      if (!parsedTaskTitle && goalId) {
+        parsedTaskTitle = goals.find((g) => g.id === goalId)?.title || '';
+      }
+
+      let friendlySummary = parsedIssue;
+      let extraLog = '';
+      const toolBlockPrefix = '工具调用遭遇环境/权限阻断：';
+      if (parsedIssue.startsWith(toolBlockPrefix)) {
+        friendlySummary = '沙箱工具调用遇到环境或权限限制，已同步 PMO 协调接管';
+        extraLog = parsedIssue.slice(toolBlockPrefix.length).trim();
+      } else if (category === 'stalled' || /运行已停滞/.test(parsedIssue)) {
+        friendlySummary = '长时间未返回心跳，已标记停滞等待 PMO 评估续接';
+      } else if (parsedIssue.length > 110 || /\/private\/tmp\/|⎯{3,}/.test(parsedIssue)) {
+        const colonIdx = parsedIssue.indexOf('：');
+        if (colonIdx > 4 && colonIdx < 48) {
+          friendlySummary = parsedIssue.slice(0, colonIdx).trim();
+          extraLog = parsedIssue.slice(colonIdx + 1).trim();
+        } else {
+          friendlySummary = `${parsedIssue.slice(0, 78).trim()}…`;
+          extraLog = parsedIssue;
+        }
+      }
+
+      const fullTechnicalDetail = [extraLog, quoteDetail].filter(Boolean).join('\n\n').trim();
+      const statusBadgeText = isError
+        ? '运行异常'
+        : category === 'stalled'
+          ? '响应停滞'
+          : '协作上报';
+
       return (
         <div key={msg.id} className="flex justify-center">
-          <div
-            className={`w-full max-w-2xl rounded-2xl border px-4 py-3 text-xs ${
-              isError
-                ? 'border-rose-500/35 bg-rose-500/10 text-[var(--cw-text)]'
-                : 'border-amber-500/35 bg-amber-500/10 text-[var(--cw-text)]'
-            }`}
-          >
+          <div className="cw-glass w-full max-w-2xl rounded-2xl px-4 py-3 text-xs transition hover:border-[var(--cw-border-strong)]">
             <div className="flex items-start justify-between gap-3">
-              <div className="flex min-w-0 items-start gap-2">
-                <AlertTriangle
-                  className={`mt-0.5 h-4 w-4 shrink-0 ${
-                    isError ? 'text-rose-400' : 'text-amber-400'
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <div
+                  className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${
+                    isError
+                      ? 'bg-rose-500/12 text-rose-500 dark:text-rose-400'
+                      : 'bg-amber-500/12 text-amber-600 dark:text-amber-400'
                   }`}
-                />
-                <div className="min-w-0 flex-1 leading-relaxed">
-                  <MarkdownContent content={msg.content} className="text-xs" />
+                >
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[12.5px] font-semibold text-[var(--cw-text)]">
+                      {parsedRole || '专才'}
+                    </span>
+                    <span
+                      className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                        isError
+                          ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                          : 'bg-amber-500/12 text-amber-700 dark:text-amber-400'
+                      }`}
+                    >
+                      {statusBadgeText}
+                    </span>
+                    {parsedTaskTitle && (
+                      <span
+                        title={parsedTaskTitle}
+                        className="max-w-[300px] truncate text-[11px] text-[var(--cw-text-faint)]"
+                      >
+                        · {parsedTaskTitle}
+                      </span>
+                    )}
+                  </div>
+
+                  <p className="mt-1 leading-relaxed text-[12px] text-[var(--cw-text-muted)]">
+                    {friendlySummary || '专才上报了需要协调的状态'}
+                  </p>
+
+                  {fullTechnicalDetail && (
+                    <div className="mt-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedAnchors((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--cw-text-faint)] transition hover:text-[var(--cw-text)]"
+                      >
+                        {detailOpen ? (
+                          <ChevronDown className="h-3 w-3" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3" />
+                        )}
+                        <span>{detailOpen ? '收起诊断详情' : '查看诊断详情'}</span>
+                      </button>
+
+                      {detailOpen && (
+                        <div className="mt-2 max-h-44 overflow-y-auto rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] px-3 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-[var(--cw-text-muted)]">
+                          {fullTechnicalDetail}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
+
               {(goalId || sourceSessionId) && (
                 <button
                   type="button"
@@ -1246,9 +1356,10 @@ export const ChatWorkspace: React.FC = () => {
                       void selectSession(sourceSessionId);
                     }
                   }}
-                  className="shrink-0 rounded-full border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
                 >
-                  进入该任务舱 →
+                  <span>查看任务舱</span>
+                  <ArrowRight className="h-3 w-3" />
                 </button>
               )}
             </div>
