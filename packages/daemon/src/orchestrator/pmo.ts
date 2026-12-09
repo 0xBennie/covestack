@@ -439,6 +439,7 @@ export class PmoOrchestrator {
   readonly runTokens = new RunTokens();
   private readonly writeLock = new WorktreeWriteLock();
   private readonly pendingDecisionsBySession = new Map<string, string[]>();
+  private readonly latestPlansBySession = new Map<string, Array<{ id: string; label: string; status: 'pending' | 'in_progress' | 'completed' }>>();
   private readonly wakeTimers = new Map<string, NodeJS.Timeout>();
   private readonly activeWakeProjects = new Set<string>();
   private readonly pendingWakeProjects = new Set<string>();
@@ -458,6 +459,17 @@ export class PmoOrchestrator {
     private readonly heartbeatWatchdog: HeartbeatWatchdog,
     private readonly broadcast?: (event: ServerWsEvent) => void
   ) {}
+
+  setSessionPlanSnapshot(
+    sessionId: string,
+    items: Array<{ id: string; label: string; status: 'pending' | 'in_progress' | 'completed' }>
+  ): void {
+    if (items.length > 0) {
+      this.latestPlansBySession.set(sessionId, items);
+    } else {
+      this.latestPlansBySession.delete(sessionId);
+    }
+  }
 
   setAutoWakeDebounceMs(ms: number): void {
     this.autoWakeDebounceMs = Math.max(0, ms);
@@ -1156,6 +1168,7 @@ export class PmoOrchestrator {
             });
           },
           onPlanUpdate: (items) => {
+            this.setSessionPlanSnapshot(params.session.id, items);
             this.broadcast?.({
               type: 'run:plan',
               payload: {
@@ -1291,6 +1304,8 @@ export class PmoOrchestrator {
   }): ChatMessage | null {
     const pendingDecisionIds = this.pendingDecisionsBySession.get(params.sessionId) ?? [];
     this.pendingDecisionsBySession.delete(params.sessionId);
+    const planSnapshot = this.latestPlansBySession.get(params.sessionId);
+    this.latestPlansBySession.delete(params.sessionId);
 
     const trimmed = params.content.trim();
     const firstDecisionId =
@@ -1299,6 +1314,7 @@ export class PmoOrchestrator {
       ...(params.metadata || {}),
       ...(firstDecisionId ? { decisionId: firstDecisionId } : {}),
       ...(pendingDecisionIds.length > 0 ? { decisionIds: pendingDecisionIds } : {}),
+      ...(planSnapshot && planSnapshot.length > 0 ? { planItems: planSnapshot } : {}),
     };
 
     if (!trimmed) {

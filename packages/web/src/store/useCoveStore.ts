@@ -68,8 +68,38 @@ export interface QueuedChatItem {
 }
 
 const QUEUED_CHATS_STORAGE_KEY = 'covestack-queued-chats-v1';
+const PLAN_HISTORY_STORAGE_KEY = 'covestack-plan-history-v1';
 const drainingQueueSessions = new Set<string>();
 const manualCancelAtBySession = new Map<string, number>();
+
+function loadStoredPlanHistory(): Record<string, PlanItem[]> {
+  try {
+    const raw = localStorage.getItem(PLAN_HISTORY_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistPlanHistory(map: Record<string, PlanItem[]>): void {
+  try {
+    const cleaned: Record<string, PlanItem[]> = {};
+    const entries = Object.entries(map).slice(-60);
+    for (const [sid, list] of entries) {
+      if (Array.isArray(list) && list.length > 0) {
+        cleaned[sid] = list;
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      localStorage.setItem(PLAN_HISTORY_STORAGE_KEY, JSON.stringify(cleaned));
+    } else {
+      localStorage.removeItem(PLAN_HISTORY_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function loadStoredQueuedChats(): Record<string, QueuedChatItem[]> {
   try {
@@ -243,6 +273,8 @@ interface CoveState {
   messagesBySession: Record<string, ChatMessage[]>;
   streamingBySession: Record<string, StreamingDraft | null>;
   planBySession: Record<string, PlanItem[]>;
+  archivedPlanBySession: Record<string, PlanItem[]>;
+  planFloatingVisibleBySession: Record<string, boolean>;
   sendingSessionIds: Record<string, boolean>;
   queuedChatsBySession: Record<string, QueuedChatItem[]>;
 
@@ -273,6 +305,8 @@ interface CoveState {
   refreshCoopState: () => Promise<void>;
   setSetupWizardStep: (step: 1 | 2 | null) => void;
   clearSessionPlan: (sessionId: string) => void;
+  dismissSessionPlanCard: (sessionId: string) => void;
+  reopenSessionPlanCard: (sessionId: string) => void;
   showToast: (msg: string) => void;
 
   setActiveDecisionModal: (d: Decision | null) => void;
@@ -422,6 +456,8 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   messagesBySession: {},
   streamingBySession: {},
   planBySession: {},
+  archivedPlanBySession: loadStoredPlanHistory(),
+  planFloatingVisibleBySession: {},
   sendingSessionIds: {},
   queuedChatsBySession: loadStoredQueuedChats(),
 
@@ -498,9 +534,53 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   },
   clearSessionPlan: (sessionId) =>
     set((s) => {
-      const next = { ...s.planBySession };
-      delete next[sessionId];
-      return { planBySession: next };
+      const current = s.planBySession[sessionId];
+      const nextArchived =
+        current && current.length > 0
+          ? { ...s.archivedPlanBySession, [sessionId]: current }
+          : s.archivedPlanBySession;
+      if (current && current.length > 0) {
+        persistPlanHistory(nextArchived);
+      }
+      return {
+        archivedPlanBySession: nextArchived,
+        planFloatingVisibleBySession: {
+          ...s.planFloatingVisibleBySession,
+          [sessionId]: false,
+        },
+      };
+    }),
+  dismissSessionPlanCard: (sessionId) =>
+    set((s) => {
+      const current = s.planBySession[sessionId];
+      const nextArchived =
+        current && current.length > 0
+          ? { ...s.archivedPlanBySession, [sessionId]: current }
+          : s.archivedPlanBySession;
+      if (current && current.length > 0) {
+        persistPlanHistory(nextArchived);
+      }
+      return {
+        archivedPlanBySession: nextArchived,
+        planFloatingVisibleBySession: {
+          ...s.planFloatingVisibleBySession,
+          [sessionId]: false,
+        },
+      };
+    }),
+  reopenSessionPlanCard: (sessionId) =>
+    set((s) => {
+      const active = s.planBySession[sessionId];
+      const archived = s.archivedPlanBySession[sessionId];
+      const restored = active && active.length > 0 ? active : archived || [];
+      return {
+        planBySession:
+          restored.length > 0 ? { ...s.planBySession, [sessionId]: restored } : s.planBySession,
+        planFloatingVisibleBySession: {
+          ...s.planFloatingVisibleBySession,
+          [sessionId]: restored.length > 0,
+        },
+      };
     }),
   showToast: (msg) => {
     set({ toast: msg });
@@ -1853,12 +1933,26 @@ export const useCoveStore = create<CoveState>((set, get) => ({
             }
             case 'run:plan': {
               const { sessionId, items } = event.payload;
-              set((s) => ({
-                planBySession: {
-                  ...s.planBySession,
-                  [sessionId]: items,
-                },
-              }));
+              set((s) => {
+                const nextArchived =
+                  items.length > 0
+                    ? { ...s.archivedPlanBySession, [sessionId]: items }
+                    : s.archivedPlanBySession;
+                if (items.length > 0) {
+                  persistPlanHistory(nextArchived);
+                }
+                return {
+                  planBySession: {
+                    ...s.planBySession,
+                    [sessionId]: items,
+                  },
+                  archivedPlanBySession: nextArchived,
+                  planFloatingVisibleBySession: {
+                    ...s.planFloatingVisibleBySession,
+                    [sessionId]: items.length > 0,
+                  },
+                };
+              });
               break;
             }
             case 'message:created': {

@@ -18,6 +18,7 @@ import {
   HelpCircle,
   Laptop,
   Lightbulb,
+  ListChecks,
   Moon,
   MoreHorizontal,
   MousePointerClick,
@@ -45,6 +46,7 @@ import {
 import type {
   ChatAttachment,
   ChatMessage,
+  PlanItem,
   PublishedAgent,
   QuestionPromptCard,
   Role,
@@ -138,6 +140,8 @@ export const ChatWorkspace: React.FC = () => {
     messagesBySession,
     streamingBySession,
     planBySession,
+    archivedPlanBySession,
+    planFloatingVisibleBySession,
     sendingSessionIds,
     queuedChatsBySession,
     enqueueChat,
@@ -157,6 +161,8 @@ export const ChatWorkspace: React.FC = () => {
     openTabIdsByProject,
     closeSessionTab,
     clearSessionPlan,
+    dismissSessionPlanCard,
+    reopenSessionPlanCard,
     activeDecisionModal,
     setActiveDecisionModal,
     selectSession,
@@ -315,6 +321,26 @@ export const ChatWorkspace: React.FC = () => {
     : activeSessionId
       ? planBySession[activeSessionId] || []
       : [];
+  const archivedPlanItems = useMemo(() => {
+    if (draftTask || !activeSessionId) return [];
+    const fromStore =
+      activePlanItems.length > 0
+        ? activePlanItems
+        : archivedPlanBySession[activeSessionId] || [];
+    if (fromStore.length > 0) return fromStore;
+    const list = messagesBySession[activeSessionId] || [];
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const metaPlan = list[i].metadata?.planItems;
+      if (Array.isArray(metaPlan) && metaPlan.length > 0) {
+        return metaPlan as PlanItem[];
+      }
+    }
+    return [];
+  }, [draftTask, activeSessionId, activePlanItems, archivedPlanBySession, messagesBySession]);
+  const isPlanCardVisible =
+    !draftTask && activeSessionId
+      ? activePlanItems.length > 0 && planFloatingVisibleBySession[activeSessionId] !== false
+      : false;
   const isSending = draftTask
     ? Boolean(sendingSessionIds.__draft__)
     : activeSessionId
@@ -322,6 +348,18 @@ export const ChatWorkspace: React.FC = () => {
         session?.status === 'running' ||
         Boolean(streaming)
       : false;
+
+  const isAllPlanDone =
+    activePlanItems.length > 0 && activePlanItems.every((i) => i.status === 'completed');
+
+  // Auto-clean and dismiss the floating checklist 1.8s after all items finish & turn completes
+  useEffect(() => {
+    if (!activeSessionId || !isPlanCardVisible || !isAllPlanDone || isSending) return;
+    const timer = setTimeout(() => {
+      dismissSessionPlanCard(activeSessionId);
+    }, 1800);
+    return () => clearTimeout(timer);
+  }, [activeSessionId, isPlanCardVisible, isAllPlanDone, isSending, dismissSessionPlanCard]);
 
   const currentPickedElements = useMemo(() => {
     const key = draftTask ? '__draft__' : activeSessionId;
@@ -1637,11 +1675,12 @@ export const ChatWorkspace: React.FC = () => {
       ref={composerRef}
       className={`relative mx-auto w-full max-w-3xl ${isCenteredHero ? 'cw-composer-halo' : ''}`}
     >
-      {/* Live Multi-Step Task Checklist Card */}
-      {activePlanItems.length > 0 && (() => {
+      {/* Live Multi-Step Task Checklist Card (auto-dismisses when all items complete) */}
+      {isPlanCardVisible && activePlanItems.length > 0 && (() => {
         const doneCount = activePlanItems.filter((i) => i.status === 'completed').length;
+        const allFinished = doneCount === activePlanItems.length;
         return (
-          <div className="cw-step-enter relative z-10 mb-2.5 rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-surface)]/85 px-4 py-3 backdrop-blur-xl">
+          <div className="cw-step-enter relative z-10 mb-2.5 rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-surface)]/85 px-4 py-3 backdrop-blur-xl transition-all duration-300">
             <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
@@ -1653,16 +1692,25 @@ export const ChatWorkspace: React.FC = () => {
                     !planCardCollapsed ? 'rotate-90' : ''
                   }`}
                 />
-                <span>任务清单</span>
-                <span className="font-mono text-[11px] text-[var(--cw-text-faint)]">
+                <span>{allFinished ? '任务清单已完成' : '任务清单'}</span>
+                <span
+                  className={`font-mono text-[11px] ${
+                    allFinished ? 'text-emerald-500' : 'text-[var(--cw-text-faint)]'
+                  }`}
+                >
                   {doneCount}/{activePlanItems.length}
                 </span>
+                {allFinished && !isSending && (
+                  <span className="text-[10.5px] font-normal text-[var(--cw-text-faint)]">
+                    · 即将自动收起
+                  </span>
+                )}
               </button>
               {activeSessionId && (
                 <button
                   type="button"
                   onClick={() => clearSessionPlan(activeSessionId)}
-                  title="隐藏任务清单"
+                  title="收起任务清单（可在下方工具栏或消息步骤中随时回看）"
                   className="rounded-full p-0.5 text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -2167,11 +2215,32 @@ export const ChatWorkspace: React.FC = () => {
             )}
           </div>
 
-          {streaming && (
-            <span className="tabular-nums text-[11px] text-[var(--cw-text-faint)]">
-              {streaming.tokensPerSec} tok/s
-            </span>
-          )}
+          <div className="flex items-center gap-2">
+            {!draftTask && activeSessionId && !isPlanCardVisible && archivedPlanItems.length > 0 && (() => {
+              const archivedDoneCount = archivedPlanItems.filter(
+                (i) => i.status === 'completed'
+              ).length;
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlanCardCollapsed(false);
+                    reopenSessionPlanCard(activeSessionId);
+                  }}
+                  title="重新展开最近一轮任务清单"
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--cw-card-soft)] px-2.5 py-0.5 text-[11px] text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+                >
+                  <ListChecks className="h-3 w-3 text-emerald-500" />
+                  <span>步骤 {archivedDoneCount}/{archivedPlanItems.length}</span>
+                </button>
+              );
+            })()}
+            {streaming && (
+              <span className="tabular-nums text-[11px] text-[var(--cw-text-faint)]">
+                {streaming.tokensPerSec} tok/s
+              </span>
+            )}
+          </div>
         </div>
       )}
 
@@ -3310,6 +3379,11 @@ export const ChatWorkspace: React.FC = () => {
                     ? session.displayAgentName
                     : msgVisual.fallbackName);
                 const trace = msg.collapsedTrace;
+                const msgPlanItems = Array.isArray(msg.metadata?.planItems)
+                  ? (msg.metadata.planItems as PlanItem[])
+                  : [];
+                const hasTraceOrPlan =
+                  Boolean(trace && trace.steps.length > 0) || msgPlanItems.length > 0;
                 const isTraceOpen = Boolean(expandedTraces[msg.id]);
                 const degradedNotice = msg.metadata?.degradedNotice as string | undefined;
                 const isLatestRoleTurn = msg.id === latestRoleMessageId;
@@ -3326,7 +3400,7 @@ export const ChatWorkspace: React.FC = () => {
                         <span>{displayName}</span>
                       </span>
 
-                      {trace && trace.steps.length > 0 && (
+                      {hasTraceOrPlan && (
                         <button
                           type="button"
                           onClick={() =>
@@ -3336,8 +3410,12 @@ export const ChatWorkspace: React.FC = () => {
                         >
                           <Sparkles className="h-3 w-3 text-sky-400/75 transition-transform duration-200 group-hover:scale-110" />
                           <span>
-                            已思考 {Math.max(1, Math.round(trace.durationMs / 1000))}s ·{' '}
-                            {trace.steps.length} 步
+                            {trace && trace.steps.length > 0
+                              ? `已思考 ${Math.max(1, Math.round(trace.durationMs / 1000))}s · ${trace.steps.length} 步`
+                              : '任务清单'}
+                            {msgPlanItems.length > 0
+                              ? ` · 清单 ${msgPlanItems.filter((p) => p.status === 'completed').length}/${msgPlanItems.length}`
+                              : ''}
                           </span>
                           <ChevronRight
                             className={`h-3 w-3 transition-transform duration-200 ${
@@ -3356,9 +3434,37 @@ export const ChatWorkspace: React.FC = () => {
                       )}
                     </div>
 
-                    {trace && trace.steps.length > 0 && (
+                    {hasTraceOrPlan && (
                       <div className="cw-accordion" data-open={isTraceOpen ? 'true' : 'false'}>
                         <div>
+                          {msgPlanItems.length > 0 && (
+                            <div className="mt-1 mb-2 ml-2.5 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] px-3 py-2 text-[11.5px]">
+                              <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-[var(--cw-text-muted)]">
+                                <ListChecks className="h-3.5 w-3.5 text-emerald-500" />
+                                <span>
+                                  本轮任务清单（
+                                  {msgPlanItems.filter((p) => p.status === 'completed').length}/
+                                  {msgPlanItems.length}）
+                                </span>
+                              </div>
+                              <div className="space-y-1">
+                                {msgPlanItems.map((pItem) => (
+                                  <div
+                                    key={pItem.id}
+                                    className="flex items-center gap-2 text-[var(--cw-text-muted)]"
+                                  >
+                                    {pItem.status === 'completed' ? (
+                                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500/85" />
+                                    ) : (
+                                      <Circle className="h-3.5 w-3.5 shrink-0 text-[var(--cw-text-faint)]" />
+                                    )}
+                                    <span>{pItem.label}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                          {trace && trace.steps.length > 0 && (
                           <div className="relative mt-1 mb-1 ml-2.5 pl-4">
                             <div className="absolute top-1.5 bottom-1.5 left-0 w-[1.5px] rounded-full bg-[var(--cw-border-strong)]" />
                             <div className="space-y-2.5 py-1 text-[11.5px] text-[var(--cw-text-muted)]">
@@ -3410,6 +3516,7 @@ export const ChatWorkspace: React.FC = () => {
                               ))}
                             </div>
                           </div>
+                          )}
                         </div>
                       </div>
                     )}

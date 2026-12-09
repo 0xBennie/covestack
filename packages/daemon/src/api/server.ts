@@ -1354,6 +1354,7 @@ export function createDaemonRuntime(options: {
     const sessRow = db
       .prepare('SELECT goal_id FROM sessions WHERE id = ?')
       .get(req.params.id) as { goal_id: string | null } | undefined;
+    pmo.setSessionPlanSnapshot(req.params.id, items);
     broadcast({
       type: 'run:plan',
       payload: {
