@@ -4,6 +4,19 @@
 
 ---
 
+## 当前入口与维护边界
+
+| 使用场景 | 入口与责任 | 状态归属 |
+| --- | --- | --- |
+| 多人围绕同一项目开房、认领任务、派单、交回补丁 | 主路径为侧栏联机入口及 daemon 的 `/api/coop/*`。房间逻辑在 `packages/daemon/src/coop/room-manager.ts`，`packages/relay` 负责传输和暂存 | 房主保存项目状态，补丁在房主的独立工作树审阅 |
+| 通过邀请链接把单个远端引擎接入本机 | `peer-bridge.ts` 保留 `/api/peer/*` 与 `/api/engines/connect-invite`。已有邀请、额度和引擎配置继续由这条链路处理 | 引擎提供方管理授权与额度 |
+| 已有项目成员、节点、已发布 Agent 和会话交接 | `collaboration.ts` 提供成员、节点、任务与会话接口。已有客户端继续使用原路由 | 本机 daemon 的项目、成员、节点及会话记录 |
+| 历史 Python 成员服务 | 原 `team/` 源码已经归档。当前发布与桌面启动均不包含此入口 | 已有独立安装的数据由原服务管理 |
+
+后续跨机项目协作功能进入 Co-op Room；单引擎邀请继续由 Peer Bridge 维护。归档 Python 源码不会迁移已有独立服务的成员、凭证或未完成任务；这些记录仍由原部署管理。
+
+桌面构建从仓库根运行 `npm run tauri:build`，唯一配置为 `src-tauri/tauri.conf.json`。打包前应核对 `src-tauri/Info.plist` 中的 `COVE_DATA_DIR`；当前桌面配置指定了本机绝对路径。
+
 ## 1. 核心原则与权限模型
 
 1. **共享项目任务，不共享隐私配置**
