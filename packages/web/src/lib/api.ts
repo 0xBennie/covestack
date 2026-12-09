@@ -338,6 +338,7 @@ export const api = {
         isGitRepo: boolean;
         currentBranch: string | null;
         ghCliAuthed: boolean;
+        detectedGithubRepo?: string | null;
       };
     }>(`/api/projects/${projectId}/delivery-profile`),
   updateDeliveryProfile: (projectId: string, profile: Partial<DeliveryProfile>) =>

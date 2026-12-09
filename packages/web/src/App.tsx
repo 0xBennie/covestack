@@ -177,7 +177,7 @@ export const App: React.FC = () => {
                     {
                       id: 'engines' as const,
                       label: '引擎与节点',
-                      desc: '本机 CLI 与远程 SSH',
+                      desc: 'API、订阅与好友共享',
                       icon: <Cpu className="h-3.5 w-3.5" />,
                     },
                     {
@@ -189,7 +189,7 @@ export const App: React.FC = () => {
                     {
                       id: 'delivery' as const,
                       label: '交付配置',
-                      desc: 'PR 与门禁参数',
+                      desc: '一键合并与自动迭代',
                       icon: <Rocket className="h-3.5 w-3.5" />,
                     },
                   ].map((tab) => (

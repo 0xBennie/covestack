@@ -465,6 +465,24 @@ export function createDaemonRuntime(options: {
     const project = mapProjectRow(row);
     const repoOk = await isGitRepo(project.repoPath);
     const branch = repoOk ? await getCurrentBranch(project.repoPath) : null;
+    let detectedGithubRepo: string | null = null;
+    if (repoOk) {
+      try {
+        const { stdout: remoteOut } = await execFileAsync(
+          'git',
+          ['remote', 'get-url', 'origin'],
+          { cwd: project.repoPath, env: buildEnrichedEnv(), timeout: 2500 }
+        );
+        const m = remoteOut
+          .trim()
+          .match(/github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?$/i);
+        if (m?.[1]) {
+          detectedGithubRepo = m[1];
+        }
+      } catch {
+        detectedGithubRepo = null;
+      }
+    }
     let ghAuthed = false;
     try {
       await execFileAsync('gh', ['auth', 'status'], { env: buildEnrichedEnv(), timeout: 3000 });
@@ -479,6 +497,7 @@ export function createDaemonRuntime(options: {
         isGitRepo: repoOk,
         currentBranch: branch,
         ghCliAuthed: ghAuthed,
+        detectedGithubRepo,
       },
     });
   });
