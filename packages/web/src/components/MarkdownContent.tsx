@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import React, { useCallback, useMemo, useState } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy, ExternalLink, FolderOpen, ImageOff, Maximize2, X } from 'lucide-react';
 import { api } from '../lib/api';
@@ -15,9 +15,17 @@ interface ParsedLocalRef {
   fileName: string;
 }
 
+interface PreviewMediaItem {
+  url: string;
+  title: string;
+  localPath?: string;
+  isVideo?: boolean;
+}
+
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|avif|bmp|ico)$/i;
 const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|m4v)$/i;
 const AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|aac|ogg|flac)$/i;
+const REMARK_PLUGINS = [remarkGfm];
 
 function parseLocalAssetRef(rawUrl?: string): ParsedLocalRef | null {
   if (!rawUrl) return null;
@@ -70,8 +78,8 @@ function parseLocalAssetRef(rawUrl?: string): ParsedLocalRef | null {
   return { filePath, anchor, fileName };
 }
 
-function buildLocalAssetGatewayUrl(filePath: string): string {
-  return `/api/local-file?path=${encodeURIComponent(filePath)}`;
+function buildLocalAssetGatewayUrl(filePath: string, thumb = false): string {
+  return `/api/local-file?path=${encodeURIComponent(filePath)}${thumb ? '&thumb=1' : ''}`;
 }
 
 function safeMarkdownUrlTransform(url: string): string {
@@ -81,10 +89,10 @@ function safeMarkdownUrlTransform(url: string): string {
   return trimmed;
 }
 
-const CodeBlock: React.FC<{
+const CodeBlock = React.memo<{
   language?: string;
   code: string;
-}> = ({ language, code }) => {
+}>(({ language, code }) => {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -104,7 +112,7 @@ const CodeBlock: React.FC<{
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+          className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-[var(--cw-text-muted)] transition-colors hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
         >
           {copied ? (
             <>
@@ -124,25 +132,30 @@ const CodeBlock: React.FC<{
       </pre>
     </div>
   );
-};
+});
+CodeBlock.displayName = 'CodeBlock';
 
-const MarkdownImageCard: React.FC<{
+const MarkdownImageCard = React.memo<{
   src?: string;
   alt?: string;
-  onPreview: (item: { url: string; title: string; localPath?: string; isVideo?: boolean }) => void;
-}> = ({ src, alt, onPreview }) => {
+  onPreview: (item: PreviewMediaItem) => void;
+}>(({ src, alt, onPreview }) => {
   const [failed, setFailed] = useState(false);
-  const localRef = parseLocalAssetRef(src);
-  const resolvedUrl = localRef ? buildLocalAssetGatewayUrl(localRef.filePath) : src || '';
-  const checkTarget = localRef ? localRef.filePath : resolvedUrl;
+  const localRef = useMemo(() => parseLocalAssetRef(src), [src]);
+  const checkTarget = localRef ? localRef.filePath : src || '';
+  const isRasterThumbCandidate = Boolean(localRef && /\.(?:png|jpe?g)$/i.test(localRef.filePath));
+  const inlineUrl = localRef
+    ? buildLocalAssetGatewayUrl(localRef.filePath, isRasterThumbCandidate)
+    : src || '';
+  const fullResUrl = localRef ? buildLocalAssetGatewayUrl(localRef.filePath, false) : src || '';
 
-  if (!resolvedUrl) return null;
+  if (!inlineUrl) return null;
 
   if (VIDEO_EXT_RE.test(checkTarget)) {
     return (
       <span className="my-2.5 block overflow-hidden rounded-2xl border border-[var(--cw-border)] bg-black/5 dark:bg-white/5">
         <video
-          src={resolvedUrl}
+          src={fullResUrl}
           controls
           preload="metadata"
           className="max-h-[420px] w-full object-contain"
@@ -154,7 +167,7 @@ const MarkdownImageCard: React.FC<{
   if (AUDIO_EXT_RE.test(checkTarget)) {
     return (
       <span className="my-2 block">
-        <audio src={resolvedUrl} controls preload="metadata" className="w-full max-w-md" />
+        <audio src={fullResUrl} controls preload="metadata" className="w-full max-w-md" />
       </span>
     );
   }
@@ -174,168 +187,173 @@ const MarkdownImageCard: React.FC<{
   }
 
   return (
-    <span className="group relative my-2.5 inline-block max-w-full overflow-hidden rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] shadow-xs transition hover:border-[var(--cw-border-strong)]">
+    <span className="group relative my-2.5 inline-block max-w-full overflow-hidden rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] transition-colors hover:border-[var(--cw-border-strong)]">
       <img
-        src={resolvedUrl}
+        src={inlineUrl}
         alt={alt || localRef?.fileName || '预览图片'}
-        loading="lazy"
+        decoding="async"
         onError={() => setFailed(true)}
         onClick={() =>
           onPreview({
-            url: resolvedUrl,
+            url: fullResUrl,
             title: alt || localRef?.fileName || '图片预览',
             localPath: localRef?.filePath,
           })
         }
         className="block max-h-[460px] w-auto max-w-full cursor-zoom-in object-contain"
       />
-      <span className="pointer-events-none absolute right-2.5 bottom-2.5 inline-flex items-center gap-1 rounded-full bg-black/60 px-2.5 py-1 text-[10.5px] font-medium text-white opacity-0 backdrop-blur-md transition group-hover:opacity-100">
+      <span className="pointer-events-none absolute right-2.5 bottom-2.5 inline-flex items-center gap-1 rounded-full bg-black/75 px-2.5 py-1 text-[10.5px] font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">
         <Maximize2 className="h-3 w-3" />
-        <span>点击放大查看</span>
+        <span>点击放大原图</span>
       </span>
     </span>
   );
-};
+});
+MarkdownImageCard.displayName = 'MarkdownImageCard';
 
-export const MarkdownContent: React.FC<MarkdownContentProps> = ({ content, className = '' }) => {
-  const [previewMedia, setPreviewMedia] = useState<{
-    url: string;
-    title: string;
-    localPath?: string;
-    isVideo?: boolean;
-  } | null>(null);
+const MarkdownContentInner: React.FC<MarkdownContentProps> = ({ content, className = '' }) => {
+  const [previewMedia, setPreviewMedia] = useState<PreviewMediaItem | null>(null);
+
+  const handleOpenPreview = useCallback((item: PreviewMediaItem) => {
+    setPreviewMedia(item);
+  }, []);
+
+  const markdownComponents = useMemo<Components>(
+    () => ({
+      h1: ({ children }) => (
+        <h1 className="mt-5 mb-2.5 text-[18px] font-semibold tracking-tight text-[var(--cw-text)] first:mt-0">
+          {children}
+        </h1>
+      ),
+      h2: ({ children }) => (
+        <h2 className="mt-4.5 mb-2 text-[15.5px] font-semibold tracking-tight text-[var(--cw-text)] first:mt-0">
+          {children}
+        </h2>
+      ),
+      h3: ({ children }) => (
+        <h3 className="mt-4 mb-1.5 text-[14px] font-semibold text-[var(--cw-text)] first:mt-0">
+          {children}
+        </h3>
+      ),
+      p: ({ children }) => (
+        <p className="my-2.5 leading-[1.72] text-[var(--cw-text)] first:mt-0 last:mb-0">
+          {children}
+        </p>
+      ),
+      ul: ({ children }) => (
+        <ul className="my-2.5 list-disc space-y-1.5 pl-5 marker:text-[var(--cw-text-faint)]">
+          {children}
+        </ul>
+      ),
+      ol: ({ children }) => (
+        <ol className="my-2.5 list-decimal space-y-1.5 pl-5 marker:text-[var(--cw-text-faint)]">
+          {children}
+        </ol>
+      ),
+      li: ({ children }) => <li className="leading-[1.68]">{children}</li>,
+      blockquote: ({ children }) => (
+        <blockquote className="my-3 rounded-r-xl border-l-[3px] border-sky-400/65 bg-[var(--cw-card-soft)] px-3.5 py-2.5 text-[13px] text-[var(--cw-text-muted)]">
+          {children}
+        </blockquote>
+      ),
+      hr: () => <hr className="my-4 border-t border-[var(--cw-border)]" />,
+      img: ({ src, alt }) => (
+        <MarkdownImageCard src={src} alt={alt} onPreview={handleOpenPreview} />
+      ),
+      a: ({ href, children }) => {
+        const localRef = parseLocalAssetRef(href);
+        if (localRef) {
+          const isImg = IMAGE_EXT_RE.test(localRef.filePath);
+          const isVid = VIDEO_EXT_RE.test(localRef.filePath);
+          return (
+            <button
+              type="button"
+              title={localRef.filePath + localRef.anchor}
+              onClick={() => {
+                if (isImg || isVid) {
+                  handleOpenPreview({
+                    url: buildLocalAssetGatewayUrl(localRef.filePath, false),
+                    title: localRef.fileName,
+                    localPath: localRef.filePath,
+                    isVideo: isVid,
+                  });
+                } else {
+                  void api.openLocalFile(localRef.filePath, true).catch(() => undefined);
+                }
+              }}
+              className="inline-flex cursor-pointer items-baseline gap-1 font-medium text-sky-500 underline decoration-sky-500/35 underline-offset-2 transition-colors hover:text-sky-400 hover:decoration-sky-400 dark:text-sky-400 dark:hover:text-sky-300"
+            >
+              <span>{children}</span>
+            </button>
+          );
+        }
+        return (
+          <a
+            href={href}
+            target="_blank"
+            rel="noreferrer"
+            className="font-medium text-sky-500 underline decoration-sky-500/35 underline-offset-2 transition-colors hover:text-sky-400 hover:decoration-sky-400 dark:text-sky-400 dark:hover:text-sky-300"
+          >
+            {children}
+          </a>
+        );
+      },
+      strong: ({ children }) => (
+        <strong className="font-semibold text-[var(--cw-text)]">{children}</strong>
+      ),
+      table: ({ children }) => (
+        <div className="my-3.5 overflow-x-auto rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-surface)]/65">
+          <table className="w-full border-collapse text-left text-[12.5px]">{children}</table>
+        </div>
+      ),
+      thead: ({ children }) => (
+        <thead className="border-b border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[11.5px] font-semibold text-[var(--cw-text-muted)]">
+          {children}
+        </thead>
+      ),
+      tbody: ({ children }) => (
+        <tbody className="divide-y divide-[var(--cw-border)]">{children}</tbody>
+      ),
+      tr: ({ children }) => (
+        <tr className="transition-colors hover:bg-[var(--cw-surface-hover)]/60">{children}</tr>
+      ),
+      th: ({ children }) => (
+        <th className="px-3.5 py-2.5 font-semibold whitespace-nowrap text-[var(--cw-text-muted)]">
+          {children}
+        </th>
+      ),
+      td: ({ children }) => (
+        <td className="px-3.5 py-2.5 align-top leading-relaxed text-[var(--cw-text)]">
+          {children}
+        </td>
+      ),
+      pre: ({ children }) => <>{children}</>,
+      code: ({ className: codeClassName, children, ...props }) => {
+        const match = /language-([\w-]+)/.exec(codeClassName || '');
+        const rawText = String(children ?? '').replace(/\n$/, '');
+        const isBlock = Boolean(match) || rawText.includes('\n');
+        if (isBlock) {
+          return <CodeBlock language={match?.[1]} code={rawText} />;
+        }
+        return (
+          <code
+            {...props}
+            className="rounded-md border border-[var(--cw-border)] bg-[var(--cw-card-soft)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--cw-inline-code)]"
+          >
+            {children}
+          </code>
+        );
+      },
+    }),
+    [handleOpenPreview]
+  );
 
   return (
     <div className={`cw-markdown text-[13.5px] leading-[1.72] text-[var(--cw-text)] ${className}`}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={REMARK_PLUGINS}
         urlTransform={safeMarkdownUrlTransform}
-        components={{
-          h1: ({ children }) => (
-            <h1 className="mt-5 mb-2.5 text-[18px] font-semibold tracking-tight text-[var(--cw-text)] first:mt-0">
-              {children}
-            </h1>
-          ),
-          h2: ({ children }) => (
-            <h2 className="mt-4.5 mb-2 text-[15.5px] font-semibold tracking-tight text-[var(--cw-text)] first:mt-0">
-              {children}
-            </h2>
-          ),
-          h3: ({ children }) => (
-            <h3 className="mt-4 mb-1.5 text-[14px] font-semibold text-[var(--cw-text)] first:mt-0">
-              {children}
-            </h3>
-          ),
-          p: ({ children }) => (
-            <p className="my-2.5 leading-[1.72] text-[var(--cw-text)] first:mt-0 last:mb-0">
-              {children}
-            </p>
-          ),
-          ul: ({ children }) => (
-            <ul className="my-2.5 list-disc space-y-1.5 pl-5 marker:text-[var(--cw-text-faint)]">
-              {children}
-            </ul>
-          ),
-          ol: ({ children }) => (
-            <ol className="my-2.5 list-decimal space-y-1.5 pl-5 marker:text-[var(--cw-text-faint)]">
-              {children}
-            </ol>
-          ),
-          li: ({ children }) => <li className="leading-[1.68]">{children}</li>,
-          blockquote: ({ children }) => (
-            <blockquote className="my-3 rounded-r-xl border-l-[3px] border-sky-400/65 bg-[var(--cw-card-soft)] px-3.5 py-2.5 text-[13px] text-[var(--cw-text-muted)]">
-              {children}
-            </blockquote>
-          ),
-          hr: () => <hr className="my-4 border-t border-[var(--cw-border)]" />,
-          img: ({ src, alt }) => (
-            <MarkdownImageCard src={src} alt={alt} onPreview={setPreviewMedia} />
-          ),
-          a: ({ href, children }) => {
-            const localRef = parseLocalAssetRef(href);
-            if (localRef) {
-              const isImg = IMAGE_EXT_RE.test(localRef.filePath);
-              const isVid = VIDEO_EXT_RE.test(localRef.filePath);
-              return (
-                <button
-                  type="button"
-                  title={localRef.filePath + localRef.anchor}
-                  onClick={() => {
-                    if (isImg || isVid) {
-                      setPreviewMedia({
-                        url: buildLocalAssetGatewayUrl(localRef.filePath),
-                        title: localRef.fileName,
-                        localPath: localRef.filePath,
-                        isVideo: isVid,
-                      });
-                    } else {
-                      void api.openLocalFile(localRef.filePath, true).catch(() => undefined);
-                    }
-                  }}
-                  className="inline-flex cursor-pointer items-baseline gap-1 font-medium text-sky-500 underline decoration-sky-500/35 underline-offset-2 transition hover:text-sky-400 hover:decoration-sky-400 dark:text-sky-400 dark:hover:text-sky-300"
-                >
-                  <span>{children}</span>
-                </button>
-              );
-            }
-            return (
-              <a
-                href={href}
-                target="_blank"
-                rel="noreferrer"
-                className="font-medium text-sky-500 underline decoration-sky-500/35 underline-offset-2 transition hover:text-sky-400 hover:decoration-sky-400 dark:text-sky-400 dark:hover:text-sky-300"
-              >
-                {children}
-              </a>
-            );
-          },
-          strong: ({ children }) => (
-            <strong className="font-semibold text-[var(--cw-text)]">{children}</strong>
-          ),
-          table: ({ children }) => (
-            <div className="my-3.5 overflow-x-auto rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-surface)]/65">
-              <table className="w-full border-collapse text-left text-[12.5px]">{children}</table>
-            </div>
-          ),
-          thead: ({ children }) => (
-            <thead className="border-b border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[11.5px] font-semibold text-[var(--cw-text-muted)]">
-              {children}
-            </thead>
-          ),
-          tbody: ({ children }) => (
-            <tbody className="divide-y divide-[var(--cw-border)]">{children}</tbody>
-          ),
-          tr: ({ children }) => (
-            <tr className="transition-colors hover:bg-[var(--cw-surface-hover)]/60">{children}</tr>
-          ),
-          th: ({ children }) => (
-            <th className="px-3.5 py-2.5 font-semibold whitespace-nowrap text-[var(--cw-text-muted)]">
-              {children}
-            </th>
-          ),
-          td: ({ children }) => (
-            <td className="px-3.5 py-2.5 align-top leading-relaxed text-[var(--cw-text)]">
-              {children}
-            </td>
-          ),
-          pre: ({ children }) => <>{children}</>,
-          code: ({ className: codeClassName, children, ...props }) => {
-            const match = /language-([\w-]+)/.exec(codeClassName || '');
-            const rawText = String(children ?? '').replace(/\n$/, '');
-            const isBlock = Boolean(match) || rawText.includes('\n');
-            if (isBlock) {
-              return <CodeBlock language={match?.[1]} code={rawText} />;
-            }
-            return (
-              <code
-                {...props}
-                className="rounded-md border border-[var(--cw-border)] bg-[var(--cw-card-soft)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--cw-inline-code)]"
-              >
-                {children}
-              </code>
-            );
-          },
-        }}
+        components={markdownComponents}
       >
         {content}
       </ReactMarkdown>
@@ -360,6 +378,7 @@ export const MarkdownContent: React.FC<MarkdownContentProps> = ({ content, class
               <img
                 src={previewMedia.url}
                 alt={previewMedia.title}
+                decoding="async"
                 className="max-h-[82vh] max-w-[90vw] rounded-2xl object-contain shadow-2xl"
               />
             )}
@@ -399,3 +418,9 @@ export const MarkdownContent: React.FC<MarkdownContentProps> = ({ content, class
     </div>
   );
 };
+
+export const MarkdownContent = React.memo(
+  MarkdownContentInner,
+  (prev, next) => prev.content === next.content && prev.className === next.className
+);
+MarkdownContent.displayName = 'MarkdownContent';

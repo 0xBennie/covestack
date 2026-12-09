@@ -8,7 +8,7 @@ import { PublishedRuns } from '../orchestrator/published-runs.js';
 import { publishedReadTools, readTools } from '../mcp/scope.js';
 import type { ActorIdentity } from '@coveworker/shared';
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -2368,13 +2368,66 @@ export function createDaemonRuntime(options: {
     return { realPath, stat };
   }
 
-  app.get('/api/local-file', (req, res) => {
+  const localThumbCacheDir = path.join(os.tmpdir(), 'coveworker-local-thumbs');
+  const pendingThumbJobs = new Map<string, Promise<string>>();
+
+  async function resolveInlinePreviewPath(realPath: string, stat: fs.Stats): Promise<string> {
+    if (
+      process.platform !== 'darwin' ||
+      stat.size < 360 * 1024 ||
+      !/\.(?:png|jpe?g)$/i.test(realPath)
+    ) {
+      return realPath;
+    }
+    const ext = path.extname(realPath).toLowerCase() === '.png' ? '.png' : '.jpg';
+    const digestKey = createHash('sha1')
+      .update(`${realPath}:${stat.size}:${Math.floor(stat.mtimeMs)}`)
+      .digest('hex')
+      .slice(0, 20);
+    fs.mkdirSync(localThumbCacheDir, { recursive: true });
+    const thumbPath = path.join(localThumbCacheDir, `${digestKey}${ext}`);
+    if (fs.existsSync(thumbPath)) return thumbPath;
+
+    const existingJob = pendingThumbJobs.get(thumbPath);
+    if (existingJob) return existingJob;
+
+    const job = (async () => {
+      const tmpOut = `${thumbPath}.${process.pid}.tmp${ext}`;
+      try {
+        await execFileAsync('/usr/bin/sips', ['-Z', '1440', realPath, '--out', tmpOut], {
+          timeout: 8000,
+        });
+        if (fs.existsSync(tmpOut)) {
+          fs.renameSync(tmpOut, thumbPath);
+          return thumbPath;
+        }
+      } catch {
+        try {
+          if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+        } catch {
+          // ignore temp cleanup failure
+        }
+      }
+      return realPath;
+    })().finally(() => {
+      pendingThumbJobs.delete(thumbPath);
+    });
+
+    pendingThumbJobs.set(thumbPath, job);
+    return job;
+  }
+
+  app.get('/api/local-file', async (req, res) => {
     const resolved = resolveSafeLocalAssetPath(req.query.path);
     if (!resolved || resolved.stat.isDirectory()) {
       return res.status(404).json({ error: 'Local asset not found or restricted' });
     }
-    res.setHeader('Cache-Control', 'private, max-age=60');
-    res.sendFile(resolved.realPath);
+    const useThumb = req.query.thumb === '1';
+    const sendTarget = useThumb
+      ? await resolveInlinePreviewPath(resolved.realPath, resolved.stat)
+      : resolved.realPath;
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.sendFile(sendTarget);
   });
 
   app.post('/api/local-file/open', async (req, res) => {
