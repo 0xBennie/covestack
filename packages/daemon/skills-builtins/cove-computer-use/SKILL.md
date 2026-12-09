@@ -9,6 +9,7 @@ description: 使用 CoveStack 内置的 macOS Computer Use MCP 工具（desktop_
 1. **网页与浏览器任务** → 优先使用 `tabbit_diagnose` / `tabbit_open` / `tabbit_run`（DOM 级精准且不抢占鼠标焦点）。
 2. **代码与文件任务** → 优先使用文件读写与终端命令。
 3. **原生桌面软件 GUI 操作**（如 Finder、微信、企业微信、Slack、Figma 桌面端等）→ 使用 `desktop_*` MCP 工具。
+4. **只读角色（`read_only`）约束**：若当前角色为只读权限，仅可调用 `desktop_status` 与 `desktop_screenshot` 查看屏幕现场，请勿尝试 `desktop_click` / `desktop_type` / `desktop_key` / `desktop_scroll` / `desktop_open_app`（写操作会被后端拦截）。
 
 ## 标准闭环步骤
 1. `desktop_status()`：检查辅助功能权限（`accessibilityTrusted`）、屏幕逻辑分辨率（`screenWidth` x `screenHeight`）与当前前台应用。

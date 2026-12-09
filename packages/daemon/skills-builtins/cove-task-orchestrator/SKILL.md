@@ -89,7 +89,7 @@ description: 全局任务编排与看板治理总纲：适用于研发交付、�
    - **灵感箱 `ideas`**：若存在待分拣灵感，结合第一性原理用 `idea_triage` 归类为 `scheduled / merged / conflict / archived`。
 3. **动态重排与熔断**：
    - 上游失败、需求变更或环境阻断时，及时调整 `goal_dependency` 与受影响下游的检查点状态；需要清理废单时走 `decision_create` 后再删。
-   - 同一卡点连续 2 轮无实质推进，立即停止空转并向父级或通过 `decision_create` 升级请人裁决。
+   - 同一卡点连续 2 轮无实质推进，立即停止空转并调用 `pmo_report(severity="blocker", summary=..., detail=...)` 同步给全局 PMO，或通过 `decision_create` 升级请人裁决。
 
 ---
 

@@ -481,3 +481,44 @@ export const FanoutTaskSchema = z.object({
     label: z.string().optional(),
   })).min(2).max(4),
 });
+
+export const SkillTierSchema = z.enum(['base', 'specialized']);
+
+export const UpdateSkillPolicySchema = z.object({
+  tier: SkillTierSchema,
+});
+
+export const ReportPmoIncidentSchema = z.object({
+  goalId: z.string().nullable().optional(),
+  sessionId: z.string().nullable().optional(),
+  runId: z.string().nullable().optional(),
+  roleId: z.string().nullable().optional(),
+  roleName: z.string().min(1).max(80).optional(),
+  severity: z.enum(['info', 'warning', 'blocker', 'error']).default('blocker'),
+  category: z
+    .enum([
+      'runtime_error',
+      'stalled',
+      'empty_reply',
+      'self_reported_blocker',
+      'mcp_escalation',
+    ])
+    .default('mcp_escalation'),
+  summary: z.string().min(1).max(400),
+  detail: z.string().max(4000).optional(),
+  wakePmo: z.boolean().default(true),
+});
+
+export const UpdatePmoIncidentSchema = z.object({
+  status: z.enum(['open', 'acknowledged', 'resolved']),
+});
+
+export const ApplyAppUpdateSchema = z.object({
+  autoStash: z.boolean().optional(),
+  wait: z.boolean().optional(),
+});
+
+export const UpdateAppUpdaterConfigSchema = z.object({
+  autoCheckEnabled: z.boolean().optional(),
+  checkIntervalMs: z.number().int().min(30_000).max(86_400_000).optional(),
+});

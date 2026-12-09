@@ -1,4 +1,5 @@
 import type {
+  AppUpdateState,
   Decision,
   DeliveryRun,
   EngineConfig,
@@ -133,5 +134,11 @@ export type ServerWsEvent =
       type: 'roles:updated';
       payload: {
         roles: Role[];
+      };
+    }
+  | {
+      type: 'system:update';
+      payload: {
+        update: AppUpdateState;
       };
     };

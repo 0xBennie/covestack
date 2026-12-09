@@ -30,6 +30,7 @@ import type { Goal, Session } from '@coveworker/shared';
 import { api } from '../lib/api';
 import { resolveRoleVisual } from '../lib/roleVisuals';
 import { useCoveStore, type NavTab } from '../store/useCoveStore';
+import { AutoUpdateControl } from './AutoUpdateControl';
 import { MascotAvatar } from './MascotAvatar';
 import { CoveStackLogo } from './ui/CoveStackLogo';
 
@@ -70,6 +71,7 @@ export const Sidebar: React.FC = () => {
     ideas,
     decisions,
     setActiveDecisionModal,
+    openIncidents,
     showToast,
   } = useCoveStore();
 
@@ -461,6 +463,7 @@ export const Sidebar: React.FC = () => {
       activeSession?.pmoRole !== 'task_genie' &&
       (genieSubs.length <= 1 || activeSession?.pmoRole === 'task_overview');
     const hasStale = (goal.staleStages?.length ?? 0) > 0;
+    const hasOpenIncident = openIncidents.some((inc) => inc.goalId === goal.id);
 
     const stageGenieId =
       goal.assignedRoleId || goal.stageAssignments?.develop || 'role-pmo';
@@ -539,10 +542,18 @@ export const Sidebar: React.FC = () => {
 
           <span className="min-w-0 flex-1 truncate">{goal.title}</span>
 
-          {(goal.runtimeHealth === 'stalled' || goal.status === 'needs_decision') && (
+          {(goal.runtimeHealth === 'stalled' ||
+            goal.status === 'needs_decision' ||
+            hasOpenIncident) && (
             <span
-              title="需要拍板或已停滞"
-              className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-amber-400"
+              title={
+                hasOpenIncident
+                  ? '该任务有专才异常/阻断待 PMO 关注'
+                  : '需要拍板或已停滞'
+              }
+              className={`h-1.5 w-1.5 shrink-0 animate-pulse rounded-full ${
+                hasOpenIncident ? 'bg-rose-400' : 'bg-amber-400'
+              }`}
             />
           )}
           {hasStale && (
@@ -1144,18 +1155,28 @@ export const Sidebar: React.FC = () => {
                             <MascotAvatar avatarKey="pmo" size={17} />
                             <span className="truncate">主工作台</span>
                           </span>
-                          <button
-                            type="button"
-                            title="新开工作台会话"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void rotatePrimaryPmo();
-                            }}
-                            className="hidden shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface)] hover:text-[var(--cw-text)] group-hover:inline-flex"
-                          >
-                            <RotateCw className="h-2.5 w-2.5" />
-                            <span>新建</span>
-                          </button>
+                          <span className="flex shrink-0 items-center gap-1">
+                            {openIncidents.length > 0 && (
+                              <span
+                                title={`有 ${openIncidents.length} 条专才异常/阻断待主工作台处理`}
+                                className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-500"
+                              >
+                                {openIncidents.length}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              title="新开工作台会话"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void rotatePrimaryPmo();
+                              }}
+                              className="hidden shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-[var(--cw-text-faint)] hover:bg-[var(--cw-surface)] hover:text-[var(--cw-text)] group-hover:inline-flex"
+                            >
+                              <RotateCw className="h-2.5 w-2.5" />
+                              <span>新建</span>
+                            </button>
+                          </span>
                         </div>
 
                         {/* Main Quests */}
@@ -1563,6 +1584,7 @@ export const Sidebar: React.FC = () => {
         </div>
       ) : (
         <>
+          <AutoUpdateControl />
           <div className="mx-2.5 mb-2.5 mt-1 flex items-center gap-1 border-t border-[var(--cw-border)] pt-2">
             <button
               type="button"

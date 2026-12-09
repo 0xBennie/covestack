@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { WorktreeDiff, WorktreeRecord } from '@coveworker/shared';
+import { buildEnrichedEnv } from '../config.js';
 import { mapWorktreeRow, type DbHandle } from '../db/database.js';
 
 const execFileAsync = promisify(execFile);
@@ -11,6 +12,7 @@ const execFileAsync = promisify(execFile);
 async function runGit(cwd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
   return execFileAsync('git', args, {
     cwd,
+    env: buildEnrichedEnv(),
     maxBuffer: 10 * 1024 * 1024,
   });
 }
@@ -41,6 +43,114 @@ export async function getCurrentBranch(repoPath: string): Promise<string> {
   } catch {
     return 'main';
   }
+}
+
+export async function getGitRemoteUrl(
+  repoPath: string,
+  preferredRemote = 'origin'
+): Promise<{ remoteName: string; remoteUrl: string } | null> {
+  if (!(await isGitRepo(repoPath))) return null;
+  try {
+    const { stdout } = await runGit(repoPath, ['remote', 'get-url', preferredRemote]);
+    const url = stdout.trim();
+    if (url) return { remoteName: preferredRemote, remoteUrl: url };
+  } catch {
+    // fallback to first available remote
+  }
+  try {
+    const { stdout } = await runGit(repoPath, ['remote']);
+    const first = stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .find(Boolean);
+    if (!first) return null;
+    const { stdout: urlOut } = await runGit(repoPath, ['remote', 'get-url', first]);
+    const url = urlOut.trim();
+    return url ? { remoteName: first, remoteUrl: url } : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function commitWorktreeChangesIfDirty(
+  worktreePath: string,
+  commitMessage: string
+): Promise<boolean> {
+  const { stdout: wtStatus } = await runGit(worktreePath, ['status', '--porcelain']);
+  if (!wtStatus.trim()) return false;
+  await runGit(worktreePath, ['add', '-A']);
+  await runGit(worktreePath, [
+    '-c',
+    'user.name=CoveWorker',
+    '-c',
+    'user.email=cove@local',
+    'commit',
+    '-m',
+    commitMessage,
+  ]);
+  return true;
+}
+
+const MAX_WORKSPACE_DIFF_CHARS = 48_000;
+
+function formatUntrackedFilesDiff(rootDir: string, untrackedFiles: string[]): string {
+  if (untrackedFiles.length === 0) return '';
+  let out = `\n# 未跟踪新文件:\n`;
+  for (const rel of untrackedFiles) {
+    out += `+++ b/${rel}\n`;
+    try {
+      const abs = path.join(rootDir, rel);
+      const stat = fs.statSync(abs);
+      if (stat.isFile() && stat.size <= 32_768) {
+        const buf = fs.readFileSync(abs);
+        // Skip binary files containing NUL bytes
+        if (!buf.includes(0)) {
+          const lines = buf.toString('utf8').split('\n');
+          for (const line of lines) {
+            out += `+${line}\n`;
+          }
+          continue;
+        }
+      }
+    } catch {
+      // Fallback to filename entry if unreadable
+    }
+    out += `+ ${rel}\n`;
+  }
+  return out;
+}
+
+export async function collectRepoWorkspaceDiff(repoPath: string): Promise<string> {
+  if (!(await isGitRepo(repoPath))) return '';
+  let diffOut = '';
+  try {
+    if (await hasHeadCommit(repoPath)) {
+      const res = await runGit(repoPath, ['diff', 'HEAD']);
+      diffOut = res.stdout;
+    } else {
+      const res = await runGit(repoPath, ['diff', '--cached']);
+      diffOut = res.stdout;
+    }
+  } catch {
+    diffOut = '';
+  }
+
+  let untrackedFiles: string[] = [];
+  try {
+    const { stdout: untrackedOut } = await runGit(repoPath, [
+      'ls-files',
+      '--others',
+      '--exclude-standard',
+    ]);
+    untrackedFiles = untrackedOut.split('\n').filter((f) => f.trim().length > 0);
+  } catch {
+    untrackedFiles = [];
+  }
+
+  const fullDiff = diffOut + formatUntrackedFilesDiff(repoPath, untrackedFiles);
+  return fullDiff.length > MAX_WORKSPACE_DIFF_CHARS
+    ? fullDiff.slice(0, MAX_WORKSPACE_DIFF_CHARS) + '\n\n... [Diff 已截断]'
+    : fullDiff;
 }
 
 export async function listGitWorktreePaths(repoPath: string): Promise<string[]> {
@@ -154,34 +264,8 @@ export async function getWorktreeDiff(worktree: WorktreeRecord): Promise<Worktre
   const untrackedFiles = untrackedOut.split('\n').filter((f) => f.trim().length > 0);
   filesChanged += untrackedFiles.length;
 
-  let fullDiff = diffOut;
-  if (untrackedFiles.length > 0) {
-    fullDiff += `\n# 未跟踪新文件:\n`;
-    for (const rel of untrackedFiles) {
-      fullDiff += `+++ b/${rel}\n`;
-      try {
-        const abs = path.join(worktree.path, rel);
-        const stat = fs.statSync(abs);
-        if (stat.isFile() && stat.size <= 32_768) {
-          const buf = fs.readFileSync(abs);
-          // Skip binary files containing NUL bytes
-          if (!buf.includes(0)) {
-            const lines = buf.toString('utf8').split('\n');
-            for (const line of lines) {
-              fullDiff += `+${line}\n`;
-            }
-            continue;
-          }
-        }
-      } catch {
-        // Fallback to filename entry if unreadable
-      }
-      fullDiff += `+ ${rel}\n`;
-    }
-  }
-
-  const MAX_DIFF_CHARS = 48_000;
-  const truncated = fullDiff.length > MAX_DIFF_CHARS;
+  const fullDiff = diffOut + formatUntrackedFilesDiff(worktree.path, untrackedFiles);
+  const truncated = fullDiff.length > MAX_WORKSPACE_DIFF_CHARS;
 
   return {
     worktreeId: worktree.id,
@@ -190,7 +274,7 @@ export async function getWorktreeDiff(worktree: WorktreeRecord): Promise<Worktre
     insertions,
     deletions,
     statusText: statusOut.trim() || '工作区干净（暂无未提交变更）',
-    diffText: truncated ? fullDiff.slice(0, MAX_DIFF_CHARS) + '\n\n... [Diff 已截断]' : fullDiff,
+    diffText: truncated ? fullDiff.slice(0, MAX_WORKSPACE_DIFF_CHARS) + '\n\n... [Diff 已截断]' : fullDiff,
     truncated,
   };
 }
@@ -307,19 +391,10 @@ export async function mergeWorktreeToLocal(
   }
 
   // Commit any dirty changes inside the isolated worktree first
-  const { stdout: wtStatus } = await runGit(wt.path, ['status', '--porcelain']);
-  if (wtStatus.trim().length > 0) {
-    await runGit(wt.path, ['add', '-A']);
-    await runGit(wt.path, [
-      '-c',
-      'user.name=CoveWorker',
-      '-c',
-      'user.email=cove@local',
-      'commit',
-      '-m',
-      opts.commitMessage || `chore(cove): checkpoint ${wt.branchName}`,
-    ]);
-  }
+  await commitWorktreeChangesIfDirty(
+    wt.path,
+    opts.commitMessage || `chore(cove): checkpoint ${wt.branchName}`
+  );
 
   const targetBranch = await getCurrentBranch(opts.repoPath);
   try {

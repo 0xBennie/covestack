@@ -3,7 +3,7 @@ import { ensurePeerTables, isAuthenticatedPeerRequest, mountPeerAndProfileRoutes
 import { mountCollaboration } from './collaboration.js';
 import { CollaborationStore } from '../db/collaboration.js';
 import { PublishedRuns } from '../orchestrator/published-runs.js';
-import { readTools } from '../mcp/scope.js';
+import { publishedReadTools, readTools } from '../mcp/scope.js';
 import type { ActorIdentity } from '@coveworker/shared';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -18,6 +18,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { isAllowedOrigin } from './local-access.js';
 import {
   AnswerQuestionCardSchema,
+  ApplyAppUpdateSchema,
   ChatRequestSchema,
   ClearGoalsSchema,
   CreateDecisionSchema,
@@ -35,19 +36,23 @@ import {
   LaunchTaskSchema,
   LeadDispatchSchema,
   ProbeApiEngineSchema,
+  ReportPmoIncidentSchema,
   ResolveDecisionSchema,
   SendSubagentSchema,
   SpawnSubagentSchema,
   SummonGenieSchema,
   TriggerDeliverySchema,
+  UpdateAppUpdaterConfigSchema,
   UpdateChannelSchema,
   UpdateEngineSchema,
   UpdateGoalSchema,
   UpdateIdeaSchema,
+  UpdatePmoIncidentSchema,
   UpdatePrinciplesSchema,
   UpdateProjectSchema,
   UpdateRoleSchema,
   UpdateSessionSchema,
+  UpdateSkillPolicySchema,
   UpdateTaskCapsuleSchema,
   UploadFileSchema,
   type ProjectBoardSnapshot,
@@ -65,6 +70,7 @@ import { RemoteChannelManager } from '../channels/manager.js';
 import { buildEnrichedEnv, type DaemonPaths } from '../config.js';
 import {
   createDatabase,
+  getSkillPolicyMap,
   mapDecisionRow,
   mapGoalRow,
   mapIdeaRow,
@@ -74,6 +80,7 @@ import {
   mapSessionRow,
   mapTaskRunRow,
   mapWorktreeRow,
+  upsertSkillPolicy,
   type DbHandle,
 } from '../db/database.js';
 import { seedDatabase } from '../db/seed.js';
@@ -90,6 +97,10 @@ import {
   runTabbitOpen,
 } from '../computer/tabbit.js';
 import { scanDestructiveDbChanges } from '../delivery/db-guard.js';
+import {
+  collectDeliveryDiagnostics,
+  normalizeGithubRepoSlug,
+} from '../delivery/diagnostics.js';
 import { DeliveryEngine } from '../delivery/engine.js';
 import { createCoveMcpServer } from '../mcp/tools.js';
 import { exportProjectBoardMarkdown } from '../orchestrator/board-export.js';
@@ -106,6 +117,7 @@ import { LoopScheduler } from '../orchestrator/loop-scheduler.js';
 import { buildCliInjectionPreview, PmoOrchestrator } from '../orchestrator/pmo.js';
 import { QuotaTracker } from '../orchestrator/quota.js';
 import { readDiscoveredSkillFile, scanSkills } from '../skills/scanner.js';
+import { AppAutoUpdater } from '../updater/auto-updater.js';
 import { LocalWorkerNode } from '../workers/local-worker.js';
 import { WorkerRegistry } from '../workers/registry.js';
 import {
@@ -133,6 +145,7 @@ export interface DaemonRuntime {
   loopScheduler: LoopScheduler;
   deliveryEngine: DeliveryEngine;
   remoteChannels: RemoteChannelManager;
+  autoUpdater: AppAutoUpdater;
   close: () => Promise<void>;
 }
 
@@ -192,6 +205,11 @@ export function createDaemonRuntime(options: {
   defaultRepoPath?: string;
   skipInitialHealthCheck?: boolean;
   seedDemoData?: boolean;
+  autoResumeDelayMs?: number;
+  disableAutoResume?: boolean;
+  appRepoDir?: string | null;
+  disableAutoUpdateCheck?: boolean;
+  autoUpdateSkipBuild?: boolean;
 }): DaemonRuntime {
   const db = createDatabase(options.paths.dbPath);
   seedDatabase(db, {
@@ -199,20 +217,8 @@ export function createDaemonRuntime(options: {
     seedDemoData: options.seedDemoData,
   });
 
-  // Clean up any orphaned running states left behind if a previous Daemon terminated mid-run
-  const startupNow = Date.now();
-  db.prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE status IN ('running','stalled') AND exec_node_id IS NULL AND NOT EXISTS (SELECT 1 FROM task_runs r JOIN exec_nodes n ON n.id=r.worker_node_id WHERE r.session_id=sessions.id AND r.status IN ('running','stalled','queued'))`).run(
-    startupNow
-  );
-  db.prepare(
-    `UPDATE task_runs SET status = 'cancelled', finished_at = ?, error = COALESCE(error, 'Daemon restarted') WHERE status IN ('running', 'queued', 'stalled') AND worker_node_id='local-main' AND NOT EXISTS (SELECT 1 FROM exec_nodes n WHERE n.id=task_runs.worker_node_id) AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=task_runs.session_id AND s.exec_node_id IS NOT NULL)`
-  ).run(startupNow);
-  db.prepare(
-    `UPDATE goals SET active_run_id = NULL, runtime_health = 'idle', updated_at = ? WHERE (active_run_id IS NOT NULL OR runtime_health != 'idle') AND NOT EXISTS (SELECT 1 FROM task_runs r JOIN exec_nodes n ON r.worker_node_id=n.id WHERE r.goal_id=goals.id AND r.status IN ('running','queued','stalled'))`
-  ).run(startupNow);
-
-  const access=new Access(db,options.paths.dataDir);
-  const store=new CollaborationStore(db);
+  const access = new Access(db, options.paths.dataDir);
+  const store = new CollaborationStore(db);
   ensurePeerTables(db);
   const app = express();
   app.use((req, res, next) => {
@@ -277,6 +283,11 @@ export function createDaemonRuntime(options: {
     const addr = server.address();
     return addr && typeof addr === 'object' ? addr.port : options.paths.port;
   });
+  heartbeatWatchdog.setOnRunStalled((run) => {
+    pmo.handleRunStalled(run);
+  });
+  // Persist interrupted running/stalled tasks as 'pending' recovery before clearing orphaned locks
+  pmo.markInterruptedRunsForRecovery(Date.now());
   const remoteChannels = new RemoteChannelManager(db, pmo, options.paths.port, broadcast);
   const loopScheduler = new LoopScheduler(db, pmo, broadcast);
   const deliveryEngine = new DeliveryEngine(
@@ -288,6 +299,13 @@ export function createDaemonRuntime(options: {
       void remoteChannels.notifyDecision(decision);
     }
   );
+  const autoUpdater = new AppAutoUpdater({
+    dataDir: options.paths.dataDir,
+    repoDir: options.appRepoDir,
+    broadcast,
+    skipAutoStart: options.disableAutoUpdateCheck,
+    skipBuild: options.autoUpdateSkipBuild,
+  });
 
   const publishedRuns=new PublishedRuns(store,workerRegistry,pmo.runTokens,broadcast,()=>{
     const address=server.address(); return address && typeof address==='object'?address.port:options.paths.port;
@@ -349,6 +367,47 @@ export function createDaemonRuntime(options: {
         error: err instanceof Error ? err.message : '打开系统文件夹选择器失败',
       });
     }
+  });
+
+  // App Auto-Update (GitHub)
+  app.get('/api/system/update', (_req, res) => {
+    res.json(autoUpdater.getState());
+  });
+
+  app.post('/api/system/update/check', async (_req, res) => {
+    const state = await autoUpdater.checkForUpdates();
+    res.json(state);
+  });
+
+  app.post('/api/system/update/apply', async (req, res) => {
+    const parsed = ApplyAppUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return sendZodError(res, parsed.error);
+    const current = autoUpdater.getState();
+    if (current.phase === 'updating' || current.phase === 'restarting') {
+      return res.status(409).json({ error: '更新正在进行中，请稍候' });
+    }
+    if (parsed.data.wait) {
+      try {
+        const result = await autoUpdater.applyUpdate({ autoStash: parsed.data.autoStash });
+        return res.json(result);
+      } catch (err) {
+        const statusCode =
+          err && typeof err === 'object' && 'statusCode' in err
+            ? Number((err as { statusCode?: number }).statusCode) || 500
+            : 500;
+        return res.status(statusCode).json({
+          error: err instanceof Error ? err.message : '应用更新失败',
+        });
+      }
+    }
+    void autoUpdater.applyUpdate({ autoStash: parsed.data.autoStash }).catch(() => {});
+    return res.status(202).json(autoUpdater.getState());
+  });
+
+  app.patch('/api/system/update/config', (req, res) => {
+    const parsed = UpdateAppUpdaterConfigSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return sendZodError(res, parsed.error);
+    res.json(autoUpdater.updateConfig(parsed.data));
   });
 
   // Projects
@@ -463,42 +522,10 @@ export function createDaemonRuntime(options: {
       .get(req.params.id) as Record<string, unknown> | undefined;
     if (!row) return res.status(404).json({ error: 'Project not found' });
     const project = mapProjectRow(row);
-    const repoOk = await isGitRepo(project.repoPath);
-    const branch = repoOk ? await getCurrentBranch(project.repoPath) : null;
-    let detectedGithubRepo: string | null = null;
-    if (repoOk) {
-      try {
-        const { stdout: remoteOut } = await execFileAsync(
-          'git',
-          ['remote', 'get-url', 'origin'],
-          { cwd: project.repoPath, env: buildEnrichedEnv(), timeout: 2500 }
-        );
-        const m = remoteOut
-          .trim()
-          .match(/github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?$/i);
-        if (m?.[1]) {
-          detectedGithubRepo = m[1];
-        }
-      } catch {
-        detectedGithubRepo = null;
-      }
-    }
-    let ghAuthed = false;
-    try {
-      await execFileAsync('gh', ['auth', 'status'], { env: buildEnrichedEnv(), timeout: 3000 });
-      ghAuthed = true;
-    } catch {
-      ghAuthed = false;
-    }
+    const diagnostics = await collectDeliveryDiagnostics(project);
     res.json({
       profile: project.deliveryProfile,
-      diagnostics: {
-        repoExists: fs.existsSync(project.repoPath),
-        isGitRepo: repoOk,
-        currentBranch: branch,
-        ghCliAuthed: ghAuthed,
-        detectedGithubRepo,
-      },
+      diagnostics,
     });
   });
 
@@ -510,7 +537,21 @@ export function createDaemonRuntime(options: {
       .get(req.params.id) as Record<string, unknown> | undefined;
     if (!row) return res.status(404).json({ error: 'Project not found' });
     const existing = mapProjectRow(row);
-    const merged = { ...existing.deliveryProfile, ...parsed.data };
+    const sanitized = { ...parsed.data };
+    if (sanitized.githubRepo !== undefined) {
+      const trimmed = sanitized.githubRepo.trim();
+      sanitized.githubRepo = trimmed ? normalizeGithubRepoSlug(trimmed) || trimmed : '';
+    }
+    if (sanitized.deployCommand !== undefined) {
+      sanitized.deployCommand = sanitized.deployCommand.trim();
+    }
+    if (sanitized.previewUrl !== undefined) {
+      sanitized.previewUrl = sanitized.previewUrl.trim();
+    }
+    if (sanitized.healthcheckUrl !== undefined) {
+      sanitized.healthcheckUrl = sanitized.healthcheckUrl.trim();
+    }
+    const merged = { ...existing.deliveryProfile, ...sanitized };
     db.prepare('UPDATE projects SET delivery_profile = ?, updated_at = ? WHERE id = ?').run(
       JSON.stringify(merged),
       Date.now(),
@@ -519,6 +560,7 @@ export function createDaemonRuntime(options: {
     const updated = db
       .prepare('SELECT * FROM projects WHERE id = ?')
       .get(req.params.id) as Record<string, unknown>;
+    broadcast({ type: 'board:updated', payload: { projectId: req.params.id } });
     res.json(mapProjectRow(updated));
   });
 
@@ -567,6 +609,7 @@ export function createDaemonRuntime(options: {
           )
           .all(req.params.id) as Record<string, unknown>[]
       ).map(mapTaskRunRow),
+      openIncidents: pmo.listOpenIncidents(req.params.id),
     };
     res.json(snapshot);
   });
@@ -697,7 +740,9 @@ export function createDaemonRuntime(options: {
     const engine = getEngineById(db, role.primaryEngineId) || listEngines(db)[0];
     if (!engine) return res.status(404).json({ error: 'Engine not found' });
 
-    const scan = scanSkills(project.repoPath);
+    const scan = scanSkills(project.repoPath, {
+      policyMap: getSkillPolicyMap(db),
+    });
     res.json(
       buildCliInjectionPreview({
         role,
@@ -1257,6 +1302,7 @@ export function createDaemonRuntime(options: {
   });
 
   app.post('/api/sessions/:id/cancel', (req, res) => {
+    pmo.clearPendingRecoveryForSession(req.params.id);
     const runs = db
       .prepare(`SELECT id FROM task_runs WHERE session_id = ? AND status IN ('running', 'stalled')`)
       .all(req.params.id) as { id: string }[];
@@ -1265,6 +1311,46 @@ export function createDaemonRuntime(options: {
       if (workerRegistry.cancelRunAnywhere(r.id)) cancelled += 1;
     }
     res.json({ ok: true, cancelled });
+  });
+
+  app.post('/api/sessions/:id/resume', async (req, res) => {
+    const sessRow = db
+      .prepare('SELECT id, pmo_role FROM sessions WHERE id = ?')
+      .get(req.params.id) as { id: string; pmo_role?: string } | undefined;
+    if (!sessRow) return res.status(404).json({ error: 'Session not found' });
+    if (sessRow.pmo_role === 'archived_readonly') {
+      return res.status(400).json({ error: '该 PMO 班次已换班归档为只读，无法续跑' });
+    }
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim()
+        : '用户手动触发续跑中断任务';
+    const isAsync = req.body?.async === true || req.query.async === '1';
+    if (isAsync) {
+      void pmo.resumeSessionTurn(req.params.id, { reason }).catch((err) => {
+        console.error('[CoveWorker Daemon] manual resume failed:', err);
+      });
+      return res.status(202).json({ accepted: true, sessionId: req.params.id });
+    }
+    try {
+      const result = await pmo.resumeSessionTurn(req.params.id, { reason });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Resume failed' });
+    }
+  });
+
+  app.get('/api/recovery/pending', (_req, res) => {
+    res.json(pmo.listPendingRecoveryRuns());
+  });
+
+  app.post('/api/recovery/run', async (_req, res) => {
+    try {
+      const result = await pmo.recoverInterruptedRuns();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Recovery run failed' });
+    }
   });
 
   app.patch('/api/sessions/:id', (req, res) => {
@@ -1349,7 +1435,78 @@ export function createDaemonRuntime(options: {
         : db.prepare('SELECT * FROM projects ORDER BY created_at ASC LIMIT 1').get()
     ) as Record<string, unknown> | undefined;
     const repoPath = projectRow ? mapProjectRow(projectRow).repoPath : process.cwd();
-    res.json(scanSkills(repoPath));
+    const scan = scanSkills(repoPath, {
+      policyMap: getSkillPolicyMap(db),
+    });
+    res.json({
+      ...scan,
+      baseSkillNames: scan.skills.filter((s) => s.tier === 'base').map((s) => s.name),
+    });
+  });
+
+  app.patch('/api/skills/:name/policy', (req, res) => {
+    const parsed = UpdateSkillPolicySchema.safeParse(req.body);
+    if (!parsed.success) return sendZodError(res, parsed.error);
+    const skillName = String(req.params.name || '').trim();
+    if (!skillName) return res.status(400).json({ error: 'Skill name is required' });
+    const policy = upsertSkillPolicy(db, skillName, parsed.data.tier);
+    res.json({ ok: true, ...policy });
+  });
+
+  // PMO Incidents & Escalations
+  app.get('/api/projects/:id/incidents', (req, res) => {
+    res.json(pmo.listIncidents(req.params.id));
+  });
+
+  app.post('/api/projects/:id/incidents', (req, res) => {
+    const parsed = ReportPmoIncidentSchema.safeParse(req.body);
+    if (!parsed.success) return sendZodError(res, parsed.error);
+    const projectId = req.params.id;
+    const projRow = db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId);
+    if (!projRow) return res.status(404).json({ error: 'Project not found' });
+
+    const d = parsed.data;
+    let roleId = d.roleId ?? null;
+    let roleName = d.roleName?.trim() || '';
+    if ((!roleId || !roleName) && d.sessionId) {
+      const sessRow = db
+        .prepare('SELECT role_id, title FROM sessions WHERE id = ?')
+        .get(d.sessionId) as { role_id: string; title: string } | undefined;
+      if (sessRow) {
+        if (!roleId) roleId = sessRow.role_id;
+        if (!roleName) {
+          const matchedRole = pmo.listRoles().find((r) => r.id === sessRow.role_id);
+          roleName = matchedRole?.name || sessRow.title.split(' · ')[0]?.trim() || sessRow.role_id;
+        }
+      }
+    }
+    if (!roleName) {
+      const matchedRole = roleId ? pmo.listRoles().find((r) => r.id === roleId) : undefined;
+      roleName = matchedRole?.name || '专才 Genie';
+    }
+
+    const incident = pmo.reportIncidentToPmo({
+      projectId,
+      goalId: d.goalId ?? null,
+      sessionId: d.sessionId ?? null,
+      runId: d.runId ?? null,
+      roleId,
+      roleName,
+      severity: d.severity,
+      category: d.category,
+      summary: d.summary,
+      detail: d.detail ?? null,
+      wakePmo: d.wakePmo,
+    });
+    res.status(201).json(incident);
+  });
+
+  app.patch('/api/incidents/:id', (req, res) => {
+    const parsed = UpdatePmoIncidentSchema.safeParse(req.body);
+    if (!parsed.success) return sendZodError(res, parsed.error);
+    const updated = pmo.updateIncidentStatus(req.params.id, parsed.data.status);
+    if (!updated) return res.status(404).json({ error: 'Incident not found' });
+    res.json(updated);
   });
 
   app.get('/api/skills/content', (req, res) => {
@@ -2404,7 +2561,13 @@ export function createDaemonRuntime(options: {
     const scope=typeof raw==='string'?pmo.runTokens.active.get(raw):undefined;
     if(raw!==undefined ? !scope : (!loopback(req) || process.env.COVE_STRICT_MCP_AUTH==='1'))
       return res.status(401).json({error:unauthorized});
-    const allowedTools=scope && (scope.permission==='read_only'||scope.published) ? readTools:undefined;
+    const allowedTools = scope
+      ? scope.published
+        ? publishedReadTools
+        : scope.permission === 'read_only'
+          ? readTools
+          : undefined
+      : undefined;
     if(scope) {
       const forbidden=()=>res.status(403).json({jsonrpc:'2.0',id:req.body?.id??null,error:{code:-32003,message:'Outside run scope'}});
       if(Array.isArray(req.body)) return forbidden();
@@ -2484,8 +2647,18 @@ export function createDaemonRuntime(options: {
   heartbeatWatchdog.start();
   remoteChannels.start();
   loopScheduler.start();
-  if (!options.skipInitialHealthCheck) {
-    void checkAllEngines(db, broadcast);
+  autoUpdater.start();
+  const initialHealthCheckPromise = options.skipInitialHealthCheck
+    ? Promise.resolve()
+    : checkAllEngines(db, broadcast).catch(() => undefined);
+
+  if (!options.disableAutoResume && process.env.COVE_AUTO_RESUME !== '0') {
+    server.once('listening', () => {
+      pmo.scheduleStartupRecovery({
+        delayMs: options.autoResumeDelayMs ?? 1200,
+        waitFor: initialHealthCheckPromise,
+      });
+    });
   }
 
   return {
@@ -2502,14 +2675,23 @@ export function createDaemonRuntime(options: {
     loopScheduler,
     deliveryEngine,
     remoteChannels,
+    autoUpdater,
     close: async () => {
+      pmo.dispose();
+      pmo.markGracefulShutdownInterruptedRuns();
       heartbeatWatchdog.stop();
       remoteChannels.stop();
       loopScheduler.stop();
+      autoUpdater.stop();
       await publishedRuns.close();
-      for(const client of wss.clients) client.terminate();
+      for (const client of wss.clients) {
+        client.terminate();
+      }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
       db.close();
     },
   };

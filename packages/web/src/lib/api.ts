@@ -1,9 +1,11 @@
 import type {
   ActorIdentity,
+  AppUpdateState,
   ChatAttachment,
   ChatMessage,
   CliInjectionPreview,
   Decision,
+  DeliveryDiagnostics,
   DeliveryProfile,
   DeliveryRun,
   DiffLineAnnotation,
@@ -16,6 +18,8 @@ import type {
   Idea,
   LoopJob,
   NodeProbeResult,
+  PmoIncident,
+  PmoIncidentStatus,
   Project,
   ProjectBoardSnapshot,
   ProjectRuleFile,
@@ -27,6 +31,7 @@ import type {
   Role,
   Session,
   SkillDescriptor,
+  SkillTier,
   TaskRun,
   WorkerNodeInfo,
   WorkspaceMember,
@@ -333,13 +338,7 @@ export const api = {
   getDeliveryProfile: (projectId: string) =>
     request<{
       profile: DeliveryProfile;
-      diagnostics: {
-        repoExists: boolean;
-        isGitRepo: boolean;
-        currentBranch: string | null;
-        ghCliAuthed: boolean;
-        detectedGithubRepo?: string | null;
-      };
+      diagnostics: DeliveryDiagnostics;
     }>(`/api/projects/${projectId}/delivery-profile`),
   updateDeliveryProfile: (projectId: string, profile: Partial<DeliveryProfile>) =>
     request<Project>(`/api/projects/${projectId}/delivery-profile`, {
@@ -585,6 +584,11 @@ export const api = {
     request<{ ok: boolean; cancelled: number }>(`/api/sessions/${sessionId}/cancel`, {
       method: 'POST',
     }),
+  resumeSession: (sessionId: string, asyncMode = true) =>
+    request<{ accepted?: boolean; status?: string }>(`/api/sessions/${sessionId}/resume`, {
+      method: 'POST',
+      body: JSON.stringify({ async: asyncMode }),
+    }),
   updateSession: (sessionId: string, body: { title?: string; archived?: boolean }) =>
     request<Session>(`/api/sessions/${sessionId}`, {
       method: 'PATCH',
@@ -626,13 +630,25 @@ export const api = {
     request<{ ok: boolean }>(`/api/loops/${loopId}`, { method: 'DELETE' }),
 
   getSkills: (projectId: string) =>
-    request<{ skills: SkillDescriptor[]; ruleFiles: ProjectRuleFile[] }>(
-      `/api/skills?projectId=${encodeURIComponent(projectId)}`
-    ),
+    request<{
+      skills: SkillDescriptor[];
+      ruleFiles: ProjectRuleFile[];
+      baseSkillNames?: string[];
+    }>(`/api/skills?projectId=${encodeURIComponent(projectId)}`),
   getSkillContent: (filePath: string, projectId: string) =>
     request<{ filePath: string; content: string }>(
       `/api/skills/content?path=${encodeURIComponent(filePath)}&projectId=${encodeURIComponent(projectId)}`
     ),
+  updateSkillPolicy: (skillName: string, tier: SkillTier) =>
+    request<{ ok: boolean; skillName: string; tier: SkillTier }>(
+      `/api/skills/${encodeURIComponent(skillName)}/policy`,
+      { method: 'PATCH', body: JSON.stringify({ tier }) }
+    ),
+  updateIncidentStatus: (incidentId: string, status: PmoIncidentStatus) =>
+    request<PmoIncident>(`/api/incidents/${encodeURIComponent(incidentId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
 
   getWorktreeDiff: (worktreeId: string) =>
     request<WorktreeDiff>(`/api/worktrees/${worktreeId}/diff`),
@@ -786,5 +802,19 @@ export const api = {
   testChannel: (id: RemoteChannelId) =>
     request<{ ok: boolean; message: string }>(`/api/channels/${id}/test`, {
       method: 'POST',
+    }),
+
+  getUpdateState: () => request<AppUpdateState>('/api/system/update'),
+  checkForUpdates: () =>
+    request<AppUpdateState>('/api/system/update/check', { method: 'POST' }),
+  applyUpdate: (body?: { autoStash?: boolean; wait?: boolean }) =>
+    request<AppUpdateState>('/api/system/update/apply', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  updateUpdaterConfig: (body: { autoCheckEnabled?: boolean; checkIntervalMs?: number }) =>
+    request<AppUpdateState>('/api/system/update/config', {
+      method: 'PATCH',
+      body: JSON.stringify(body),
     }),
 };

@@ -14,7 +14,7 @@ import {
   ShieldCheck,
   Zap,
 } from 'lucide-react';
-import type { DeliveryProfile, RemoteChannelId } from '@coveworker/shared';
+import type { DeliveryDiagnostics, DeliveryProfile, RemoteChannelId } from '@coveworker/shared';
 import { api } from '../lib/api';
 import { useCoveStore } from '../store/useCoveStore';
 
@@ -128,13 +128,7 @@ export const DeliveryProfileView: React.FC = () => {
     autoCleanupWorktree: true,
     blockDestructiveDb: true,
   });
-  const [diag, setDiag] = useState<{
-    repoExists: boolean;
-    isGitRepo: boolean;
-    currentBranch: string | null;
-    ghCliAuthed: boolean;
-    detectedGithubRepo?: string | null;
-  } | null>(null);
+  const [diag, setDiag] = useState<DeliveryDiagnostics | null>(null);
   const [saving, setSaving] = useState(false);
   const [runningGate, setRunningGate] = useState(false);
   const [guardsOpen, setGuardsOpen] = useState(false);

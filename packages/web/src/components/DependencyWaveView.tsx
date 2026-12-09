@@ -357,7 +357,9 @@ export const DependencyWaveView: React.FC<DependencyWaveViewProps> = ({
             : isBlocked
               ? 'border-rose-500/45 bg-rose-500/[0.04]'
               : 'border-[var(--cw-border)] bg-[var(--cw-surface)] hover:border-[var(--cw-border-strong)]'
-        } ${isHoveredRelated ? 'ring-1 ring-blue-400/60' : ''}`}
+        } ${isHoveredRelated ? 'ring-1 ring-blue-400/60' : ''} ${
+          g.status === 'done' ? 'opacity-50 saturate-50 hover:opacity-90' : ''
+        }`}
       >
         {/* Top Meta Row */}
         <div className="mb-1.5 flex items-center justify-between gap-1.5 text-[10px]">

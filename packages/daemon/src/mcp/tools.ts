@@ -1076,5 +1076,38 @@ export function createCoveMcpServer(context: CoveMcpContext): McpServer {
     }
   );
 
+  if (!context.allowedTools || context.allowedTools.has('pmo_report')) server.tool(
+    'pmo_report',
+    '向全局 PMO 指挥台主动上报专才/Task Lead 遇到的阻断、环境故障、风险预警或关键异常；severity 为 blocker/error 时默认自动唤醒 PMO 介入处置。',
+    {
+      projectId: z.string().optional(),
+      goalId: z.string().optional().describe('关联 Goal ID；留空则使用当前会话所属 Goal'),
+      sessionId: z.string().optional().describe('上报来源会话 ID；默认当前会话'),
+      severity: z
+        .enum(['info', 'warning', 'blocker', 'error'])
+        .default('blocker')
+        .describe('问题严重度：blocker/error 将立即唤醒 PMO；warning/info 仅记入同步'),
+      summary: z.string().min(1).max(400).describe('一句话说清遇到的核心阻断或异常'),
+      detail: z.string().max(4000).optional().describe('可选：报错详情、命令输出或恢复建议'),
+      wakePmo: z.boolean().default(true).describe('是否在阻断/异常时立即唤醒 PMO 自动处置'),
+    },
+    async ({ projectId, goalId, sessionId, severity, summary, detail, wakePmo }) => {
+      const pid = await resolveProjectId(projectId);
+      const data = await api(`/api/projects/${encodeURIComponent(pid)}/incidents`, {
+        method: 'POST',
+        body: JSON.stringify({
+          goalId: goalId ?? context.defaultGoalId ?? null,
+          sessionId: sessionId || context.defaultSessionId || null,
+          severity,
+          category: 'mcp_escalation',
+          summary,
+          detail,
+          wakePmo,
+        }),
+      });
+      return okJson(data);
+    }
+  );
+
   return server;
 }

@@ -11,10 +11,12 @@ import type {
   GoalDependency,
   Idea,
   LoopJob,
+  PmoIncident,
   Project,
   RemoteChannelConfig,
   Role,
   Session,
+  SkillTier,
   TaskContextCapsule,
   TaskRun,
   WorktreeRecord,
@@ -81,9 +83,13 @@ export function createDatabase(dbPath: string): DbHandle {
   ensureColumn(db, 'task_runs', 'base_commit_sha', "TEXT");
   ensureColumn(db, 'task_runs', 'head_commit_sha', "TEXT");
   ensureColumn(db, 'task_runs', 'parent_run_id', "TEXT");
+  ensureColumn(db, 'task_runs', 'origin_kind', "TEXT NOT NULL DEFAULT 'chat'");
+  ensureColumn(db, 'task_runs', 'recovery_status', 'TEXT');
+  ensureColumn(db, 'task_runs', 'recovery_attempt', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'worktrees', 'exec_node_id', "TEXT");
   ensureColumn(db, 'worktrees', 'base_commit_sha', "TEXT");
   ensureColumn(db, 'worktrees', 'head_commit_sha', "TEXT");
+  db.exec('CREATE INDEX IF NOT EXISTS idx_runs_recovery ON task_runs(recovery_status, started_at);');
   db.exec(COLLAB_SCHEMA_SQL);
   return db;
 }
@@ -326,6 +332,9 @@ export function mapTaskRunRow(row: Record<string, unknown>): TaskRun {
     model: (row.model as string | null) ?? null,
     worktreeId: (row.worktree_id as string | null) ?? null,
     status: row.status as TaskRun['status'],
+    originKind: (row.origin_kind as TaskRun['originKind']) || 'chat',
+    recoveryStatus: (row.recovery_status as TaskRun['recoveryStatus']) ?? null,
+    recoveryAttempt: Number(row.recovery_attempt ?? 0),
     startedAt: Number(row.started_at),
     lastHeartbeatAt: Number(row.last_heartbeat_at),
     finishedAt: row.finished_at != null ? Number(row.finished_at) : null,
@@ -395,4 +404,51 @@ export function mapLoopJobRow(row: Record<string, unknown>): LoopJob {
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
+}
+
+export function mapPmoIncidentRow(row: Record<string, unknown>): PmoIncident {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    goalId: (row.goal_id as string | null) ?? null,
+    sessionId: (row.session_id as string | null) ?? null,
+    runId: (row.run_id as string | null) ?? null,
+    roleId: (row.role_id as string | null) ?? null,
+    roleName: String(row.role_name),
+    severity: (row.severity as PmoIncident['severity']) || 'blocker',
+    category: (row.category as PmoIncident['category']) || 'runtime_error',
+    summary: String(row.summary),
+    detail: (row.detail as string | null) ?? null,
+    status: (row.status as PmoIncident['status']) || 'open',
+    pmoNotifiedAt: row.pmo_notified_at != null ? Number(row.pmo_notified_at) : null,
+    pmoWokenAt: row.pmo_woken_at != null ? Number(row.pmo_woken_at) : null,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+export function getSkillPolicyMap(db: DbHandle): Map<string, SkillTier> {
+  const rows = db.prepare('SELECT skill_name, tier FROM skill_policies').all() as Array<{
+    skill_name: string;
+    tier: string;
+  }>;
+  const map = new Map<string, SkillTier>();
+  for (const r of rows) {
+    map.set(r.skill_name, r.tier === 'base' ? 'base' : 'specialized');
+  }
+  return map;
+}
+
+export function upsertSkillPolicy(
+  db: DbHandle,
+  skillName: string,
+  tier: SkillTier
+): { skillName: string; tier: SkillTier; updatedAt: number } {
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO skill_policies (skill_name, tier, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(skill_name) DO UPDATE SET tier = excluded.tier, updated_at = excluded.updated_at`
+  ).run(skillName, tier, now);
+  return { skillName, tier, updatedAt: now };
 }

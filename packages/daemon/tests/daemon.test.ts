@@ -4,8 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { promisify } from 'node:util';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import { buildCodexExecArgs } from '../src/adapters/codex.js';
 import { createAgyStepParser } from '../src/adapters/gemini.js';
 import { GenericCliAdapter } from '../src/adapters/generic.js';
 import { checkAllEngines } from '../src/adapters/registry.js';
@@ -20,6 +21,7 @@ import { HeartbeatWatchdog } from '../src/orchestrator/heartbeat.js';
 import {
   buildBlindAdvisorPrompt,
   buildCliInjectionPreview,
+  detectGenieBlockerReport,
   parseRoleMentions,
   parseSkillMentions,
 } from '../src/orchestrator/pmo.js';
@@ -2924,4 +2926,757 @@ fi
       await runtime.close();
     }
   });
+
+  it('detects Genie blocker reports and includes Codex MCP auto-approval config in exec args', () => {
+    const blocked = detectGenieBlockerReport(
+      '结论：本轮阻塞在浏览器接入，端到端验收未完成。\n\n阻断复现\n对 wave1-e2e-qa 调用 tabbit_diagnose，工具返回 interactive approval is unavailable in exec mode。'
+    );
+    expect(blocked.blocked).toBe(true);
+    expect(blocked.reason).toContain('阻塞');
+
+    const passingReview = detectGenieBlockerReport(
+      '### 红队代码审查结论（第 1 / 2 轮）\n\n- **阻断项（0 条）**：未发现丢数据、越权或破坏性数据库变更风险。\n\n**结论：准许推进测试与合并。**'
+    );
+    expect(passingReview.blocked).toBe(false);
+
+    const codexArgs = buildCodexExecArgs({
+      engine: {
+        id: 'codex',
+        name: 'Codex CLI',
+        type: 'codex',
+        binaryPath: 'codex',
+        defaultModel: 'gpt-6.2-astra',
+        defaultEffort: 'medium',
+        availableModels: ['gpt-6.2-astra'],
+        availableEfforts: ['medium'],
+        healthStatus: 'ok',
+        healthMessage: '',
+        window3hLimitTokens: 800_000,
+        window7dLimitTokens: 8_000_000,
+      },
+      prompt: 'run qa',
+      cwd: '/tmp/repo',
+      permission: 'worktree_write',
+      mcpHttpUrl: 'http://127.0.0.1:4318/mcp?projectId=proj-coveworker',
+      onEvent: () => {},
+    });
+    expect(codexArgs).toContain('mcp_servers.coveworker.default_tools_approval_mode="approve"');
+  });
+
+  it('enforces two-tier skills (global base vs specialized) across Genies and supports policy updates', async () => {
+    const tmpRoot = makeTempDir('cove-two-tier-skills-');
+    const paths: DaemonPaths = {
+      port: 0,
+      dataDir: tmpRoot,
+      dbPath: path.join(tmpRoot, 'test.db'),
+      worktreeRoot: path.join(tmpRoot, 'worktrees'),
+      snapshotRoot: path.join(tmpRoot, 'snapshots'),
+      mcpConfigRoot: path.join(tmpRoot, 'mcp'),
+      stallThresholdMs: 90_000,
+      heartbeatIntervalMs: 30_000,
+    };
+    const runtime = createDaemonRuntime({
+      paths,
+      defaultRepoPath: tmpRoot,
+      skipInitialHealthCheck: true,
+      seedDemoData: false,
+    });
+    await new Promise<void>((resolve) => runtime.server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = runtime.server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const skillsRes = await fetch(`${base}/api/skills?projectId=proj-coveworker`);
+      expect(skillsRes.status).toBe(200);
+      const skillsData = (await skillsRes.json()) as {
+        skills: Array<{ name: string; tier: 'base' | 'specialized' }>;
+        baseSkillNames: string[];
+      };
+      expect(skillsData.baseSkillNames).toEqual(
+        expect.arrayContaining(['cove-tabbit', 'cove-computer-use', 'cove-subagents'])
+      );
+      expect(skillsData.skills.find((s) => s.name === 'cove-tabbit')?.tier).toBe('base');
+      expect(skillsData.skills.find((s) => s.name === 'cove-task-orchestrator')?.tier).toBe(
+        'specialized'
+      );
+
+      // role-reviewer has no specialized skillNames, yet automatically receives all base skills
+      const previewRes = await fetch(
+        `${base}/api/roles/role-reviewer/injection-preview?projectId=proj-coveworker`
+      );
+      expect(previewRes.status).toBe(200);
+      const preview = (await previewRes.json()) as {
+        boundSkills: Array<{ name: string; tier?: string }>;
+        effectiveSystemPrompt: string;
+      };
+      const boundNames = preview.boundSkills.map((s) => s.name);
+      expect(boundNames).toEqual(
+        expect.arrayContaining(['cove-tabbit', 'cove-computer-use', 'cove-subagents'])
+      );
+      expect(preview.effectiveSystemPrompt).toContain('[全局基础] cove-tabbit');
+
+      // Promote cove-loop to base -> role-reviewer immediately inherits it
+      const promoteRes = await fetch(`${base}/api/skills/cove-loop/policy`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tier: 'base' }),
+      });
+      expect(promoteRes.status).toBe(200);
+
+      const previewAfterPromote = (await (
+        await fetch(`${base}/api/roles/role-reviewer/injection-preview?projectId=proj-coveworker`)
+      ).json()) as { boundSkills: Array<{ name: string }> };
+      expect(previewAfterPromote.boundSkills.some((s) => s.name === 'cove-loop')).toBe(true);
+
+      // Demote cove-loop back to specialized -> removed from role-reviewer
+      const demoteRes = await fetch(`${base}/api/skills/cove-loop/policy`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tier: 'specialized' }),
+      });
+      expect(demoteRes.status).toBe(200);
+
+      const previewAfterDemote = (await (
+        await fetch(`${base}/api/roles/role-reviewer/injection-preview?projectId=proj-coveworker`)
+      ).json()) as { boundSkills: Array<{ name: string }> };
+      expect(previewAfterDemote.boundSkills.some((s) => s.name === 'cove-loop')).toBe(false);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('escalates specialist blockers, runtime failures, stalls, and pmo_report to Primary PMO and auto-wakes it', async () => {
+    const tmpRoot = makeTempDir('cove-pmo-escalate-');
+    const paths: DaemonPaths = {
+      port: 0,
+      dataDir: tmpRoot,
+      dbPath: path.join(tmpRoot, 'test.db'),
+      worktreeRoot: path.join(tmpRoot, 'worktrees'),
+      snapshotRoot: path.join(tmpRoot, 'snapshots'),
+      mcpConfigRoot: path.join(tmpRoot, 'mcp'),
+      stallThresholdMs: 1000,
+      heartbeatIntervalMs: 30_000,
+    };
+    const runtime = createDaemonRuntime({
+      paths,
+      defaultRepoPath: tmpRoot,
+      skipInitialHealthCheck: true,
+      seedDemoData: false,
+    });
+    runtime.db.prepare(`UPDATE engines SET health_status = 'missing' WHERE id != 'mock'`).run();
+    runtime.pmo.setAutoWakeDebounceMs(40);
+
+    await new Promise<void>((resolve) => runtime.server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = runtime.server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const primary = runtime.pmo.getPrimaryPmoSession('proj-coveworker')!;
+      expect(primary).toBeTruthy();
+
+      const goalRes = await fetch(`${base}/api/goals`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: 'proj-coveworker',
+          title: 'Wave 1 端到端验收',
+          assignedRoleId: 'role-tester',
+        }),
+      });
+      const goal = (await goalRes.json()) as { id: string };
+
+      // 1. Async lead-dispatch hits a blocker report -> notifies & wakes Primary PMO
+      const dispatchBlocker = await fetch(`${base}/api/goals/${goal.id}/lead-dispatch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: '请执行测试 [BLOCKER_TEST]',
+          parentSessionId: primary.id,
+          wait: false,
+        }),
+      });
+      expect(dispatchBlocker.status).toBe(200);
+
+      // Wait for mock run + 40ms debounce + Primary PMO auto-wake response
+      let pmoMsgs: Array<{ senderType: string; content: string; metadata?: Record<string, unknown> }> = [];
+      for (let i = 0; i < 40; i += 1) {
+        await new Promise((r) => setTimeout(r, 80));
+        pmoMsgs = (await (
+          await fetch(`${base}/api/sessions/${primary.id}/messages`)
+        ).json()) as typeof pmoMsgs;
+        if (
+          pmoMsgs.some((m) => m.metadata?.kind === 'pmo_escalation_response') &&
+          pmoMsgs.some((m) => m.metadata?.kind === 'pmo_escalation')
+        ) {
+          break;
+        }
+      }
+      expect(pmoMsgs.some((m) => m.metadata?.kind === 'pmo_escalation')).toBe(true);
+      expect(pmoMsgs.some((m) => m.metadata?.kind === 'pmo_escalation_response')).toBe(true);
+
+      const incidents1 = (await (
+        await fetch(`${base}/api/projects/proj-coveworker/incidents`)
+      ).json()) as Array<{ id: string; category: string; status: string }>;
+      expect(incidents1.some((inc) => inc.category === 'self_reported_blocker')).toBe(true);
+      expect(
+        incidents1.find((inc) => inc.category === 'self_reported_blocker')?.status
+      ).toBe('acknowledged');
+
+      // 2. Async lead-dispatch fails at runtime -> records runtime_error and wakes PMO
+      await fetch(`${base}/api/goals/${goal.id}/lead-dispatch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: '请执行测试 [FAIL_TEST]',
+          parentSessionId: primary.id,
+          wait: false,
+        }),
+      });
+
+      let incidents2: Array<{ id: string; category: string; status: string }> = [];
+      for (let i = 0; i < 40; i += 1) {
+        await new Promise((r) => setTimeout(r, 80));
+        incidents2 = (await (
+          await fetch(`${base}/api/projects/proj-coveworker/incidents`)
+        ).json()) as typeof incidents2;
+        if (incidents2.some((inc) => inc.category === 'runtime_error' && inc.status === 'acknowledged')) {
+          break;
+        }
+      }
+      expect(incidents2.some((inc) => inc.category === 'runtime_error')).toBe(true);
+
+      // 3. Stalled run detected by HeartbeatWatchdog -> escalates stalled incident to PMO
+      const overview = runtime.pmo.ensureTaskOverviewSession(goal.id);
+      const staleTs = Date.now() - 10_000;
+      runtime.db
+        .prepare(
+          `INSERT INTO task_runs (
+            id, session_id, project_id, goal_id, role_id, worker_node_id,
+            engine_id, status, started_at, last_heartbeat_at
+          ) VALUES ('run-stall-esc', ?, 'proj-coveworker', ?, 'role-tester', 'local-main', 'mock', 'running', ?, ?)`
+        )
+        .run(overview.id, goal.id, staleTs, staleTs);
+      expect(runtime.heartbeatWatchdog.checkStalledRuns(Date.now())).toBe(1);
+
+      const boardAfterStall = (await (
+        await fetch(`${base}/api/projects/proj-coveworker/board`)
+      ).json()) as { openIncidents?: Array<{ category: string }> };
+      expect(boardAfterStall.openIncidents?.some((inc) => inc.category === 'stalled')).toBe(true);
+
+      // 4. MCP pmo_report tool is listed and creates an open incident
+      const mcpHeaders = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      };
+      const listToolsRes = await fetch(
+        `${base}/mcp?projectId=proj-coveworker&sessionId=${overview.id}&goalId=${goal.id}`,
+        {
+          method: 'POST',
+          headers: mcpHeaders,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        }
+      );
+      const listToolsText = await listToolsRes.text();
+      expect(listToolsText).toContain('pmo_report');
+
+      const reportCallRes = await fetch(
+        `${base}/mcp?projectId=proj-coveworker&sessionId=${overview.id}&goalId=${goal.id}`,
+        {
+          method: 'POST',
+          headers: mcpHeaders,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: {
+              name: 'pmo_report',
+              arguments: {
+                severity: 'warning',
+                summary: 'Studio 登录态失效，需人类重新扫码登录',
+                wakePmo: false,
+              },
+            },
+          }),
+        }
+      );
+      expect(reportCallRes.status).toBe(200);
+      const reportBody = await reportCallRes.text();
+      expect(reportBody).toContain('mcp_escalation');
+      const allIncidentsFinal = (await (
+        await fetch(`${base}/api/projects/proj-coveworker/incidents`)
+      ).json()) as Array<{ category: string; summary: string }>;
+      expect(
+        allIncidentsFinal.some(
+          (inc) =>
+            inc.category === 'mcp_escalation' && inc.summary.includes('Studio 登录态失效')
+        )
+      ).toBe(true);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('recovers interrupted tasks automatically after daemon restart with parent-child ordering, double-restart durability, and crash-loop protection', async () => {
+    const tmpRoot = makeTempDir('cove-restart-recovery-');
+    const paths: DaemonPaths = {
+      port: 0,
+      dataDir: tmpRoot,
+      dbPath: path.join(tmpRoot, 'recovery.db'),
+      worktreeRoot: path.join(tmpRoot, 'worktrees'),
+      snapshotRoot: path.join(tmpRoot, 'snapshots'),
+      mcpConfigRoot: path.join(tmpRoot, 'mcp'),
+      stallThresholdMs: 90_000,
+      heartbeatIntervalMs: 30_000,
+    };
+
+    // Pre-populate DB with interrupted runs from a simulated crash / SIGKILL
+    {
+      const db = createDatabase(paths.dbPath);
+      seedDatabase(db, { defaultRepoPath: tmpRoot, seedDemoData: false });
+      db.prepare(`UPDATE engines SET health_status = 'missing' WHERE id != 'mock'`).run();
+      const now = Date.now();
+
+      const insertGoal = db.prepare(
+        `INSERT INTO goals (
+          id, project_id, title, description, horizon, status, track, acceptance_mode,
+          assigned_role_id, runtime_health, priority, sort_order, created_at, updated_at
+        ) VALUES (?, 'proj-coveworker', ?, ?, 'near', ?, 'main', 'ai_auto', ?, 'active', 1, ?, ?, ?)`
+      );
+      insertGoal.run('goal-rec-active', '进行中的主线任务', '完成重启恢复测试', 'developing', 'role-backend', 1, now, now);
+      insertGoal.run('goal-rec-done', '已完成任务', '不应重启', 'done', 'role-backend', 2, now, now);
+      insertGoal.run('goal-rec-dec', '待拍板任务', '等待用户拍板', 'needs_decision', 'role-backend', 3, now, now);
+      insertGoal.run('goal-rec-exhausted', '超限熔断任务', '连续失败三次', 'developing', 'role-frontend', 4, now, now);
+
+      const insertSess = db.prepare(
+        `INSERT INTO sessions (
+          id, project_id, title, mode, pmo_role, role_id, goal_id, parent_session_id, status, archived, created_at, updated_at
+        ) VALUES (?, 'proj-coveworker', ?, 'pmo_chat', ?, ?, ?, ?, 'running', 0, ?, ?)`
+      );
+      insertSess.run('sess-rec-parent', '进行中的主线任务', 'task_overview', 'role-backend', 'goal-rec-active', null, now, now);
+      insertSess.run('sess-rec-child', '测试工程师 · 进行中的主线任务', 'task_genie', 'role-tester', 'goal-rec-active', 'sess-rec-parent', now, now);
+      insertSess.run('sess-rec-done', '已完成任务', 'task_overview', 'role-backend', 'goal-rec-done', null, now, now);
+      insertSess.run('sess-rec-dec', '待拍板任务', 'task_overview', 'role-backend', 'goal-rec-dec', null, now, now);
+      insertSess.run('sess-rec-exh', '超限熔断任务', 'task_overview', 'role-frontend', 'goal-rec-exhausted', null, now, now);
+
+      const insertMsg = db.prepare(
+        `INSERT INTO messages (id, session_id, sender_type, role_id, content, mentions, created_at)
+         VALUES (?, ?, 'user', NULL, ?, '[]', ?)`
+      );
+      insertMsg.run('msg-rec-parent', 'sess-rec-parent', '请作为后端大师继续推进主线模块开发与核验', now);
+      insertMsg.run('msg-rec-child', 'sess-rec-child', '请测试工程师运行核心回归校验', now);
+      insertMsg.run('msg-rec-done', 'sess-rec-done', '已完成任务旧指令', now);
+      insertMsg.run('msg-rec-dec', 'sess-rec-dec', '待拍板任务旧指令', now);
+      insertMsg.run('msg-rec-exh', 'sess-rec-exh', '超限熔断旧指令', now);
+
+      const insertRun = db.prepare(
+        `INSERT INTO task_runs (
+          id, session_id, project_id, goal_id, role_id, worker_node_id, engine_id,
+          status, origin_kind, recovery_attempt, started_at, last_heartbeat_at
+        ) VALUES (?, ?, 'proj-coveworker', ?, ?, 'local-main', 'mock', 'running', ?, ?, ?, ?)`
+      );
+      insertRun.run('run-old-parent', 'sess-rec-parent', 'goal-rec-active', 'role-backend', 'lead_dispatch', 0, now - 5000, now - 1000);
+      insertRun.run('run-old-child', 'sess-rec-child', 'goal-rec-active', 'role-tester', 'subagent_spawn', 0, now - 4000, now - 1000);
+      insertRun.run('run-old-done', 'sess-rec-done', 'goal-rec-done', 'role-backend', 'chat', 0, now - 3000, now - 1000);
+      insertRun.run('run-old-dec', 'sess-rec-dec', 'goal-rec-dec', 'role-backend', 'chat', 0, now - 2000, now - 1000);
+      insertRun.run('run-old-exh', 'sess-rec-exh', 'goal-rec-exhausted', 'role-frontend', 'auto_resume', 3, now - 1500, now - 1000);
+
+      db.close();
+    }
+
+    // Boot Runtime #1 and immediately shut down BEFORE auto-resume delay fires -> pending runs must stay durable
+    const runtime1 = createDaemonRuntime({
+      paths,
+      defaultRepoPath: tmpRoot,
+      skipInitialHealthCheck: true,
+      seedDemoData: false,
+      autoResumeDelayMs: 5000,
+    });
+    await new Promise<void>((resolve) => runtime1.server.listen(0, '127.0.0.1', () => resolve()));
+    await new Promise((r) => setTimeout(r, 40));
+    const pendingBeforeRestart = runtime1.pmo.listPendingRecoveryRuns();
+    expect(pendingBeforeRestart.length).toBe(5);
+    await runtime1.close();
+
+    // Boot Runtime #2 on the same SQLite DB with short autoResumeDelayMs -> should automatically resume eligible runs
+    const runtime2 = createDaemonRuntime({
+      paths,
+      defaultRepoPath: tmpRoot,
+      skipInitialHealthCheck: true,
+      seedDemoData: false,
+      autoResumeDelayMs: 40,
+    });
+    await new Promise<void>((resolve) => runtime2.server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = runtime2.server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // Wait for Tier 1 (child) and Tier 2 (parent) auto-resumes to complete
+      let resumedRuns: Array<{
+        id: string;
+        session_id: string;
+        status: string;
+        origin_kind: string;
+        recovery_attempt: number;
+        started_at: number;
+      }> = [];
+      for (let i = 0; i < 60; i += 1) {
+        await new Promise((r) => setTimeout(r, 100));
+        resumedRuns = runtime2.db
+          .prepare(
+            `SELECT id, session_id, status, origin_kind, recovery_attempt, started_at
+             FROM task_runs WHERE origin_kind = 'auto_resume' AND status = 'completed'
+             ORDER BY started_at ASC`
+          )
+          .all() as typeof resumedRuns;
+        if (
+          resumedRuns.some((r) => r.session_id === 'sess-rec-child') &&
+          resumedRuns.some((r) => r.session_id === 'sess-rec-parent')
+        ) {
+          break;
+        }
+      }
+
+      const childRun = resumedRuns.find((r) => r.session_id === 'sess-rec-child');
+      const parentRun = resumedRuns.find((r) => r.session_id === 'sess-rec-parent');
+      expect(childRun).toBeTruthy();
+      expect(parentRun).toBeTruthy();
+      expect(childRun!.recovery_attempt).toBe(1);
+      expect(parentRun!.recovery_attempt).toBe(1);
+      // Leaf child subagent must resume before its parent Task Lead
+      expect(childRun!.started_at).toBeLessThanOrEqual(parentRun!.started_at);
+
+      // Verify auto_resume_notice & auto_resume_reply messages in parent session
+      const parentMsgs = (await (
+        await fetch(`${base}/api/sessions/sess-rec-parent/messages`)
+      ).json()) as Array<{ senderType: string; metadata?: Record<string, unknown> }>;
+      expect(parentMsgs.some((m) => m.metadata?.kind === 'auto_resume_notice')).toBe(true);
+      expect(parentMsgs.some((m) => m.metadata?.kind === 'auto_resume_reply')).toBe(true);
+
+      // Done & needs_decision tasks were skipped; exhausted task was marked exhausted and escalated
+      const statusMap = new Map(
+        (
+          runtime2.db
+            .prepare(`SELECT id, recovery_status FROM task_runs WHERE id LIKE 'run-old-%'`)
+            .all() as Array<{ id: string; recovery_status: string }>
+        ).map((r) => [r.id, r.recovery_status])
+      );
+      expect(statusMap.get('run-old-child')).toBe('resumed');
+      expect(statusMap.get('run-old-parent')).toBe('resumed');
+      expect(statusMap.get('run-old-done')).toBe('skipped');
+      expect(statusMap.get('run-old-dec')).toBe('skipped');
+      expect(statusMap.get('run-old-exh')).toBe('exhausted');
+
+      // Primary PMO received both restart recovery notice and exhausted incident escalation
+      const primary = runtime2.pmo.getPrimaryPmoSession('proj-coveworker')!;
+      const pmoMsgs = (await (
+        await fetch(`${base}/api/sessions/${primary.id}/messages`)
+      ).json()) as Array<{ content: string; metadata?: Record<string, unknown> }>;
+      expect(pmoMsgs.some((m) => m.metadata?.event === 'auto_resume_started')).toBe(true);
+      expect(pmoMsgs.some((m) => m.metadata?.event === 'auto_resume_completed')).toBe(true);
+      expect(pmoMsgs.some((m) => m.metadata?.kind === 'pmo_escalation')).toBe(true);
+
+      // Manual resume endpoint works on an idle session
+      const manualRes = await fetch(`${base}/api/sessions/sess-rec-parent/resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ async: false, reason: '人工测试手动续跑' }),
+      });
+      expect(manualRes.status).toBe(200);
+      const manualJson = (await manualRes.json()) as { status: string };
+      expect(manualJson.status).toBe('completed');
+    } finally {
+      await runtime2.close();
+    }
+  });
+
+  it('refines detectGenieBlockerReport to ignore post-mortems and detect trailing trace tool denials', () => {
+    // 1. Normal bug analysis / post-mortem mentioning historical failures must NOT trigger blocker
+    const postMortem = [
+      '### 问题复盘报告',
+      '',
+      '## 失败原因',
+      '此前接口返回 404 导致资产读取失败，该历史故障已修复并回归通过。',
+      '',
+      '## 阻塞原因',
+      '已解决，不再阻塞上线。',
+      '',
+      '结论：验收通过。',
+    ].join('\n');
+    expect(detectGenieBlockerReport(postMortem).blocked).toBe(false);
+
+    // 2. Explicit current-turn blocker & heading still trigger
+    const realBlocker = [
+      '结论：本轮阻塞在浏览器连接授权，端到端回归未完成。',
+      '',
+      '## 阻断复现',
+      '执行 tabbit_diagnose 时返回拒绝。',
+    ].join('\n');
+    expect(detectGenieBlockerReport(realBlocker).blocked).toBe(true);
+
+    // 3. Structured trailing trace tool denial triggers even without Chinese blocker keywords
+    const hiddenBlocker = detectGenieBlockerReport('Unable to inspect live Studio tab.', {
+      durationMs: 1200,
+      artifactIds: [],
+      steps: [
+        {
+          id: 's-1',
+          kind: 'tool',
+          label: 'tabbit_diagnose',
+          detail: 'BROWSER_RUNTIME_CONNECT_DENIED',
+          timestamp: Date.now(),
+        },
+      ],
+    });
+    expect(hiddenBlocker.blocked).toBe(true);
+    expect(hiddenBlocker.reason).toContain('BROWSER_RUNTIME_CONNECT_DENIED');
+
+    // 4. Recovered transient early tool failure followed by passing conclusion must NOT trigger
+    const recoveredRun = detectGenieBlockerReport('## 验收汇报\n\n结论：通过，服务已正常拉起。', {
+      durationMs: 2400,
+      artifactIds: [],
+      steps: [
+        { id: 's-1', kind: 'warning', label: 'check', detail: 'connect ECONNREFUSED 127.0.0.1:4318', timestamp: 1 },
+        { id: 's-2', kind: 'tool', label: 'start', detail: 'started', timestamp: 2 },
+        { id: 's-3', kind: 'tool', label: 'verify', detail: 'HTTP 200 OK', timestamp: 3 },
+        { id: 's-4', kind: 'tool', label: 'finish', detail: 'clean', timestamp: 4 },
+        { id: 's-5', kind: 'info', label: 'done', detail: 'all checks passed', timestamp: 5 },
+      ],
+    });
+    expect(recoveredRun.blocked).toBe(false);
+  });
+
+  it('skips auto-waking PMO on direct specialist chat and deduplicates + auto-acks open incidents on manual Primary PMO reply', async () => {
+    const tmpRoot = makeTempDir('cove-direct-no-wake-');
+    const paths: DaemonPaths = {
+      port: 0,
+      dataDir: tmpRoot,
+      dbPath: path.join(tmpRoot, 'test.db'),
+      worktreeRoot: path.join(tmpRoot, 'worktrees'),
+      snapshotRoot: path.join(tmpRoot, 'snapshots'),
+      mcpConfigRoot: path.join(tmpRoot, 'mcp'),
+      stallThresholdMs: 90_000,
+      heartbeatIntervalMs: 30_000,
+    };
+    const runtime = createDaemonRuntime({
+      paths,
+      defaultRepoPath: tmpRoot,
+      skipInitialHealthCheck: true,
+      seedDemoData: false,
+    });
+    runtime.db.prepare(`UPDATE engines SET health_status = 'missing' WHERE id != 'mock'`).run();
+    runtime.pmo.setAutoWakeDebounceMs(25);
+
+    await new Promise<void>((resolve) => runtime.server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = runtime.server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const goalRes = await fetch(`${base}/api/goals`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: 'proj-coveworker',
+          title: '直聊阻断测试任务',
+          assignedRoleId: 'role-tester',
+        }),
+      });
+      const goal = (await goalRes.json()) as { id: string };
+      const overview = runtime.pmo.ensureTaskOverviewSession(goal.id);
+
+      // Direct human chat with specialist hits [BLOCKER_TEST] -> records incident + notice, NO background PMO auto-wake
+      const chatRes = await fetch(`${base}/api/sessions/${overview.id}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '帮我跑一下验证 [BLOCKER_TEST]' }),
+      });
+      expect(chatRes.status).toBe(200);
+
+      await new Promise((r) => setTimeout(r, 120));
+
+      const primary = runtime.pmo.getPrimaryPmoSession('proj-coveworker')!;
+      const pmoMsgsBefore = (await (
+        await fetch(`${base}/api/sessions/${primary.id}/messages`)
+      ).json()) as Array<{ metadata?: Record<string, unknown> }>;
+      expect(pmoMsgsBefore.some((m) => m.metadata?.kind === 'pmo_escalation')).toBe(true);
+      expect(pmoMsgsBefore.some((m) => m.metadata?.kind === 'pmo_escalation_response')).toBe(false);
+
+      const openIncidentsBefore = (await (
+        await fetch(`${base}/api/projects/proj-coveworker/incidents?status=open`)
+      ).json()) as Array<{ id: string; status: string }>;
+      expect(openIncidentsBefore.length).toBe(1);
+
+      // Spy on Primary PMO manual chat prompt: should inject open incidents ONCE (not duplicated inside board summary) and auto-ack them
+      const dispatchSpy = vi.spyOn(runtime.pmo, 'dispatchRoleTask');
+      const pmoChatRes = await fetch(`${base}/api/sessions/${primary.id}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '我已知晓，先看看当前总体进展' }),
+      });
+      expect(pmoChatRes.status).toBe(200);
+
+      expect(dispatchSpy).toHaveBeenCalledTimes(1);
+      const sentPrompt = dispatchSpy.mock.calls[0]?.[0]?.prompt ?? '';
+      expect(sentPrompt).toContain('[待关注专才异常 / 阻断事件');
+      expect(sentPrompt).not.toContain('未处理专才异常/阻断：');
+
+      const boardAfter = (await (
+        await fetch(`${base}/api/projects/proj-coveworker/board`)
+      ).json()) as { openIncidents?: Array<{ id: string }> };
+      expect(boardAfter.openIncidents?.length ?? 0).toBe(0);
+
+      const allIncidentsAfter = (await (
+        await fetch(`${base}/api/projects/proj-coveworker/incidents`)
+      ).json()) as Array<{ id: string; status: string }>;
+      expect(allIncidentsAfter[0]?.status).toBe('acknowledged');
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it(
+    'recovers unrelated goals in parallel, isolates graceful shutdown from crash budget, and compacts resumed-thread prompts',
+    { timeout: 15_000 },
+    async () => {
+      const tmpRoot = makeTempDir('cove-recovery-sweetspot-');
+      const paths: DaemonPaths = {
+        port: 0,
+        dataDir: tmpRoot,
+        dbPath: path.join(tmpRoot, 'recovery.db'),
+        worktreeRoot: path.join(tmpRoot, 'worktrees'),
+        snapshotRoot: path.join(tmpRoot, 'snapshots'),
+        mcpConfigRoot: path.join(tmpRoot, 'mcp'),
+        stallThresholdMs: 90_000,
+        heartbeatIntervalMs: 30_000,
+      };
+
+      const longPrompt = 'LONG_PROMPT_HEAD_ANCHOR ' + '细节步骤'.repeat(160) + ' LONG_PROMPT_TAIL_MARKER';
+
+      // Runtime #1: simulate running tasks when daemon gracefully closes
+      const runtime1 = createDaemonRuntime({
+        paths,
+        defaultRepoPath: tmpRoot,
+        skipInitialHealthCheck: true,
+        seedDemoData: false,
+        disableAutoResume: true,
+      });
+      runtime1.db.prepare(`UPDATE engines SET health_status = 'missing' WHERE id != 'mock'`).run();
+
+      const now = Date.now();
+      const insertGoal = runtime1.db.prepare(
+        `INSERT INTO goals (
+          id, project_id, title, description, horizon, status, track, acceptance_mode,
+          assigned_role_id, runtime_health, priority, sort_order, created_at, updated_at
+        ) VALUES (?, 'proj-coveworker', ?, '', 'near', 'developing', 'main', 'ai_auto', 'role-backend', 'active', 1, ?, ?, ?)`
+      );
+      insertGoal.run('goal-a', '慢子任务目标 A', 1, now, now);
+      insertGoal.run('goal-b', '独立并行目标 B', 2, now, now);
+      insertGoal.run('goal-cap', '频繁优雅重启目标 C', 3, now, now);
+
+      const insertSess = runtime1.db.prepare(
+        `INSERT INTO sessions (
+          id, project_id, title, mode, pmo_role, role_id, goal_id, parent_session_id,
+          external_session_id, status, archived, created_at, updated_at
+        ) VALUES (?, 'proj-coveworker', ?, 'pmo_chat', ?, ?, ?, ?, ?, 'running', 0, ?, ?)`
+      );
+      insertSess.run('sess-a-child', '子专才 A', 'task_genie', 'role-tester', 'goal-a', 'sess-a-parent', null, now, now);
+      insertSess.run('sess-a-parent', '主任务 A', 'task_overview', 'role-backend', 'goal-a', null, null, now, now);
+      insertSess.run('sess-b-parent', '主任务 B', 'task_overview', 'role-frontend', 'goal-b', null, 'ext-thread-b', now, now);
+      insertSess.run('sess-cap-parent', '高频重启任务 C', 'task_overview', 'role-backend', 'goal-cap', null, null, now, now);
+
+      const insertMsg = runtime1.db.prepare(
+        `INSERT INTO messages (id, session_id, sender_type, role_id, content, mentions, created_at)
+         VALUES (?, ?, 'user', NULL, ?, '[]', ?)`
+      );
+      insertMsg.run('msg-a-child', 'sess-a-child', '运行慢校验 [STALL_TEST]', now);
+      insertMsg.run('msg-a-parent', 'sess-a-parent', '汇总任务 A 的子任务结果', now);
+      insertMsg.run('msg-b-parent', 'sess-b-parent', longPrompt, now);
+      insertMsg.run('msg-cap-parent', 'sess-cap-parent', '持续任务 C', now);
+
+      const insertRun = runtime1.db.prepare(
+        `INSERT INTO task_runs (
+          id, session_id, project_id, goal_id, role_id, worker_node_id, engine_id,
+          status, origin_kind, recovery_attempt, started_at, last_heartbeat_at
+        ) VALUES (?, ?, 'proj-coveworker', ?, ?, 'local-main', 'mock', ?, ?, ?, ?, ?)`
+      );
+      insertRun.run('run-a-child', 'sess-a-child', 'goal-a', 'role-tester', 'running', 'subagent_spawn', 0, now - 3000, now - 500);
+      insertRun.run('run-a-parent', 'sess-a-parent', 'goal-a', 'role-backend', 'running', 'lead_dispatch', 0, now - 4000, now - 500);
+      insertRun.run('run-b-parent', 'sess-b-parent', 'goal-b', 'role-frontend', 'running', 'lead_dispatch', 2, now - 2000, now - 500);
+      insertRun.run('run-cap-parent', 'sess-cap-parent', 'goal-cap', 'role-backend', 'running', 'lead_dispatch', 0, now - 1000, now - 500);
+
+      // Simulate 5 prior auto_resumes within 10 minutes for sess-cap-parent
+      for (let i = 0; i < 5; i += 1) {
+        insertRun.run(
+          `run-cap-hist-${i}`,
+          'sess-cap-parent',
+          'goal-cap',
+          'role-backend',
+          'completed',
+          'auto_resume',
+          0,
+          now - (i + 2) * 1000,
+          now - (i + 1) * 1000
+        );
+      }
+
+      // Close runtime1 -> marks active runs with GRACEFUL_SHUTDOWN_ERROR
+      await runtime1.close();
+
+      // Boot Runtime #2 on same DB (disable automatic background recovery so we can attach a spy cleanly, then trigger recoverInterruptedRuns)
+      const runtime2 = createDaemonRuntime({
+        paths,
+        defaultRepoPath: tmpRoot,
+        skipInitialHealthCheck: true,
+        seedDemoData: false,
+        disableAutoResume: true,
+      });
+      runtime2.db.prepare(`UPDATE engines SET health_status = 'missing' WHERE id != 'mock'`).run();
+
+      try {
+        const dispatchSpy = vi.spyOn(runtime2.pmo, 'dispatchRoleTask');
+        const outcome = await runtime2.pmo.recoverInterruptedRuns({ maxConcurrency: 4 });
+
+        expect(outcome.resumedSessionIds).toEqual(
+          expect.arrayContaining(['sess-a-child', 'sess-a-parent', 'sess-b-parent'])
+        );
+        expect(outcome.exhaustedSessionIds).toContain('sess-cap-parent');
+
+        const resumedRuns = runtime2.db
+          .prepare(
+            `SELECT session_id, recovery_attempt, started_at, finished_at
+             FROM task_runs WHERE origin_kind = 'auto_resume' AND status = 'completed'
+             ORDER BY started_at ASC`
+          )
+          .all() as Array<{
+          session_id: string;
+          recovery_attempt: number;
+          started_at: number;
+          finished_at: number | null;
+        }>;
+
+        const runAChild = resumedRuns.find((r) => r.session_id === 'sess-a-child')!;
+        const runAParent = resumedRuns.find((r) => r.session_id === 'sess-a-parent')!;
+        const runBParent = resumedRuns.find((r) => r.session_id === 'sess-b-parent')!;
+
+        expect(runAChild).toBeTruthy();
+        expect(runAParent).toBeTruthy();
+        expect(runBParent).toBeTruthy();
+
+        // Goal B has no children and resumes in parallel, finishing BEFORE Goal A's parent even starts
+        expect(runBParent.started_at).toBeLessThan(runAParent.started_at);
+        // Goal A's parent still waits for Goal A's slow child
+        expect(runAChild.started_at).toBeLessThanOrEqual(runAParent.started_at);
+        // Graceful shutdown did not consume Goal B's crash recoveryAttempt (remained 2 instead of hitting 3)
+        expect(runBParent.recovery_attempt).toBe(2);
+
+        // Resumed existing CLI thread (sess-b-parent) receives compacted summary instead of full tail
+        const bCall = dispatchSpy.mock.calls.find((call) => call[0].session.id === 'sess-b-parent');
+        expect(bCall).toBeTruthy();
+        expect(bCall![0].prompt).toContain('LONG_PROMPT_HEAD_ANCHOR');
+        expect(bCall![0].prompt).toContain('已复用原上下文线程');
+        expect(bCall![0].prompt).not.toContain('LONG_PROMPT_TAIL_MARKER');
+      } finally {
+        await runtime2.close();
+      }
+    }
+  );
 });

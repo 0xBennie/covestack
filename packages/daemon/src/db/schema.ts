@@ -199,6 +199,9 @@ CREATE TABLE IF NOT EXISTS task_runs (
   model TEXT,
   worktree_id TEXT,
   status TEXT NOT NULL,
+  origin_kind TEXT NOT NULL DEFAULT 'chat',
+  recovery_status TEXT,
+  recovery_attempt INTEGER NOT NULL DEFAULT 0,
   started_at INTEGER NOT NULL,
   last_heartbeat_at INTEGER NOT NULL,
   finished_at INTEGER,
@@ -287,6 +290,32 @@ CREATE TABLE IF NOT EXISTS goal_dependencies (
   FOREIGN KEY (to_goal_id) REFERENCES goals(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS skill_policies (
+  skill_name TEXT PRIMARY KEY,
+  tier TEXT NOT NULL DEFAULT 'specialized',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pmo_incidents (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  goal_id TEXT,
+  session_id TEXT,
+  run_id TEXT,
+  role_id TEXT,
+  role_name TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'blocker',
+  category TEXT NOT NULL DEFAULT 'runtime_error',
+  summary TEXT NOT NULL,
+  detail TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  pmo_notified_at INTEGER,
+  pmo_woken_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_goals_project ON goals(project_id);
 CREATE INDEX IF NOT EXISTS idx_goal_deps_project ON goal_dependencies(project_id);
 CREATE INDEX IF NOT EXISTS idx_ideas_project ON ideas(project_id);
@@ -295,6 +324,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_
 CREATE INDEX IF NOT EXISTS idx_runs_status ON task_runs(status, last_heartbeat_at);
 CREATE INDEX IF NOT EXISTS idx_usage_engine_time ON usage_events(engine_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_delivery_project ON delivery_runs(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_pmo_incidents_project ON pmo_incidents(project_id, status, created_at);
 `;
 
 export const COLLAB_SCHEMA_SQL = `

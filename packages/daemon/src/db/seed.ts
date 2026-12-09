@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DbHandle } from './database.js';
+import { DEFAULT_BASE_SKILL_NAMES } from '../skills/scanner.js';
 
 export interface SeedOptions {
   defaultRepoPath?: string;
@@ -408,6 +409,13 @@ export function seedDatabase(db: DbHandle, options: SeedOptions = {}): void {
     for (const legacy of legacyLists) {
       upgradeLegacyStmt.run(nextSkills, roleId, JSON.stringify(legacy));
     }
+  }
+
+  const insertSkillPolicyStmt = db.prepare(
+    `INSERT OR IGNORE INTO skill_policies (skill_name, tier, updated_at) VALUES (?, 'base', ?)`
+  );
+  for (const baseName of DEFAULT_BASE_SKILL_NAMES) {
+    insertSkillPolicyStmt.run(baseName, now);
   }
 
   const projectCount = db.prepare('SELECT COUNT(*) as c FROM projects').get() as { c: number };
