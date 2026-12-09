@@ -24,6 +24,7 @@ import {
   PanelLeft,
   PanelRight,
   Pause,
+  Pencil,
   Play,
   Plus,
   Repeat,
@@ -138,6 +139,10 @@ export const ChatWorkspace: React.FC = () => {
     streamingBySession,
     planBySession,
     sendingSessionIds,
+    queuedChatsBySession,
+    enqueueChat,
+    removeQueuedChat,
+    sendQueuedChatNow,
     roles,
     skills,
     engines,
@@ -321,6 +326,15 @@ export const ChatWorkspace: React.FC = () => {
     const key = draftTask ? '__draft__' : activeSessionId;
     return pickedUiElements.filter((el) => el.sessionId === key || el.sessionId === activeSessionId);
   }, [pickedUiElements, draftTask, activeSessionId]);
+
+  const currentQueuedChats = useMemo(
+    () => (!draftTask && activeSessionId ? queuedChatsBySession[activeSessionId] || [] : []),
+    [draftTask, activeSessionId, queuedChatsBySession]
+  );
+
+  const hasSendableInput = Boolean(
+    input.trim() || attachments.length > 0 || currentPickedElements.length > 0
+  );
 
   // Keep selectedPublishedAgentId & selectedExecNodeId synchronized
   useEffect(() => {
@@ -718,9 +732,11 @@ export const ChatWorkspace: React.FC = () => {
   };
 
   const handleSend = async () => {
+    const canQueueWhileRunning =
+      isSending && !draftTask && Boolean(activeSessionId) && !(selectedCoopOffer && coopState?.mode === 'host');
     if (
       (!input.trim() && attachments.length === 0 && currentPickedElements.length === 0) ||
-      isSending ||
+      (isSending && !canQueueWhileRunning) ||
       uploadingFiles ||
       isReadOnlyShift ||
       Boolean(memberSubmitBlockedReason)
@@ -728,7 +744,13 @@ export const ChatWorkspace: React.FC = () => {
       return;
     }
 
-    let content = input.trim() || '请根据选中的内容处理';
+    const rawTypedInput = input.trim();
+    if (isSending && /^\/compact$/i.test(rawTypedInput)) {
+      showToast('请等当前回合执行结束后再压缩上下文');
+      return;
+    }
+
+    let content = rawTypedInput || '请根据选中的内容处理';
     if (currentPickedElements.length > 0) {
       const pickedContext = currentPickedElements
         .map((el) => {
@@ -865,7 +887,7 @@ export const ChatWorkspace: React.FC = () => {
     }
 
     if (!activeSessionId) return;
-    await sendChat(activeSessionId, {
+    const chatPayload = {
       content,
       ...(session?.publishedAgentId
         ? { publishedAgentId: session.publishedAgentId }
@@ -883,7 +905,14 @@ export const ChatWorkspace: React.FC = () => {
       effortOverride: resolvedModelSelection.effort || undefined,
       permissionPreset,
       attachments: currentAttachments.length ? currentAttachments : undefined,
-    });
+    };
+
+    if (isSending) {
+      enqueueChat(activeSessionId, chatPayload, rawTypedInput);
+      return;
+    }
+
+    await sendChat(activeSessionId, chatPayload);
   };
 
   const handleConfirmHandoff = async (e: React.FormEvent) => {
@@ -1939,6 +1968,87 @@ export const ChatWorkspace: React.FC = () => {
         </div>
       )}
 
+      {/* Above-Composer Queued Follow-up Messages Strip */}
+      {currentQueuedChats.length > 0 && activeSessionId && (
+        <div className="cw-step-enter relative z-10 mb-2 rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-surface)]/90 px-3.5 py-2 backdrop-blur-xl">
+          <div className="divide-y divide-[var(--cw-border)]/60">
+            {currentQueuedChats.map((qItem, idx) => {
+              const previewText = (qItem.rawInput || qItem.payload.content)
+                .replace(/\s+/g, ' ')
+                .trim();
+              const attCount = qItem.payload.attachments?.length || 0;
+              return (
+                <div
+                  key={qItem.id}
+                  className="flex items-center justify-between gap-2.5 py-1.5 first:pt-0.5 last:pb-0.5"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="shrink-0 rounded-md bg-[var(--cw-card-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--cw-text-muted)]">
+                      {currentQueuedChats.length > 1 ? `排队 ${idx + 1}` : '排队待发'}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-[12.5px] text-[var(--cw-text)]">
+                      {previewText || '（附件消息）'}
+                    </span>
+                    {attCount > 0 && (
+                      <span className="shrink-0 rounded bg-[var(--cw-card-soft)] px-1.5 py-0.5 text-[10px] text-[var(--cw-text-faint)]">
+                        +{attCount} 附件
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const popped = removeQueuedChat(activeSessionId, qItem.id);
+                        if (!popped) return;
+                        setInput((prev) =>
+                          prev.trim()
+                            ? `${popped.rawInput}\n${prev}`
+                            : popped.rawInput
+                        );
+                        if (popped.payload.attachments?.length) {
+                          setAttachments((prev) => [
+                            ...popped.payload.attachments!,
+                            ...prev,
+                          ]);
+                        }
+                        requestAnimationFrame(() => textareaRef.current?.focus());
+                      }}
+                      title="取回输入框重新编辑"
+                      className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void sendQueuedChatNow(activeSessionId, qItem.id)}
+                      title={
+                        isSending
+                          ? '停止当前执行并立即插队发送此条'
+                          : '立即发送此条排队消息'
+                      }
+                      className="inline-flex h-6 items-center gap-0.5 rounded-lg bg-[var(--cw-card-soft)] px-2 text-[11px] font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-active-pill)]"
+                    >
+                      <ArrowUp className="h-3 w-3" />
+                      <span>{isSending ? '插队' : '发送'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeQueuedChat(activeSessionId, qItem.id)}
+                      title="移出队列"
+                      className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--cw-text-faint)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Floating Glass Input Shell */}
       <div
         className="cw-composer-shell relative z-10 rounded-[22px] p-3.5 transition focus-within:ring-1 focus-within:ring-sky-400/50"
@@ -2483,21 +2593,41 @@ export const ChatWorkspace: React.FC = () => {
             )}
 
             {isSending ? (
-              <button
-                type="button"
-                onClick={() => activeSessionId && void cancelSession(activeSessionId)}
-                className="flex h-7 w-7 items-center justify-center rounded-full bg-rose-500 text-white transition hover:bg-rose-400"
-                title="停止"
-              >
-                <Square className="h-3 w-3 fill-current" />
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => activeSessionId && void cancelSession(activeSessionId)}
+                  className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
+                    !draftTask && activeSessionId && hasSendableInput
+                      ? 'border border-rose-500/30 bg-rose-500/12 text-rose-500 hover:bg-rose-500 hover:text-white'
+                      : 'bg-rose-500 text-white hover:bg-rose-400'
+                  }`}
+                  title="停止当前任务"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                </button>
+                {!draftTask &&
+                  activeSessionId &&
+                  hasSendableInput &&
+                  !uploadingFiles &&
+                  !isReadOnlyShift &&
+                  !memberSubmitBlockedReason && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSend()}
+                      className="inline-flex h-7 items-center gap-1 rounded-full bg-[var(--cw-text)] px-2.5 text-[11.5px] font-medium text-[var(--cw-bg)] transition hover:opacity-90"
+                      title="加入排队队列 (Enter)，当前回复完成后自动接着发"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" />
+                      <span>排队</span>
+                    </button>
+                  )}
+              </div>
             ) : (
               <button
                 type="button"
                 disabled={
-                  (!input.trim() &&
-                    attachments.length === 0 &&
-                    currentPickedElements.length === 0) ||
+                  !hasSendableInput ||
                   uploadingFiles ||
                   isReadOnlyShift ||
                   Boolean(memberSubmitBlockedReason)
@@ -2576,6 +2706,14 @@ export const ChatWorkspace: React.FC = () => {
                   working={tabSess.status === 'running'}
                 />
                 <span className="truncate">{tabTitle}</span>
+                {(queuedChatsBySession[tabSess.id]?.length || 0) > 0 && (
+                  <span
+                    title={`有 ${queuedChatsBySession[tabSess.id].length} 条排队消息待发`}
+                    className="shrink-0 rounded-full bg-[var(--cw-card-soft)] px-1.5 text-[10px] font-medium tabular-nums text-[var(--cw-text-muted)]"
+                  >
+                    +{queuedChatsBySession[tabSess.id].length}
+                  </span>
+                )}
                 {tabSess.pmoRole === 'archived_readonly' && (
                   <span className="shrink-0 rounded bg-[var(--cw-card-soft)] px-1 text-[9.5px] text-[var(--cw-text-faint)]">
                     旧班

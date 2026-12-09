@@ -46,6 +46,58 @@ import {
 export type NavTab = 'chat' | 'board' | 'ideas' | 'roles' | 'skills' | 'engines' | 'delivery';
 export type RightPaneTab = 'overview' | 'review' | 'side_ask';
 
+export interface SendChatPayload {
+  content: string;
+  publishedAgentId?: string;
+  execNodeId?: string;
+  roleId?: string;
+  engineOverride?: string;
+  modelOverride?: string;
+  effortOverride?: string;
+  permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
+  attachments?: ChatAttachment[];
+}
+
+export interface QueuedChatItem {
+  id: string;
+  sessionId: string;
+  payload: SendChatPayload;
+  rawInput: string;
+  queuedAt: number;
+}
+
+const QUEUED_CHATS_STORAGE_KEY = 'covestack-queued-chats-v1';
+const drainingQueueSessions = new Set<string>();
+const manualCancelAtBySession = new Map<string, number>();
+
+function loadStoredQueuedChats(): Record<string, QueuedChatItem[]> {
+  try {
+    const raw = localStorage.getItem(QUEUED_CHATS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistQueuedChats(map: Record<string, QueuedChatItem[]>): void {
+  try {
+    const cleaned: Record<string, QueuedChatItem[]> = {};
+    for (const [sid, list] of Object.entries(map)) {
+      if (Array.isArray(list) && list.length > 0) {
+        cleaned[sid] = list;
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      localStorage.setItem(QUEUED_CHATS_STORAGE_KEY, JSON.stringify(cleaned));
+    } else {
+      localStorage.removeItem(QUEUED_CHATS_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 function formatUpdateApiError(err: unknown, fallback: string): string {
   const msg = err instanceof Error ? err.message : fallback;
   if (/404/.test(msg)) {
@@ -190,6 +242,7 @@ interface CoveState {
   streamingBySession: Record<string, StreamingDraft | null>;
   planBySession: Record<string, PlanItem[]>;
   sendingSessionIds: Record<string, boolean>;
+  queuedChatsBySession: Record<string, QueuedChatItem[]>;
 
   activeDecisionModal: Decision | null;
   editingRole: Role | null;
@@ -297,20 +350,11 @@ interface CoveState {
   deleteSession: (sessionId: string) => Promise<void>;
   cleanupEmptySessions: () => Promise<number>;
   ensureSideAskSession: () => Promise<string>;
-  sendChat: (
-    sessionId: string,
-    payload: {
-      content: string;
-      publishedAgentId?: string;
-      execNodeId?: string;
-      roleId?: string;
-      engineOverride?: string;
-      modelOverride?: string;
-      effortOverride?: string;
-      permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
-      attachments?: ChatAttachment[];
-    }
-  ) => Promise<void>;
+  sendChat: (sessionId: string, payload: SendChatPayload) => Promise<void>;
+  enqueueChat: (sessionId: string, payload: SendChatPayload, rawInput?: string) => void;
+  removeQueuedChat: (sessionId: string, itemId: string) => QueuedChatItem | null;
+  sendQueuedChatNow: (sessionId: string, itemId: string) => Promise<void>;
+  drainNextQueuedChat: (sessionId: string) => Promise<void>;
   compactSession: (sessionId: string) => Promise<void>;
   cancelSession: (sessionId: string) => Promise<void>;
   connectWs: () => () => void;
@@ -376,6 +420,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   streamingBySession: {},
   planBySession: {},
   sendingSessionIds: {},
+  queuedChatsBySession: loadStoredQueuedChats(),
 
   activeDecisionModal: null,
   editingRole: null,
@@ -1260,10 +1305,14 @@ export const useCoveStore = create<CoveState>((set, get) => ({
       const filteredTabs = archived ? curTabs.filter((id) => id !== sessionId) : curTabs;
       const nextTabs =
         filteredTabs.length > 0 ? filteredTabs : nextActiveId ? [nextActiveId] : [];
+      const nextQueued = { ...s.queuedChatsBySession };
+      delete nextQueued[sessionId];
+      persistQueuedChats(nextQueued);
       return {
         sessions: nextSessions,
         activeSessionId: nextActiveId,
         openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+        queuedChatsBySession: nextQueued,
       };
     });
   },
@@ -1285,10 +1334,14 @@ export const useCoveStore = create<CoveState>((set, get) => ({
       const filteredTabs = (s.openTabIdsByProject[pid] || []).filter((id) => id !== sessionId);
       const nextTabs =
         filteredTabs.length > 0 ? filteredTabs : nextActiveId ? [nextActiveId] : [];
+      const nextQueued = { ...s.queuedChatsBySession };
+      delete nextQueued[sessionId];
+      persistQueuedChats(nextQueued);
       return {
         sessions: nextSessions,
         activeSessionId: nextActiveId,
         openTabIdsByProject: { ...s.openTabIdsByProject, [pid]: nextTabs },
+        queuedChatsBySession: nextQueued,
       };
     });
     if (switchedToId && !get().messagesBySession[switchedToId]) {
@@ -1343,7 +1396,41 @@ export const useCoveStore = create<CoveState>((set, get) => ({
     return created.id;
   },
 
-  sendChat: async (sessionId, payload) => {
+  sendChat: async (sessionId, rawPayload) => {
+    manualCancelAtBySession.delete(sessionId);
+    let payload = rawPayload;
+    if (!payload.engineOverride && !payload.modelOverride) {
+      try {
+        const rawPrefs = localStorage.getItem('covestack-session-model-prefs-v1');
+        const parsedPrefs = rawPrefs
+          ? (JSON.parse(rawPrefs) as Record<
+              string,
+              { engineId?: string; model?: string; effort?: string }
+            >)
+          : {};
+        const saved =
+          parsedPrefs[sessionId] ||
+          (sessionId === get().sideAskSessionId ? parsedPrefs[get().activeSessionId] : undefined);
+        if (saved?.engineId) {
+          const savedEng = get().engines.find((e) => e.id === saved.engineId);
+          if (
+            savedEng &&
+            savedEng.id !== 'mock' &&
+            (savedEng.healthStatus === 'ok' || savedEng.healthStatus === 'rate_limited')
+          ) {
+            payload = {
+              ...payload,
+              engineOverride: saved.engineId,
+              modelOverride: saved.model || payload.modelOverride,
+              effortOverride:
+                payload.effortOverride ?? (saved.effort || undefined),
+            };
+          }
+        }
+      } catch {
+        // ignore storage parse error
+      }
+    }
     const now = Date.now();
     const optimisticId = `optimistic-${now}`;
     const optimisticMsg: ChatMessage = {
@@ -1405,8 +1492,10 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         messagesBySession: { ...s.messagesBySession, [sessionId]: msgs },
         sessions,
         streamingBySession: { ...s.streamingBySession, [sessionId]: null },
+        sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: false },
       }));
       await Promise.all([get().refreshBoard(), get().refreshEnginesAndQuota()]);
+      void get().drainNextQueuedChat(sessionId);
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : '发送失败');
       const refreshedMsgs = await api.getMessages(sessionId).catch(() => null);
@@ -1428,6 +1517,97 @@ export const useCoveStore = create<CoveState>((set, get) => ({
     }
   },
 
+  enqueueChat: (sessionId, payload, rawInput) => {
+    const item: QueuedChatItem = {
+      id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      sessionId,
+      payload,
+      rawInput: rawInput ?? payload.content,
+      queuedAt: Date.now(),
+    };
+    set((s) => {
+      const nextList = [...(s.queuedChatsBySession[sessionId] || []), item];
+      const nextMap = { ...s.queuedChatsBySession, [sessionId]: nextList };
+      persistQueuedChats(nextMap);
+      return { queuedChatsBySession: nextMap };
+    });
+  },
+
+  removeQueuedChat: (sessionId, itemId) => {
+    let removed: QueuedChatItem | null = null;
+    set((s) => {
+      const cur = s.queuedChatsBySession[sessionId] || [];
+      removed = cur.find((x) => x.id === itemId) || null;
+      const nextList = cur.filter((x) => x.id !== itemId);
+      const nextMap = { ...s.queuedChatsBySession };
+      if (nextList.length > 0) {
+        nextMap[sessionId] = nextList;
+      } else {
+        delete nextMap[sessionId];
+      }
+      persistQueuedChats(nextMap);
+      return { queuedChatsBySession: nextMap };
+    });
+    return removed;
+  },
+
+  sendQueuedChatNow: async (sessionId, itemId) => {
+    const item = get().removeQueuedChat(sessionId, itemId);
+    if (!item) return;
+    const sess = get().sessions.find((x) => x.id === sessionId);
+    const currentlyBusy =
+      Boolean(get().sendingSessionIds[sessionId]) ||
+      Boolean(get().streamingBySession[sessionId]) ||
+      sess?.status === 'running';
+    if (currentlyBusy) {
+      manualCancelAtBySession.set(sessionId, Date.now());
+      await api.cancelSession(sessionId).catch(() => {});
+      set((s) => ({
+        sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: false },
+        streamingBySession: { ...s.streamingBySession, [sessionId]: null },
+      }));
+    }
+    manualCancelAtBySession.delete(sessionId);
+    await get().sendChat(sessionId, item.payload);
+  },
+
+  drainNextQueuedChat: async (sessionId) => {
+    if (drainingQueueSessions.has(sessionId)) return;
+    const cancelledAt = manualCancelAtBySession.get(sessionId) || 0;
+    if (Date.now() - cancelledAt < 4000) {
+      return;
+    }
+    const queue = get().queuedChatsBySession[sessionId] || [];
+    if (queue.length === 0) return;
+
+    const sess = get().sessions.find((x) => x.id === sessionId);
+    if (
+      Boolean(get().sendingSessionIds[sessionId]) ||
+      Boolean(get().streamingBySession[sessionId]) ||
+      sess?.status === 'running'
+    ) {
+      return;
+    }
+
+    // Hold queue if the session's linked goal is explicitly waiting on a blocking human decision card
+    if (sess?.goalId) {
+      const linkedGoal = get().goals.find((g) => g.id === sess.goalId);
+      if (linkedGoal?.status === 'needs_decision') {
+        return;
+      }
+    }
+
+    drainingQueueSessions.add(sessionId);
+    try {
+      const nextItem = get().removeQueuedChat(sessionId, queue[0].id);
+      if (nextItem) {
+        await get().sendChat(sessionId, nextItem.payload);
+      }
+    } finally {
+      drainingQueueSessions.delete(sessionId);
+    }
+  },
+
   compactSession: async (sessionId) => {
     const res = await api.compactSession(sessionId);
     const msgs = await api.getMessages(sessionId);
@@ -1439,12 +1619,18 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   },
 
   cancelSession: async (sessionId) => {
+    manualCancelAtBySession.set(sessionId, Date.now());
     await api.cancelSession(sessionId);
     set((s) => ({
       sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: false },
       streamingBySession: { ...s.streamingBySession, [sessionId]: null },
     }));
-    get().showToast('已停止当前任务');
+    const remainingQueued = (get().queuedChatsBySession[sessionId] || []).length;
+    get().showToast(
+      remainingQueued > 0
+        ? `已停止当前任务（队列中 ${remainingQueued} 条消息已暂停，可随时点击发送）`
+        : '已停止当前任务'
+    );
   },
 
   refreshUpdateState: async () => {
@@ -1729,6 +1915,10 @@ export const useCoveStore = create<CoveState>((set, get) => ({
                 void get().refreshBoard();
                 void get().refreshEnginesAndQuota();
                 void get().refreshRoles();
+                // Automatically dispatch the next queued message once the current turn finishes
+                setTimeout(() => {
+                  void get().drainNextQueuedChat(updated.id);
+                }, 120);
               }
               break;
             }
