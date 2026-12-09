@@ -1473,6 +1473,24 @@ export class PmoOrchestrator {
   ): ChatMessage | null {
     const primary = this.getPrimaryPmoSession(projectId);
     if (!primary) return null;
+    const lastRow = this.db
+      .prepare(
+        `SELECT id, sender_type, content, created_at FROM messages WHERE session_id = ? ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(primary.id) as
+      | { id: string; sender_type: string; content: string; created_at: number }
+      | undefined;
+    if (
+      lastRow &&
+      lastRow.sender_type === 'system' &&
+      lastRow.content === text &&
+      Date.now() - Number(lastRow.created_at) < 90_000
+    ) {
+      const existing = this.db
+        .prepare('SELECT * FROM messages WHERE id = ?')
+        .get(lastRow.id) as Record<string, unknown>;
+      return mapMessageRow(existing);
+    }
     return this.insertMessage({
       sessionId: primary.id,
       senderType: 'system',

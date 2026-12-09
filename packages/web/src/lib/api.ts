@@ -660,16 +660,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ deleteBranch }),
     }),
-  mergeWorktreeLocal: (worktreeId: string, commitMessage?: string) =>
-    request<{
+  mergeWorktreeLocal: (
+    worktreeId: string,
+    opts?: { commitMessage?: string; autoStash?: boolean } | string
+  ) => {
+    const body =
+      typeof opts === 'string'
+        ? { commitMessage: opts }
+        : { commitMessage: opts?.commitMessage, autoStash: opts?.autoStash };
+    return request<{
       worktree: WorktreeRecord;
       mergedBranch: string;
       targetBranch: string;
       commitSha: string;
+      autoStashed?: boolean;
+      stashRestored?: boolean;
     }>(`/api/worktrees/${worktreeId}/merge-local`, {
       method: 'POST',
-      body: JSON.stringify({ commitMessage }),
-    }),
+      body: JSON.stringify(body),
+    });
+  },
 
   getEngines: () => request<EngineConfig[]>('/api/engines'),
   checkEngines: () => request<EngineConfig[]>('/api/engines/check', { method: 'POST' }),

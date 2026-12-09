@@ -345,7 +345,7 @@ interface CoveState {
   rotatePrimaryPmo: () => Promise<void>;
   summonTaskGenie: (goalId: string, roleId: string) => Promise<void>;
   handoffNextStage: (goalId: string) => Promise<void>;
-  mergeWorktreeLocal: (worktreeId: string) => Promise<void>;
+  mergeWorktreeLocal: (worktreeId: string, opts?: { autoStash?: boolean }) => Promise<void>;
   createNewTaskSession: (goalId?: string) => Promise<void>;
   renameSession: (sessionId: string, title: string) => Promise<void>;
   archiveSession: (sessionId: string, archived: boolean) => Promise<void>;
@@ -1243,14 +1243,19 @@ export const useCoveStore = create<CoveState>((set, get) => ({
     }
   },
 
-  mergeWorktreeLocal: async (worktreeId) => {
+  mergeWorktreeLocal: async (worktreeId, opts) => {
     try {
-      const res = await api.mergeWorktreeLocal(worktreeId);
+      const res = await api.mergeWorktreeLocal(worktreeId, { autoStash: opts?.autoStash });
       await get().refreshBoard();
       const pid = get().activeProjectId;
       const sessions = await api.getSessions(pid);
       set({ sessions });
-      get().showToast(`已合并 ${res.mergedBranch} → ${res.targetBranch} (${res.commitSha})`);
+      const stashNote = res.autoStashed
+        ? res.stashRestored
+          ? '（已自动暂存并恢复本地未提交改动）'
+          : '（本地改动已保留在 git stash）'
+        : '';
+      get().showToast(`已合并 ${res.mergedBranch} → ${res.targetBranch} (${res.commitSha})${stashNote}`);
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : 'Worktree 合并失败');
     }

@@ -364,6 +364,7 @@ export interface MergeWorktreeOptions {
   worktreeId: string;
   repoPath: string;
   commitMessage?: string;
+  autoStash?: boolean;
 }
 
 export interface MergeWorktreeResult {
@@ -371,6 +372,8 @@ export interface MergeWorktreeResult {
   mergedBranch: string;
   targetBranch: string;
   commitSha: string;
+  autoStashed?: boolean;
+  stashRestored?: boolean;
 }
 
 export async function mergeWorktreeToLocal(
@@ -430,8 +433,18 @@ export async function mergeWorktreeToLocal(
   }
 
   const hostStatus = await runGit(opts.repoPath, ['status', '--porcelain', '--untracked-files=no']);
-  if (hostStatus.stdout.trim()) {
+  const hostDirty = Boolean(hostStatus.stdout.trim());
+  if (hostDirty && !opts.autoStash) {
     throw new Error('主工作区存在未提交改动，为防止污染本地现场已拒绝直接合并，请先提交/暂存主目录改动或改用创建 PR');
+  }
+
+  let stashed = false;
+  if (hostDirty && opts.autoStash) {
+    const stashMsg = `cove-merge-autostash-${wt.id}-${Date.now()}`;
+    const beforeRef = (await runGit(opts.repoPath, ['rev-parse', '-q', '--verify', 'refs/stash']).catch(() => ({ stdout: '' }))).stdout.trim();
+    await runGit(opts.repoPath, ['stash', 'push', '-m', stashMsg]);
+    const afterRef = (await runGit(opts.repoPath, ['rev-parse', '-q', '--verify', 'refs/stash']).catch(() => ({ stdout: '' }))).stdout.trim();
+    stashed = Boolean(afterRef && afterRef !== beforeRef);
   }
 
   // Commit any dirty changes inside the isolated worktree first
@@ -459,8 +472,23 @@ export async function mergeWorktreeToLocal(
     } catch {
       // ignore if merge hadn't started
     }
+    if (stashed) {
+      await runGit(opts.repoPath, ['stash', 'pop']).catch(() => {});
+    }
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(`Worktree 合并至本地分支「${targetBranch}」失败或存在冲突，已安全回滚：${detail}`);
+  }
+
+  let stashRestored = false;
+  if (stashed) {
+    try {
+      await runGit(opts.repoPath, ['stash', 'pop']);
+      stashRestored = true;
+    } catch {
+      // Keep stash entry safe in git stash list if pop conflicts with newly merged code
+      await runGit(opts.repoPath, ['checkout', '--', '.']).catch(() => {});
+      stashRestored = false;
+    }
   }
 
   const { stdout: shaOut } = await runGit(opts.repoPath, ['rev-parse', '--short', 'HEAD']);
@@ -486,5 +514,6 @@ export async function mergeWorktreeToLocal(
     mergedBranch: wt.branchName,
     targetBranch,
     commitSha: shaOut.trim(),
+    ...(stashed ? { autoStashed: true, stashRestored } : {}),
   };
 }

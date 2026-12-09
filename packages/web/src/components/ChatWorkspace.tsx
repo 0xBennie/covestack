@@ -151,6 +151,7 @@ export const ChatWorkspace: React.FC = () => {
     refreshCoopState,
     rightPaneOpen,
     setRightPaneOpen,
+    setRightPaneTab,
     sidebarCollapsed,
     toggleSidebarCollapsed,
     openTabIdsByProject,
@@ -1400,18 +1401,212 @@ export const ChatWorkspace: React.FC = () => {
     if (msg.metadata?.kind === 'auto_resume_notice') {
       return (
         <div key={msg.id} className="flex justify-center">
-          <div className="inline-flex max-w-2xl items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-3.5 py-1 text-[11.5px] text-sky-300">
-            <RotateCw className="h-3 w-3 shrink-0 text-sky-400" />
+          <div className="inline-flex max-w-2xl items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-3.5 py-1 text-[11.5px] text-sky-600 dark:text-sky-300">
+            <RotateCw className="h-3 w-3 shrink-0 text-sky-500 dark:text-sky-400" />
             <MarkdownContent content={msg.content} className="text-[11.5px]" />
           </div>
         </div>
       );
     }
 
+    // Worktree Merge & Conflict Cards (clean Apple glass card with 1-click resolution actions)
+    const metaEvent = typeof msg.metadata?.event === 'string' ? msg.metadata.event : '';
+    const legacyMergeConflictMatch = msg.content.match(
+      /^(?:⚠️\s*)?(?:Worktree\s*)?分支\s*`([^`]+)`\s*(?:合并到本地失败或出现冲突|暂未直接合并)：([\s\S]+)$/
+    );
+    const legacyMergeOkMatch = msg.content.match(
+      /^(?:✅\s*)?(?:Worktree\s*)?分支\s*`([^`]+)`\s*已合并(?:回|至)本地\s*`([^`]+)`\s*\(([^)]+)\)(.*)$/
+    );
+
+    if (metaEvent === 'worktree_conflict' || legacyMergeConflictMatch) {
+      const branchName =
+        (typeof msg.metadata?.branchName === 'string' && msg.metadata.branchName) ||
+        legacyMergeConflictMatch?.[1] ||
+        '工作树分支';
+      const rawDetail =
+        (typeof msg.metadata?.detail === 'string' && msg.metadata.detail) ||
+        legacyMergeConflictMatch?.[2]?.trim() ||
+        msg.content.replace(/^(?:⚠️\s*)?/, '').trim();
+      const wtId = typeof msg.metadata?.worktreeId === 'string' ? msg.metadata.worktreeId : '';
+      const goalId = typeof msg.metadata?.goalId === 'string' ? msg.metadata.goalId : '';
+      const matchedWt =
+        (wtId ? worktrees.find((w) => w.id === wtId && w.status === 'active') : undefined) ||
+        worktrees.find((w) => w.branchName === branchName && w.status === 'active');
+      const linkedGoalTitle =
+        (goalId ? goals.find((g) => g.id === goalId)?.title : undefined) ||
+        (matchedWt?.goalId ? goals.find((g) => g.id === matchedWt.goalId)?.title : undefined) ||
+        '';
+      const isDirtyHost =
+        msg.metadata?.reason === 'dirty_host' || /主工作区存在未提交改动/.test(rawDetail);
+      const isAlreadyResolved = !matchedWt;
+
+      const friendlyHint = isAlreadyResolved
+        ? '该工作树分支已完成合流或清理归档，无需重复处理。'
+        : isDirtyHost
+          ? '主工作区当前有未提交的本地修改，为保护现场暂未直接写入。可一键「自动暂存并合并」（合完自动恢复你的本地修改），或交由 PMO 统筹收口。'
+          : rawDetail;
+
+      return (
+        <div key={msg.id} className="flex justify-center">
+          <div className="cw-glass w-full max-w-2xl rounded-2xl px-4 py-3 text-xs transition hover:border-[var(--cw-border-strong)]">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <div
+                  className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${
+                    isAlreadyResolved
+                      ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                      : 'bg-amber-500/12 text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {isAlreadyResolved ? (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <GitMerge className="h-3.5 w-3.5" />
+                  )}
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[12.5px] font-semibold text-[var(--cw-text)]">
+                      {isAlreadyResolved
+                        ? '分支合流已收口'
+                        : isDirtyHost
+                          ? '主目录有未提交修改 · 已保护拦截'
+                          : '分支合并需协调'}
+                    </span>
+                    <code className="rounded-md border border-[var(--cw-border)] bg-[var(--cw-card-soft)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--cw-text-muted)]">
+                      {branchName}
+                    </code>
+                    {linkedGoalTitle && (
+                      <span
+                        title={linkedGoalTitle}
+                        className="max-w-[240px] truncate text-[11px] text-[var(--cw-text-faint)]"
+                      >
+                        · {linkedGoalTitle}
+                      </span>
+                    )}
+                  </div>
+
+                  <p className="mt-1 leading-relaxed text-[12px] text-[var(--cw-text-muted)]">
+                    {friendlyHint}
+                  </p>
+
+                  {!isAlreadyResolved && matchedWt && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      {isDirtyHost && (
+                        <button
+                          type="button"
+                          disabled={mergingWt}
+                          onClick={async () => {
+                            setMergingWt(true);
+                            try {
+                              await mergeWorktreeLocal(matchedWt.id, { autoStash: true });
+                            } finally {
+                              setMergingWt(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cw-text)] px-3 py-1.5 text-[11px] font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-40"
+                        >
+                          <GitMerge className="h-3 w-3" />
+                          <span>{mergingWt ? '暂存合并中…' : '自动暂存并安全合并'}</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRightPaneOpen(true);
+                          setRightPaneTab('review');
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
+                      >
+                        <GitCompare className="h-3 w-3" />
+                        <span>查看 Diff</span>
+                      </button>
+
+                      {activeSessionId && (
+                        <button
+                          type="button"
+                          disabled={isSending}
+                          onClick={() => {
+                            void sendChat(activeSessionId, {
+                              content: `请帮我安全收口主仓未提交改动或解决冲突，并将工作树分支 ${branchName} 合并回当前分支，跑通验证后汇报。`,
+                              roleId: 'role-pmo',
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)] disabled:opacity-40"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          <span>交给项目经理处理</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (metaEvent === 'worktree_merged' || legacyMergeOkMatch) {
+      const branchName =
+        (typeof msg.metadata?.branchName === 'string' && msg.metadata.branchName) ||
+        legacyMergeOkMatch?.[1] ||
+        '';
+      const targetBranch =
+        (typeof msg.metadata?.targetBranch === 'string' && msg.metadata.targetBranch) ||
+        legacyMergeOkMatch?.[2] ||
+        '本地主干';
+      const commitSha =
+        (typeof msg.metadata?.commitSha === 'string' && msg.metadata.commitSha) ||
+        legacyMergeOkMatch?.[3] ||
+        '';
+      return (
+        <div key={msg.id} className="flex justify-center">
+          <div className="cw-glass inline-flex max-w-2xl flex-wrap items-center gap-2 rounded-xl px-3.5 py-2 text-[11.5px] text-[var(--cw-text-muted)]">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+            <span>已合并分支</span>
+            {branchName && (
+              <code className="rounded-md bg-[var(--cw-card-soft)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--cw-text)]">
+                {branchName}
+              </code>
+            )}
+            <span>→</span>
+            <code className="rounded-md bg-[var(--cw-card-soft)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--cw-text)]">
+              {targetBranch}
+            </code>
+            {commitSha && (
+              <span className="font-mono text-[10.5px] text-[var(--cw-text-faint)]">
+                ({commitSha})
+              </span>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    const strippedSystemText = msg.content.replace(/^(?:⚠️|🚨|✅|ℹ️|🌿|⏸️)\s*/u, '').trim();
+    const isWarnSystem = /^(?:⚠️|🚨)/.test(msg.content.trim()) || msg.metadata?.kind === 'chat_error';
+    const isSuccessSystem = /^✅/.test(msg.content.trim());
+    const isMultiLineSystem = strippedSystemText.length > 68 || strippedSystemText.includes('\n');
+
     return (
       <div key={msg.id} className="flex justify-center">
-        <div className="max-w-2xl rounded-full bg-[var(--cw-card-soft)] px-3.5 py-1 text-[11.5px] text-[var(--cw-text-muted)]">
-          <MarkdownContent content={msg.content} className="text-[11.5px]" />
+        <div
+          className={`cw-glass flex max-w-2xl items-start gap-2 ${
+            isMultiLineSystem ? 'w-full rounded-2xl px-4 py-2.5' : 'rounded-xl px-3.5 py-1.5'
+          } text-[11.5px] text-[var(--cw-text-muted)]`}
+        >
+          {isWarnSystem ? (
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+          ) : isSuccessSystem ? (
+            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+          ) : null}
+          <div className="min-w-0 flex-1 leading-relaxed">
+            <MarkdownContent content={strippedSystemText} className="text-[11.5px]" />
+          </div>
         </div>
       </div>
     );
@@ -3033,7 +3228,16 @@ export const ChatWorkspace: React.FC = () => {
           {/* Message Stream */}
           <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
             <div className="mx-auto max-w-3xl space-y-5">
-              {messages.map((msg) => {
+              {messages.map((msg, idx) => {
+                // Deduplicate adjacent identical system messages so repeated clicks don't spam the stream
+                if (
+                  msg.senderType === 'system' &&
+                  idx > 0 &&
+                  messages[idx - 1].senderType === 'system' &&
+                  messages[idx - 1].content === msg.content
+                ) {
+                  return null;
+                }
                 // Pending question cards are pinned to the bottom (see below) so they never get buried above later replies
                 if (isPendingQuestionCard(msg)) return null;
                 if (msg.senderType === 'user') {

@@ -1697,6 +1697,7 @@ export function createDaemonRuntime(options: {
       commitMessage?: string;
       decisionId?: string;
       sessionId?: string;
+      autoStash?: boolean;
     };
     const isAgentActor = req.headers['x-cove-actor'] === 'agent';
 
@@ -1733,23 +1734,44 @@ export function createDaemonRuntime(options: {
           worktreeId: wtId,
           repoPath: project.repoPath,
           commitMessage: typeof body.commitMessage === 'string' ? body.commitMessage : undefined,
+          autoStash: body.autoStash === true,
         })
       );
+      const stashNote = result.autoStashed
+        ? result.stashRestored
+          ? '（已自动暂存并恢复本地未提交改动）'
+          : '（本地未提交改动已安全保留在 git stash 中，避免冲突覆盖）'
+        : '';
       pmo.notifyPrimaryPmo(
         project.id,
-        `✅ Worktree 分支 \`${result.mergedBranch}\` 已合并回本地 \`${result.targetBranch}\` (${result.commitSha})。`,
-        { worktreeId: wtId, goalId: wt.goalId ?? null, event: 'worktree_merged' }
+        `分支 \`${result.mergedBranch}\` 已合并至本地 \`${result.targetBranch}\` (${result.commitSha})${stashNote}`,
+        {
+          worktreeId: wtId,
+          branchName: result.mergedBranch,
+          targetBranch: result.targetBranch,
+          commitSha: result.commitSha,
+          goalId: wt.goalId ?? null,
+          event: 'worktree_merged',
+        }
       );
       broadcast({ type: 'board:updated', payload: { projectId: project.id } });
       res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Merge failed';
+      const isDirtyHost = /主工作区存在未提交改动/.test(msg);
       pmo.notifyPrimaryPmo(
         project.id,
-        `⚠️ Worktree 分支 \`${wt.branchName}\` 合并到本地失败或出现冲突：${msg}`,
-        { worktreeId: wtId, goalId: wt.goalId ?? null, event: 'worktree_conflict' }
+        `分支 \`${wt.branchName}\` 暂未直接合并：${msg}`,
+        {
+          worktreeId: wtId,
+          branchName: wt.branchName,
+          goalId: wt.goalId ?? null,
+          reason: isDirtyHost ? 'dirty_host' : 'merge_conflict',
+          detail: msg,
+          event: 'worktree_conflict',
+        }
       );
-      res.status(409).json({ error: msg });
+      res.status(409).json({ error: msg, reason: isDirtyHost ? 'dirty_host' : 'merge_conflict' });
     }
   });
 
