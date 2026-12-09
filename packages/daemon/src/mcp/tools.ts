@@ -669,13 +669,19 @@ export function createCoveMcpServer(context: CoveMcpContext): McpServer {
         .string()
         .optional()
         .describe('当分支包含破坏性数据库变更时必填：已批准（approved）的人类决策卡 ID'),
+      autoStash: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe('主工作区存在未提交本地修改时，自动 git stash 暂存并在合并完成后恢复（默认 true）'),
     },
-    async ({ worktreeId, commitMessage, decisionId }) => {
+    async ({ worktreeId, commitMessage, decisionId, autoStash }) => {
       const data = await api(`/api/worktrees/${encodeURIComponent(worktreeId)}/merge-local`, {
         method: 'POST',
         body: JSON.stringify({
           commitMessage,
           decisionId,
+          autoStash: autoStash !== false,
           sessionId: context.defaultSessionId,
         }),
       });

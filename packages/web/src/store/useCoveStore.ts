@@ -1540,33 +1540,44 @@ export const useCoveStore = create<CoveState>((set, get) => ({
     const pendingRoleId =
       payload.roleId || get().sessions.find((s) => s.id === sessionId)?.roleId || 'role-pmo';
 
-    set((s) => ({
-      sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: true },
-      messagesBySession: {
-        ...s.messagesBySession,
-        [sessionId]: [...(s.messagesBySession[sessionId] || []), optimisticMsg],
-      },
-      streamingBySession: {
-        ...s.streamingBySession,
-        [sessionId]: {
-          runId: '__pending__',
-          sessionId,
-          roleId: pendingRoleId,
-          text: '',
-          steps: [
-            {
-              id: `init-${now}`,
-              kind: 'thinking',
-              label: '正在分析请求与上下文',
-              timestamp: now,
-            },
-          ],
-          subagents: [],
-          startedAt: now,
-          tokensPerSec: 0,
+    set((s) => {
+      const prevPlan = s.planBySession[sessionId];
+      const shouldClearCompletedPlan =
+        Array.isArray(prevPlan) &&
+        prevPlan.length > 0 &&
+        prevPlan.every((item) => item.status === 'completed');
+      const nextPlanBySession = shouldClearCompletedPlan
+        ? Object.fromEntries(Object.entries(s.planBySession).filter(([k]) => k !== sessionId))
+        : s.planBySession;
+      return {
+        sendingSessionIds: { ...s.sendingSessionIds, [sessionId]: true },
+        planBySession: nextPlanBySession,
+        messagesBySession: {
+          ...s.messagesBySession,
+          [sessionId]: [...(s.messagesBySession[sessionId] || []), optimisticMsg],
         },
-      },
-    }));
+        streamingBySession: {
+          ...s.streamingBySession,
+          [sessionId]: {
+            runId: '__pending__',
+            sessionId,
+            roleId: pendingRoleId,
+            text: '',
+            steps: [
+              {
+                id: `init-${now}`,
+                kind: 'thinking',
+                label: '正在分析请求与上下文',
+                timestamp: now,
+              },
+            ],
+            subagents: [],
+            startedAt: now,
+            tokensPerSec: 0,
+          },
+        },
+      };
+    });
     let asyncAccepted = false;
     try {
       const res = await api.sendChat(sessionId, { ...payload, async: true });
@@ -1903,6 +1914,9 @@ export const useCoveStore = create<CoveState>((set, get) => ({
                         startedAt: isPending && prev ? prev.startedAt : Date.now(),
                         tokensPerSec: 0,
                       };
+                if (base.steps.some((existing) => existing.id === step.id)) {
+                  return {};
+                }
                 const nextSubagents = step.subagent
                   ? upsertSubagentTrace(base.subagents, step.subagent)
                   : base.subagents;

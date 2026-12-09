@@ -1367,15 +1367,45 @@ export function createDaemonRuntime(options: {
   });
 
   app.post('/api/sessions/:id/cancel', (req, res) => {
-    pmo.clearPendingRecoveryForSession(req.params.id);
+    const sid = req.params.id;
+    pmo.clearPendingRecoveryForSession(sid);
     const runs = db
-      .prepare(`SELECT id FROM task_runs WHERE session_id = ? AND status IN ('queued', 'running', 'stalled')`)
-      .all(req.params.id) as { id: string }[];
+      .prepare(
+        `SELECT id, goal_id FROM task_runs WHERE session_id = ? AND status IN ('queued', 'running', 'stalled')`
+      )
+      .all(sid) as { id: string; goal_id: string | null }[];
+    const now = Date.now();
     let cancelled = 0;
     for (const r of runs) {
-      if (workerRegistry.cancelRunAnywhere(r.id)) cancelled += 1;
+      const liveAborted = workerRegistry.cancelRunAnywhere(r.id);
+      if (liveAborted) {
+        cancelled += 1;
+      } else {
+        db.prepare(
+          `UPDATE task_runs SET status = 'cancelled', finished_at = ?, error = 'cancelled' WHERE id = ?`
+        ).run(now, r.id);
+        cancelled += 1;
+      }
+      if (r.goal_id) {
+        db.prepare(
+          `UPDATE goals SET active_run_id = NULL, runtime_health = 'idle', updated_at = ? WHERE id = ? AND active_run_id = ?`
+        ).run(now, r.goal_id, r.id);
+      }
     }
-    db.prepare('UPDATE sessions SET external_session_id = NULL WHERE id = ?').run(req.params.id);
+    db.prepare(
+      `UPDATE pmo_incidents SET status = 'resolved', updated_at = ? WHERE session_id = ? AND status = 'open'`
+    ).run(now, sid);
+    db.prepare(
+      `UPDATE sessions SET status = 'idle', external_session_id = NULL, updated_at = ? WHERE id = ?`
+    ).run(now, sid);
+    const updatedSessRow = db.prepare('SELECT * FROM sessions WHERE id = ?').get(sid) as
+      | Record<string, unknown>
+      | undefined;
+    if (updatedSessRow) {
+      const updatedSess = mapSessionRow(updatedSessRow);
+      broadcast({ type: 'session:updated', payload: { session: updatedSess } });
+      broadcast({ type: 'board:updated', payload: { projectId: updatedSess.projectId } });
+    }
     res.json({ ok: true, cancelled });
   });
 

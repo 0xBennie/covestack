@@ -50,6 +50,7 @@ import type {
   PublishedAgent,
   QuestionPromptCard,
   Role,
+  TraceStep,
 } from '@coveworker/shared';
 import { api } from '../lib/api';
 import { resolveRoleVisual } from '../lib/roleVisuals';
@@ -65,6 +66,89 @@ interface SlashMenuItem {
   description: string;
   source: string;
   insertText?: string;
+}
+
+function humanizeTraceLabel(rawLabel: string | undefined, detail?: string): string {
+  const label = (rawLabel || '').trim();
+  const det = (detail || '').trim();
+  const target = label || det;
+
+  if (/^(?:调用\s*)?manage_task$/i.test(label) || /^manage_task$/i.test(target)) {
+    return '等待后台命令完成';
+  }
+  if (/^(?:调用工具\s*)?(?:Read|read_file)$/i.test(label)) return '读取文件';
+  if (/^(?:调用工具\s*)?(?:Bash|run_command)$/i.test(label)) return '运行命令';
+  if (/^(?:调用工具\s*)?(?:Edit|Write|MultiEdit|edit_file|write_file)$/i.test(label)) {
+    return '编辑文件';
+  }
+  if (/^(?:调用工具\s*)?(?:Grep|Glob|LS)$/i.test(label)) return '检索代码';
+  if (/^coveworker\/board_read$/i.test(target)) return '读取任务看板';
+  if (/^coveworker\/plan_update$/i.test(target)) return '更新任务清单';
+  if (/^coveworker\/worktree_merge$/i.test(target)) return '合并工作树分支';
+  if (/^coveworker\/worktree_diff$/i.test(target)) return '检查工作树变更';
+  if (/^coveworker\/(?:context_read|context_publish)$/i.test(target)) return '同步任务上下文';
+  if (/^coveworker\/goal_upsert$/i.test(target)) return '更新看板目标';
+  if (/^coveworker\/(?:lead_dispatch|subagent_spawn|subagent_send|role_dispatch)$/i.test(target)) {
+    return '协同专才推进';
+  }
+  if (/^coveworker\/decision_create$/i.test(target)) return '生成拍板决策卡';
+  if (/^toolu_[A-Za-z0-9_-]+$/.test(label)) return '工具返回结果';
+  if (label.startsWith('调用 ') || label.startsWith('执行 ')) {
+    const rest = label.replace(/^(?:调用|执行)\s+/, '').trim();
+    if (/^coveworker\//i.test(rest)) return humanizeTraceLabel(rest, detail);
+  }
+  return label || '执行步骤';
+}
+
+function normalizeTraceSteps(rawSteps: TraceStep[] | undefined | null): TraceStep[] {
+  if (!rawSteps || rawSteps.length === 0) return [];
+  let list = rawSteps;
+  if (list.length >= 2 && list.length % 2 === 0) {
+    const half = list.length / 2;
+    let exactDouble = true;
+    for (let i = 0; i < half; i += 1) {
+      const a = list[i];
+      const b = list[half + i];
+      if (
+        a.kind !== b.kind ||
+        (a.label || '') !== (b.label || '') ||
+        (a.detail || '') !== (b.detail || '')
+      ) {
+        exactDouble = false;
+        break;
+      }
+    }
+    if (exactDouble) {
+      list = list.slice(0, half);
+    }
+  }
+
+  const seenIds = new Set<string>();
+  const out: TraceStep[] = [];
+  for (const step of list) {
+    if (step.id) {
+      if (seenIds.has(step.id)) continue;
+      seenIds.add(step.id);
+    }
+    const rawLabel = (step.label || '').trim();
+    const rawDetail = (step.detail || '').trim();
+    if (rawLabel === '执行 system_message' && !rawDetail) continue;
+    if (
+      /^toolu_[A-Za-z0-9_-]+$/.test(rawLabel) &&
+      !/requested permissions|requires approval|error|failed|denied/i.test(rawDetail)
+    ) {
+      continue;
+    }
+    const nextLabel = humanizeTraceLabel(rawLabel, rawDetail);
+    const nextDetail =
+      /^coveworker\/[a-z_]+$/i.test(rawDetail) && nextLabel !== '执行步骤' ? undefined : step.detail;
+    out.push({
+      ...step,
+      label: nextLabel,
+      ...(nextDetail !== undefined ? { detail: nextDetail } : { detail: undefined }),
+    });
+  }
+  return out;
 }
 
 const BUILTIN_SLASH_COMMANDS: SlashMenuItem[] = [
@@ -1633,12 +1717,18 @@ export const ChatWorkspace: React.FC = () => {
     }
 
     let strippedSystemText = msg.content.replace(/^(?:⚠️|🚨|✅|ℹ️|🌿|⏸️)\s*/u, '').trim();
-    if (/^本轮执行失败：\s*(?:interrupted|aborted)$/i.test(strippedSystemText)) {
-      strippedSystemText = '上一轮执行已中止';
+    if (/^本轮执行失败：\s*(?:interrupted|aborted|cancelled)$/i.test(strippedSystemText)) {
+      return (
+        <div key={msg.id} className="flex justify-center">
+          <span className="inline-flex items-center gap-1.5 rounded-full px-3 py-0.5 text-[11px] text-[var(--cw-text-faint)]">
+            <Square className="h-2.5 w-2.5 fill-current opacity-60" />
+            <span>已手动中止该轮执行</span>
+          </span>
+        </div>
+      );
     }
     const isWarnSystem =
-      (/^(?:⚠️|🚨)/.test(msg.content.trim()) || msg.metadata?.kind === 'chat_error') &&
-      strippedSystemText !== '上一轮执行已中止';
+      /^(?:⚠️|🚨)/.test(msg.content.trim()) || msg.metadata?.kind === 'chat_error';
     const isSuccessSystem = /^✅/.test(msg.content.trim());
     const isMultiLineSystem = strippedSystemText.length > 68 || strippedSystemText.includes('\n');
 
@@ -3379,11 +3469,12 @@ export const ChatWorkspace: React.FC = () => {
                     ? session.displayAgentName
                     : msgVisual.fallbackName);
                 const trace = msg.collapsedTrace;
+                const normalizedSteps = trace ? normalizeTraceSteps(trace.steps) : [];
                 const msgPlanItems = Array.isArray(msg.metadata?.planItems)
                   ? (msg.metadata.planItems as PlanItem[])
                   : [];
                 const hasTraceOrPlan =
-                  Boolean(trace && trace.steps.length > 0) || msgPlanItems.length > 0;
+                  normalizedSteps.length > 0 || msgPlanItems.length > 0;
                 const isTraceOpen = Boolean(expandedTraces[msg.id]);
                 const degradedNotice = msg.metadata?.degradedNotice as string | undefined;
                 const isLatestRoleTurn = msg.id === latestRoleMessageId;
@@ -3410,8 +3501,8 @@ export const ChatWorkspace: React.FC = () => {
                         >
                           <Sparkles className="h-3 w-3 text-sky-400/75 transition-transform duration-200 group-hover:scale-110" />
                           <span>
-                            {trace && trace.steps.length > 0
-                              ? `已思考 ${Math.max(1, Math.round(trace.durationMs / 1000))}s · ${trace.steps.length} 步`
+                            {trace && normalizedSteps.length > 0
+                              ? `已思考 ${Math.max(1, Math.round(trace.durationMs / 1000))}s · ${normalizedSteps.length} 步`
                               : '任务清单'}
                             {msgPlanItems.length > 0
                               ? ` · 清单 ${msgPlanItems.filter((p) => p.status === 'completed').length}/${msgPlanItems.length}`
@@ -3464,11 +3555,11 @@ export const ChatWorkspace: React.FC = () => {
                               </div>
                             </div>
                           )}
-                          {trace && trace.steps.length > 0 && (
+                          {normalizedSteps.length > 0 && (
                           <div className="relative mt-1 mb-1 ml-2.5 pl-4">
                             <div className="absolute top-1.5 bottom-1.5 left-0 w-[1.5px] rounded-full bg-[var(--cw-border-strong)]" />
                             <div className="space-y-2.5 py-1 text-[11.5px] text-[var(--cw-text-muted)]">
-                              {trace.steps.map((step) => (
+                              {normalizedSteps.map((step) => (
                                 <div
                                   key={step.id}
                                   className="flex items-start justify-between gap-2"
@@ -3730,7 +3821,8 @@ export const ChatWorkspace: React.FC = () => {
 
               {/* Live Streaming Draft (Collapsed Shimmer + Subagent Activity Card) */}
               {streaming && (() => {
-                const latestStep = streaming.steps[streaming.steps.length - 1];
+                const liveSteps = normalizeTraceSteps(streaming.steps);
+                const latestStep = liveSteps[liveSteps.length - 1];
                 const subagents = streaming.subagents || [];
                 const activeSubagents = subagents.filter((sa) => sa.status === 'running');
                 const completedSubagents = subagents.filter((sa) => sa.status === 'completed');
@@ -3786,10 +3878,10 @@ export const ChatWorkspace: React.FC = () => {
                         <span className="cw-shimmer-text truncate font-medium">
                           {activeActionLabel}
                         </span>
-                        {streaming.steps.length > 0 && (
+                        {liveSteps.length > 0 && (
                           <>
                             <span className="shrink-0 font-mono text-[10.5px] text-[var(--cw-text-faint)]">
-                              · {streaming.steps.length} 步
+                              · {liveSteps.length} 步
                             </span>
                             <ChevronRight
                               className={`h-3 w-3 shrink-0 text-[var(--cw-text-faint)] transition-transform duration-200 ${
@@ -3867,7 +3959,7 @@ export const ChatWorkspace: React.FC = () => {
                       </div>
                     )}
 
-                    {streaming.steps.length > 0 && (
+                    {liveSteps.length > 0 && (
                       <div
                         className="cw-accordion"
                         data-open={!streamingStepsCollapsed ? 'true' : 'false'}
@@ -3876,8 +3968,8 @@ export const ChatWorkspace: React.FC = () => {
                           <div className="relative ml-2.5 pl-4">
                             <div className="cw-rail-glint absolute top-1.5 bottom-1.5 left-0 w-[1.5px] rounded-full bg-[var(--cw-border-strong)]" />
                             <div className="space-y-2.5 py-1 text-[11.5px] text-[var(--cw-text-muted)]">
-                              {streaming.steps.map((step, idx) => {
-                                const isActive = idx === streaming.steps.length - 1;
+                              {liveSteps.map((step, idx) => {
+                                const isActive = idx === liveSteps.length - 1;
                                 return (
                                   <div
                                     key={step.id}

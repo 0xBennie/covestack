@@ -209,6 +209,13 @@ export function buildEffectiveSystemPrompt(params: {
   if (params.role.isCoordinator) {
     sections.push(
       [
+        '[PMO 秒回进度与意图分流铁律]',
+        '1. 纯状态/进度/原因询问（如“做完了么”“到哪了”“啥情况”“为什么…”）必须在 5～10 秒内快速回复：仅结合已注入看板快照、board_read 或精准读取单个目标文件片段给出清晰人话结论；未经用户明确下达“合并 / 修复 / 跑测试 / 派发”指令，严禁在回答询问时擅自调用 worktree_merge、跑全量 npm test、全仓构建或派发新专才。',
+        '2. 严禁在主工作台同步死循环轮询长耗时后台任务（禁止反复调用 manage_task 十几次等待单测）：耗时超过 15 秒的测试或构建请交给专才在隔离工作树异步跑完汇报，保持主工作台随时秒回。',
+      ].join('\n')
+    );
+    sections.push(
+      [
         '[原生决策卡弹窗协议]',
         '当涉及删数据、停服务、花钱、对外发消息、重大架构取舍或需要用户拍板确认时，严禁只用纯文本让用户回复 1/2/3。必须在回复末尾输出如下 JSON 代码块，前端会自动弹出可点击的原生决策卡并在用户拍板后回传结果：',
         '```cove-decision',
@@ -1251,13 +1258,19 @@ export class PmoOrchestrator {
       const doneRun = mapTaskRunRow(doneRow);
       this.broadcast?.({ type: 'run:status', payload: { run: doneRun } });
 
+      const seenStepIds = new Set(traceSteps.map((s) => s.id));
+      const mergedTraceSteps = [
+        ...traceSteps,
+        ...result.steps.filter((s) => !seenStepIds.has(s.id)),
+      ];
+
       return {
         run: doneRun,
         finalText: result.finalText,
         handoffSummary: result.handoffSummary,
         trace: {
           durationMs: finishedAt - now,
-          steps: [...traceSteps, ...result.steps],
+          steps: mergedTraceSteps,
           artifactIds: result.artifactIds,
         },
         degradedNotice: resolution.degraded ? resolution.reason : undefined,
@@ -1607,7 +1620,9 @@ export class PmoOrchestrator {
     if (input.runId) {
       const existing = this.db
         .prepare(
-          `SELECT * FROM pmo_incidents WHERE run_id = ? AND category = ? AND status = 'open' LIMIT 1`
+          input.category === 'stalled'
+            ? `SELECT * FROM pmo_incidents WHERE run_id = ? AND category = ? LIMIT 1`
+            : `SELECT * FROM pmo_incidents WHERE run_id = ? AND category = ? AND status = 'open' LIMIT 1`
         )
         .get(input.runId, input.category) as Record<string, unknown> | undefined;
       if (existing) {
@@ -1868,7 +1883,7 @@ export class PmoOrchestrator {
       this.acknowledgeShownIncidents(projectId, openUnwoken);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      if (!this.disposed && !/aborted/i.test(errMsg)) {
+      if (!this.disposed && !/aborted|interrupted|cancelled/i.test(errMsg)) {
         this.insertMessage({
           sessionId: primary.id,
           senderType: 'system',
@@ -3138,38 +3153,39 @@ export class PmoOrchestrator {
         };
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        this.insertMessage({
-          sessionId: childId,
-          senderType: 'system',
-          content: `⚠️ Subagent 执行失败：${errMsg}`,
-          metadata: { kind: 'subagent_error', parentSessionId: parent.id },
-        });
-        if (overviewForReceipt) {
+        const isCancelled = /aborted|interrupted|cancelled/i.test(errMsg);
+        if (!isCancelled) {
           this.insertMessage({
-            sessionId: overviewForReceipt.id,
+            sessionId: childId,
             senderType: 'system',
-            roleId: resolvedRole.id,
-            content: `⚠️ **${resolvedRole.name}**（\`${childId}\`）执行失败：${errMsg}`,
-            metadata: {
-              kind: 'subagent_visibility_receipt',
-              childSessionId: childId,
-              parentSessionId: parent.id,
-            },
+            content: `⚠️ Subagent 执行失败：${errMsg}`,
+            metadata: { kind: 'subagent_error', parentSessionId: parent.id },
           });
-        } else if (input.wait === false && parent.pmoRole === 'task_overview') {
-          this.insertMessage({
-            sessionId: parent.id,
-            senderType: 'system',
-            roleId: resolvedRole.id,
-            content: `⚠️ **${resolvedRole.name}**（\`${childId}\`）执行失败：${errMsg}`,
-            metadata: {
-              kind: 'subagent_visibility_receipt',
-              childSessionId: childId,
-              parentSessionId: parent.id,
-            },
-          });
-        }
-        if (!/aborted/i.test(errMsg)) {
+          if (overviewForReceipt) {
+            this.insertMessage({
+              sessionId: overviewForReceipt.id,
+              senderType: 'system',
+              roleId: resolvedRole.id,
+              content: `⚠️ **${resolvedRole.name}**（\`${childId}\`）执行失败：${errMsg}`,
+              metadata: {
+                kind: 'subagent_visibility_receipt',
+                childSessionId: childId,
+                parentSessionId: parent.id,
+              },
+            });
+          } else if (input.wait === false && parent.pmoRole === 'task_overview') {
+            this.insertMessage({
+              sessionId: parent.id,
+              senderType: 'system',
+              roleId: resolvedRole.id,
+              content: `⚠️ **${resolvedRole.name}**（\`${childId}\`）执行失败：${errMsg}`,
+              metadata: {
+                kind: 'subagent_visibility_receipt',
+                childSessionId: childId,
+                parentSessionId: parent.id,
+              },
+            });
+          }
           this.reportIncidentToPmo({
             projectId: project.id,
             goalId: effectiveGoalId,
@@ -3292,13 +3308,13 @@ export class PmoOrchestrator {
         };
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        this.insertMessage({
-          sessionId: childSessionId,
-          senderType: 'system',
-          content: `⚠️ Subagent 续接失败：${errMsg}`,
-          metadata: { kind: 'subagent_error' },
-        });
-        if (!/aborted/i.test(errMsg)) {
+        if (!/aborted|interrupted|cancelled/i.test(errMsg)) {
+          this.insertMessage({
+            sessionId: childSessionId,
+            senderType: 'system',
+            content: `⚠️ Subagent 续接失败：${errMsg}`,
+            metadata: { kind: 'subagent_error' },
+          });
           this.reportIncidentToPmo({
             projectId: project.id,
             goalId: child.goalId ?? null,
@@ -3442,13 +3458,13 @@ export class PmoOrchestrator {
         };
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        this.insertMessage({
-          sessionId: overview.id,
-          senderType: 'system',
-          content: `⚠️ Task Lead 调度失败：${errMsg}`,
-          metadata: { kind: 'chat_error', roleId: leadRole.id },
-        });
-        if (!/aborted/i.test(errMsg)) {
+        if (!/aborted|interrupted|cancelled/i.test(errMsg)) {
+          this.insertMessage({
+            sessionId: overview.id,
+            senderType: 'system',
+            content: `⚠️ Task Lead 调度失败：${errMsg}`,
+            metadata: { kind: 'chat_error', roleId: leadRole.id },
+          });
           this.reportIncidentToPmo({
             projectId: project.id,
             goalId,
