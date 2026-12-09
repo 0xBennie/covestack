@@ -496,6 +496,7 @@ export const api = {
       track?: GoalTrack;
       parentGoalId?: string | null;
       roleId?: string;
+      engineOverride?: string;
       modelOverride?: string;
       effortOverride?: string;
       permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
@@ -544,6 +545,7 @@ export const api = {
       syncLocalChanges?: boolean;
       clientRequestId?: string;
       roleId?: string;
+      engineOverride?: string;
       modelOverride?: string;
       effortOverride?: string;
       permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
@@ -647,7 +649,12 @@ export const api = {
 
   getEngines: () => request<EngineConfig[]>('/api/engines'),
   checkEngines: () => request<EngineConfig[]>('/api/engines/check', { method: 'POST' }),
-  autoConnectApiEngine: (body: { apiKey: string; baseUrl?: string; engineId?: string }) =>
+  autoConnectApiEngine: (body: {
+    apiKey: string;
+    baseUrl?: string;
+    engineId?: string;
+    alias?: string;
+  }) =>
     request<{
       ok: boolean;
       needBaseUrl?: boolean;
@@ -658,6 +665,54 @@ export const api = {
       latencyMs: number;
       message: string;
     }>('/api/engines/autoconnect-api', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  createCliProfile: (body: { type: 'claude' | 'codex' | 'gemini'; name: string }) =>
+    request<{
+      ok: boolean;
+      engine: EngineConfig;
+      profileDir: string;
+      loginCommand: string;
+      engines: EngineConfig[];
+    }>('/api/engines/cli-profile', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getPeerNetworkHints: () =>
+    request<{
+      port: number;
+      hostBoundAll: boolean;
+      candidates: Array<{ label: string; url: string; kind: 'tailscale' | 'lan' | 'local' }>;
+    }>('/api/peer/network-hints'),
+  createPeerInvite: (body: {
+    engineId: string;
+    alias?: string;
+    publicUrl?: string;
+    dailyRunLimit?: number;
+    dailyTokenLimit?: number;
+  }) =>
+    request<{
+      ok: boolean;
+      inviteLink: string;
+      shareName: string;
+      publicUrl: string;
+      memberId: string;
+      engineId: string;
+      dailyRunLimit: number;
+      dailyTokenLimit: number;
+    }>('/api/peer/create-invite', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  connectPeerInvite: (body: { inviteLink: string; alias?: string }) =>
+    request<{
+      ok: boolean;
+      engine: EngineConfig;
+      latencyMs: number;
+      message: string;
+      engines: EngineConfig[];
+    }>('/api/engines/connect-invite', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

@@ -128,7 +128,7 @@ export class QuotaTracker {
    */
   resolveEngineForRole(
     role: Role,
-    overrides?: { modelOverride?: string; effortOverride?: string }
+    overrides?: { engineOverride?: string; modelOverride?: string; effortOverride?: string }
   ): EngineResolution {
     const summaries = new Map(this.getQuotaSummaries().map((s) => [s.engineId, s]));
 
@@ -154,6 +154,19 @@ export class QuotaTracker {
       }
       return { ok: true };
     };
+
+    if (overrides?.engineOverride) {
+      const explicitEngine = getEngineById(this.db, overrides.engineOverride);
+      const explicitCheck = isUsable(explicitEngine, true);
+      if (explicitEngine && explicitCheck.ok) {
+        return {
+          engine: explicitEngine,
+          model: overrides.modelOverride || explicitEngine.defaultModel,
+          effort: overrides.effortOverride || role.primaryEffort || explicitEngine.defaultEffort,
+          degraded: false,
+        };
+      }
+    }
 
     const primary = getEngineById(this.db, role.primaryEngineId);
     const primaryCheck = isUsable(primary);

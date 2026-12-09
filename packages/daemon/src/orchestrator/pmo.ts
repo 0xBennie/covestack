@@ -55,6 +55,7 @@ export interface HandleChatInput {
   metadata?: Record<string, unknown>;
   content: string;
   roleId?: string;
+  engineOverride?: string;
   modelOverride?: string;
   effortOverride?: string;
   permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
@@ -538,12 +539,70 @@ export class PmoOrchestrator {
     return cfgPath;
   }
 
+  private buildCrossEngineSessionHistory(sessionId: string): string {
+    const rows = this.db
+      .prepare(
+        `SELECT sender_type, role_id, content FROM messages
+         WHERE session_id = ?
+         ORDER BY created_at ASC`
+      )
+      .all(sessionId) as Array<{
+      sender_type: string;
+      role_id: string | null;
+      content: string;
+    }>;
+    if (rows.length <= 1) return '';
+
+    const firstUserIdx = rows.findIndex((r) => r.sender_type === 'user');
+    if (firstUserIdx === -1) return '';
+
+    // Exclude any pre-user boilerplate welcome banner and drop the current turn's just-inserted user message
+    let prior = rows.slice(firstUserIdx);
+    if (prior.length > 0 && prior[prior.length - 1].sender_type === 'user') {
+      prior = prior.slice(0, -1);
+    }
+    if (prior.length === 0) return '';
+
+    const rolesMap = new Map(this.listRoles().map((r) => [r.id, r.name]));
+    const formatted: string[] = [];
+    for (const msg of prior.slice(-16)) {
+      const text = (msg.content || '').trim();
+      if (!text) continue;
+      const clipped = text.length > 2600 ? `${text.slice(0, 2600)}\n...(前文节选)...` : text;
+      if (msg.sender_type === 'user') {
+        formatted.push(`[用户]:\n${clipped}`);
+      } else if (msg.sender_type === 'role') {
+        const rName = (msg.role_id && rolesMap.get(msg.role_id)) || 'Genie';
+        formatted.push(`[${rName}]:\n${clipped}`);
+      } else {
+        formatted.push(`[系统记录]: ${clipped.slice(0, 500)}`);
+      }
+    }
+    if (formatted.length === 0) return '';
+
+    // Bound total history budget to ~15,000 chars while preserving the most recent turns
+    let totalChars = 0;
+    const keptRev: string[] = [];
+    for (let i = formatted.length - 1; i >= 0; i--) {
+      if (totalChars + formatted[i].length > 15_000 && keptRev.length >= 2) break;
+      keptRev.push(formatted[i]);
+      totalChars += formatted[i].length;
+    }
+    keptRev.reverse();
+
+    return [
+      '[本会话前序跨模型完整上下文（你可能由用户在当前轮次切换了新的模型或账号，请无缝承接上方已讨论的架构方案、规则约定与代码进展，严禁要求用户重复背景）]',
+      ...keptRev,
+    ].join('\n\n');
+  }
+
   async dispatchRoleTask(params: {
     session: Session;
     project: Project;
     role: Role;
     prompt: string;
     goalId?: string | null;
+    engineOverride?: string;
     modelOverride?: string;
     effortOverride?: string;
     permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
@@ -564,6 +623,7 @@ export class PmoOrchestrator {
     degradedNotice?: string;
   }> {
     const resolution = this.quotaTracker.resolveEngineForRole(params.role, {
+      engineOverride: params.engineOverride,
       modelOverride: params.modelOverride,
       effortOverride: params.effortOverride,
     });
@@ -827,12 +887,35 @@ export class PmoOrchestrator {
       }
     }
 
+    const targetSessIdForResume = params.externalSessionTargetId || params.session.id;
+    const lastCompletedRun = this.db
+      .prepare(
+        `SELECT engine_id FROM task_runs
+         WHERE session_id = ? AND status = 'completed'
+         ORDER BY started_at DESC LIMIT 1`
+      )
+      .get(targetSessIdForResume) as { engine_id: string } | undefined;
+    const switchedEngineMidSession = Boolean(
+      lastCompletedRun && lastCompletedRun.engine_id !== resolution.engine.id
+    );
+
+    let effectiveResumeSessionId = params.resumeSessionId ?? null;
+    if (effectiveResumeSessionId && switchedEngineMidSession) {
+      effectiveResumeSessionId = null;
+    }
+
+    const crossEngineHistoryNote =
+      !effectiveResumeSessionId || switchedEngineMidSession
+        ? this.buildCrossEngineSessionHistory(targetSessIdForResume)
+        : '';
+
     const controlContextLine = `[CoveWorker 调度上下文] projectId=${params.project.id}, sessionId=${params.session.id}${params.goalId ? `, goalId=${params.goalId}` : ''}, spawnDepth=${params.session.spawnDepth ?? 0}`;
     const extraContextNote = [
       controlContextLine,
       leadProgressNote,
       ...capsuleParts,
       subagentRosterNote,
+      crossEngineHistoryNote,
       params.extraContextNote || '',
     ]
       .filter(Boolean)
@@ -846,21 +929,6 @@ export class PmoOrchestrator {
       ruleFiles: skillScan.ruleFiles,
       extraContextNote,
     });
-
-    let effectiveResumeSessionId = params.resumeSessionId ?? null;
-    if (effectiveResumeSessionId) {
-      const targetSessId = params.externalSessionTargetId || params.session.id;
-      const lastCompletedRun = this.db
-        .prepare(
-          `SELECT engine_id FROM task_runs
-           WHERE session_id = ? AND status = 'completed'
-           ORDER BY started_at DESC LIMIT 1`
-        )
-        .get(targetSessId) as { engine_id: string } | undefined;
-      if (lastCompletedRun && lastCompletedRun.engine_id !== resolution.engine.id) {
-        effectiveResumeSessionId = null;
-      }
-    }
 
     const token = this.runTokens.issue({ projectId:params.project.id, sessionId:params.session.id, goalId:params.goalId,
       permission:isWritable ? params.role.permission : 'read_only', spawnDepth:params.session.spawnDepth });
@@ -1991,6 +2059,7 @@ export class PmoOrchestrator {
       track: GoalTrack;
       parentGoalId?: string | null;
       roleId?: string;
+      engineOverride?: string;
       modelOverride?: string;
       effortOverride?: string;
       permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
@@ -2073,6 +2142,7 @@ export class PmoOrchestrator {
     const chatResult = await this.handleChat(session.id, {
       content: input.content,
       roleId: input.roleId,
+      engineOverride: input.engineOverride,
       modelOverride: input.modelOverride,
       effortOverride: input.effortOverride,
       permissionPreset: input.permissionPreset,
@@ -2271,6 +2341,7 @@ export class PmoOrchestrator {
           project,
           role: targetRole,
           prompt,
+          engineOverride: input.engineOverride,
           modelOverride: input.modelOverride,
           effortOverride: input.effortOverride,
           permissionPreset: 'read_only',
@@ -2315,6 +2386,7 @@ export class PmoOrchestrator {
           role: targetRole,
           prompt,
           goalId: activeGoalId,
+          engineOverride: input.engineOverride,
           modelOverride: input.modelOverride,
           effortOverride: input.effortOverride,
           permissionPreset: input.permissionPreset,
@@ -2384,6 +2456,7 @@ export class PmoOrchestrator {
           role: targetRole,
           prompt,
           goalId: activeGoalId,
+          engineOverride: input.engineOverride,
           modelOverride: input.modelOverride,
           effortOverride: input.effortOverride,
           permissionPreset: input.permissionPreset,
@@ -2554,6 +2627,7 @@ export class PmoOrchestrator {
         role: coordinator,
         prompt: synthesisPrompt,
         goalId: activeGoalId,
+        engineOverride: input.engineOverride,
         modelOverride: input.modelOverride,
         effortOverride: input.effortOverride,
         resumeSessionId: session.externalSessionId,

@@ -31,6 +31,7 @@ export function mountCollaboration(app:Express,access:Access,runs:PublishedRuns,
   mountPreview(app,access,runs);
   app.use('/api',route((req,res,next)=>{
     if (req.method === 'OPTIONS') return next();
+    if (req.path === '/peer/info' || req.path.startsWith('/peer/v1/')) return next();
     const who=access.actor(req);
     if(!who) return res.status(401).json({error:unauthorized});
     res.locals.actor=who;

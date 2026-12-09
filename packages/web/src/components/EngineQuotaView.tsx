@@ -1,7 +1,8 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -12,11 +13,15 @@ import {
   GitBranch,
   KeyRound,
   Laptop,
+  Link2,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   Server,
+  Share2,
   Trash2,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -35,6 +40,9 @@ const ENGINE_CAPABILITIES: Record<string, string[]> = {
 };
 
 const BUILTIN_IDS = new Set(['claude', 'codex', 'gemini', 'catpaw', 'dsh', 'mock']);
+
+const SSH_INFO_HELPER_CMD =
+  'echo "$(whoami)@$(ipconfig getifaddr en0 2>/dev/null || hostname -I 2>/dev/null | awk \'{print $1}\'):$(pwd)"';
 
 function detectLiveKeyPreview(
   rawKey: string,
@@ -134,6 +142,8 @@ const CLI_LOGIN_COMMANDS: Record<string, string> = {
   gemini: 'agy auth login',
 };
 
+type RemoteModalTab = 'paste-link' | 'share-mine' | 'ssh-advanced';
+
 export const EngineQuotaView: React.FC = () => {
   const {
     engines,
@@ -159,12 +169,17 @@ export const EngineQuotaView: React.FC = () => {
     '--cwd {{cwd}} --model {{model}} --prompt {{prompt}}'
   );
 
+  // Inline Rename State for Multi-API / Peer / CLI Profile Cards
+  const [renamingEngineId, setRenamingEngineId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+
   // Inline 1-Paste Direct API Auto-Connect State
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const relayUrlInputRef = useRef<HTMLInputElement | null>(null);
   const [inlineApiOpen, setInlineApiOpen] = useState(false);
   const [updatingApiEngine, setUpdatingApiEngine] = useState<EngineConfig | null>(null);
   const [inlineApiKey, setInlineApiKey] = useState('');
+  const [inlineApiAlias, setInlineApiAlias] = useState('');
   const [showApiKeyPlain, setShowApiKeyPlain] = useState(false);
   const [showCustomRelay, setShowCustomRelay] = useState(false);
   const [inlineRelayUrl, setInlineRelayUrl] = useState('');
@@ -174,8 +189,38 @@ export const EngineQuotaView: React.FC = () => {
     message: string;
   } | null>(null);
 
-  // SSH Execution Node Modal State (default concurrency = 1 for safe personal subscription hosting)
-  const [addingNode, setAddingNode] = useState(false);
+  // Local CLI Multi-Account Subscription Clone State
+  const [creatingProfileOpen, setCreatingProfileOpen] = useState(false);
+  const [profileType, setProfileType] = useState<'claude' | 'codex' | 'gemini'>('claude');
+  const [profileName, setProfileName] = useState('');
+  const [creatingProfileBusy, setCreatingProfileBusy] = useState(false);
+
+  // Friend Agent 1-Link + Tutorial + SSH Modal State
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [remoteTab, setRemoteTab] = useState<RemoteModalTab>('paste-link');
+
+  // Tab 1: Paste Friend's Invite Link
+  const [inviteLinkInput, setInviteLinkInput] = useState('');
+  const [inviteAliasInput, setInviteAliasInput] = useState('');
+  const [connectingInvite, setConnectingInvite] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+
+  // Tab 2: Generate My Shareable Invite Link
+  const [shareEngineId, setShareEngineId] = useState('');
+  const [shareAlias, setShareAlias] = useState('');
+  const [shareUrl, setShareUrl] = useState('');
+  const [shareRunLimit, setShareRunLimit] = useState(80);
+  const [networkCandidates, setNetworkCandidates] = useState<
+    Array<{ label: string; url: string; kind: 'tailscale' | 'lan' | 'local' }>
+  >([]);
+  const [hostBoundAll, setHostBoundAll] = useState(false);
+  const [generatingInvite, setGeneratingInvite] = useState(false);
+  const [generatedInviteLink, setGeneratedInviteLink] = useState('');
+  const [copiedInviteLink, setCopiedInviteLink] = useState(false);
+
+  // Tab 3: SSH Execution Node State
+  const [sshGuideOpen, setSshGuideOpen] = useState(true);
+  const [copiedSshHelper, setCopiedSshHelper] = useState(false);
   const [nodeName, setNodeName] = useState('');
   const [sshHost, setSshHost] = useState('');
   const [repoPath, setRepoPath] = useState('');
@@ -199,6 +244,31 @@ export const EngineQuotaView: React.FC = () => {
       return rank(a.healthStatus) - rank(b.healthStatus);
     });
 
+  const shareableEngines = engines.filter(
+    (e) => e.id !== 'mock' && e.envVars?.COVE_PEER_AGENT !== '1'
+  );
+
+  useEffect(() => {
+    if (!remoteModalOpen || remoteTab !== 'share-mine') return;
+    if (!shareEngineId || !shareableEngines.some((e) => e.id === shareEngineId)) {
+      const preferred =
+        shareableEngines.find((e) => e.healthStatus === 'ok') || shareableEngines[0];
+      if (preferred) {
+        setShareEngineId(preferred.id);
+      }
+    }
+    void api
+      .getPeerNetworkHints()
+      .then((res) => {
+        setNetworkCandidates(res.candidates);
+        setHostBoundAll(res.hostBoundAll);
+        if (!shareUrl && res.candidates[0]?.url) {
+          setShareUrl(res.candidates[0].url);
+        }
+      })
+      .catch(() => {});
+  }, [remoteModalOpen, remoteTab]);
+
   const currentDraftSignature = `${sshHost.trim()}::${repoPath.trim()}`;
   const canSaveNode =
     Boolean(nodeName.trim()) &&
@@ -206,6 +276,15 @@ export const EngineQuotaView: React.FC = () => {
     Boolean(repoPath.trim()) &&
     Boolean(draftProbe?.ok) &&
     probedSignature === currentDraftSignature;
+
+  const openRemoteModal = (tab: RemoteModalTab = 'paste-link') => {
+    setRemoteTab(tab);
+    setInviteError(null);
+    setDraftProbe(null);
+    setProbedSignature('');
+    setMaxConcurrency(1);
+    setRemoteModalOpen(true);
+  };
 
   const focusInlineApiInput = (targetEngine: EngineConfig | null = null) => {
     setUpdatingApiEngine(targetEngine);
@@ -219,9 +298,11 @@ export const EngineQuotaView: React.FC = () => {
         );
       setInlineRelayUrl(isStandardOfficial ? '' : existingBase);
       setShowCustomRelay(!isStandardOfficial && Boolean(existingBase));
+      setInlineApiAlias(targetEngine.name);
     } else {
       setInlineRelayUrl('');
       setShowCustomRelay(false);
+      setInlineApiAlias('');
     }
     setInlineApiKey('');
     setTimeout(() => {
@@ -240,6 +321,7 @@ export const EngineQuotaView: React.FC = () => {
         apiKey: inlineApiKey.trim() || 'local',
         baseUrl: showCustomRelay && inlineRelayUrl.trim() ? inlineRelayUrl.trim() : undefined,
         engineId: updatingApiEngine?.id,
+        alias: inlineApiAlias.trim() || undefined,
       });
       if (!res.ok) {
         setInlineApiFeedback({ ok: false, message: res.message });
@@ -251,13 +333,14 @@ export const EngineQuotaView: React.FC = () => {
       }
 
       setInlineApiKey('');
+      setInlineApiAlias('');
       setInlineRelayUrl('');
       setShowCustomRelay(false);
       setUpdatingApiEngine(null);
       setInlineApiOpen(false);
       setInlineApiFeedback(null);
       await refreshEnginesAndQuota();
-      showToast(`${res.message} · 可在 Genies 工牌或对话模型栏中按需选用`);
+      showToast(`${res.message} · 可在对话模型下拉框中随时按轮次切换`);
     } catch (err) {
       setInlineApiFeedback({
         ok: false,
@@ -265,6 +348,92 @@ export const EngineQuotaView: React.FC = () => {
       });
     } finally {
       setConnectingApi(false);
+    }
+  };
+
+  const handleSaveRename = async (eng: EngineConfig) => {
+    const next = renameDraft.trim();
+    setRenamingEngineId(null);
+    if (!next || next === eng.name) return;
+    try {
+      await api.updateEngine(eng.id, { name: next });
+      await refreshEnginesAndQuota();
+      showToast(`已重命名为「${next}」`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '重命名失败');
+    }
+  };
+
+  const handleCreateCliProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (creatingProfileBusy) return;
+    const defaultLabel =
+      profileType === 'claude'
+        ? `Claude 订阅 ${cliEngines.filter((x) => x.type === 'claude').length + 1} 号`
+        : profileType === 'codex'
+          ? `Codex 订阅 ${cliEngines.filter((x) => x.type === 'codex').length + 1} 号`
+          : `Gemini 订阅 ${cliEngines.filter((x) => x.type === 'gemini').length + 1} 号`;
+
+    setCreatingProfileBusy(true);
+    try {
+      const res = await api.createCliProfile({
+        type: profileType,
+        name: profileName.trim() || defaultLabel,
+      });
+      setCreatingProfileOpen(false);
+      setProfileName('');
+      await refreshEnginesAndQuota();
+      void navigator.clipboard?.writeText(res.loginCommand);
+      showToast('已创建独立订阅分身并复制登录命令，在终端执行登录即可并存使用');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '创建订阅分身失败');
+    } finally {
+      setCreatingProfileBusy(false);
+    }
+  };
+
+  const handleConnectInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inviteLinkInput.trim() || connectingInvite) return;
+    setConnectingInvite(true);
+    setInviteError(null);
+    try {
+      const res = await api.connectPeerInvite({
+        inviteLink: inviteLinkInput.trim(),
+        alias: inviteAliasInput.trim() || undefined,
+      });
+      setInviteLinkInput('');
+      setInviteAliasInput('');
+      setRemoteModalOpen(false);
+      await refreshEnginesAndQuota();
+      showToast(res.message);
+    } catch (err) {
+      setInviteError(err instanceof Error ? err.message : '添加好友分享链接失败');
+    } finally {
+      setConnectingInvite(false);
+    }
+  };
+
+  const handleGenerateInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!shareEngineId || generatingInvite) return;
+    setGeneratingInvite(true);
+    try {
+      const res = await api.createPeerInvite({
+        engineId: shareEngineId,
+        alias: shareAlias.trim() || undefined,
+        publicUrl: shareUrl.trim() || undefined,
+        dailyRunLimit: Math.max(1, shareRunLimit || 80),
+      });
+      setGeneratedInviteLink(res.inviteLink);
+      void navigator.clipboard?.writeText(res.inviteLink);
+      setCopiedInviteLink(true);
+      setTimeout(() => setCopiedInviteLink(false), 2200);
+      showToast('已生成专属分享链接并自动复制到剪贴板');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '生成分享链接失败');
+    } finally {
+      setGeneratingInvite(false);
     }
   };
 
@@ -347,7 +516,7 @@ export const EngineQuotaView: React.FC = () => {
         repoPath: repoPath.trim(),
         maxConcurrency: Math.max(1, maxConcurrency),
       });
-      setAddingNode(false);
+      setRemoteModalOpen(false);
       setNodeName('');
       setSshHost('');
       setRepoPath('');
@@ -387,15 +556,56 @@ export const EngineQuotaView: React.FC = () => {
     }
   };
 
+  const renderInlineRenameTitle = (eng: EngineConfig, textClass: string) => {
+    const canRename = !BUILTIN_IDS.has(eng.id);
+    if (renamingEngineId === eng.id) {
+      return (
+        <input
+          autoFocus
+          value={renameDraft}
+          onChange={(e) => setRenameDraft(e.target.value)}
+          onBlur={() => void handleSaveRename(eng)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              void handleSaveRename(eng);
+            } else if (e.key === 'Escape') {
+              setRenamingEngineId(null);
+            }
+          }}
+          className="w-40 rounded-md border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-1.5 py-0.5 text-[13px] font-semibold text-[var(--cw-text)] outline-none"
+        />
+      );
+    }
+    return (
+      <span className="inline-flex min-w-0 items-center gap-1">
+        <span className={`truncate ${textClass}`}>{eng.name}</span>
+        {canRename && (
+          <button
+            type="button"
+            title="重命名备注"
+            onClick={() => {
+              setRenamingEngineId(eng.id);
+              setRenameDraft(eng.name);
+            }}
+            className="shrink-0 rounded p-0.5 text-[var(--cw-text-faint)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+          >
+            <Pencil className="h-3 w-3" />
+          </button>
+        )}
+      </span>
+    );
+  };
+
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="flex h-full min-w-0 w-full flex-col overflow-hidden">
       <header className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--cw-border)] px-8 py-4">
         <div className="min-w-0 flex-1">
           <h1 className="text-[15px] font-semibold tracking-tight text-[var(--cw-text)]">
             引擎与节点
           </h1>
           <p className="mt-0.5 truncate text-xs text-[var(--cw-text-muted)]">
-            支持直连 API（Anthropic / OpenAI 兼容）、本机订阅 CLI 与远程 SSH 托管节点
+            保存多把 API 与多个订阅账号，在对话中按轮次自由切换模型
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
@@ -427,41 +637,48 @@ export const EngineQuotaView: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => {
-              setDraftProbe(null);
-              setProbedSignature('');
-              setMaxConcurrency(1);
-              setAddingNode(true);
-            }}
+            onClick={() => openRemoteModal('paste-link')}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cw-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cw-bg)] transition hover:opacity-90"
           >
-            <Plus className="h-3.5 w-3.5" />
-            <span>添加远程节点</span>
+            <Link2 className="h-3.5 w-3.5" />
+            <span>连接好友 Agent / 远程</span>
           </button>
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-8 py-6">
-        <div className="mx-auto max-w-4xl space-y-8">
-          {/* Section 1: Direct API Engines (Inline 1-Paste Auto-Connect, Zero Form Friction) */}
+      <div className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-8 py-6">
+        <div className="mx-auto min-w-0 max-w-4xl space-y-8">
+          {/* Section 1: Multi-API Pool & Friend Shared Agents */}
           <section className="space-y-3">
             <div className="flex items-center justify-between px-1">
               <div className="flex flex-wrap items-baseline gap-2">
-                <h2 className="text-[13px] font-semibold text-[var(--cw-text)]">直连 API 引擎</h2>
+                <h2 className="text-[13px] font-semibold text-[var(--cw-text)]">
+                  直连 API 与好友共享池
+                </h2>
                 <span className="text-xs text-[var(--cw-text-faint)]">
-                  粘贴 API Key 自动识别服务商与可用模型，连接后不改现有配置，按需为各 Genie 选择模型
+                  支持同一服务商并存多把 Key 与好友链接 Agent，互不覆盖，对话内随时切换
                 </span>
               </div>
-              {apiEngines.length > 0 && !inlineApiOpen && (
+              <div className="flex shrink-0 items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => focusInlineApiInput(null)}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
+                  onClick={() => openRemoteModal('paste-link')}
+                  className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>添加另一个 Key</span>
+                  <Link2 className="h-3.5 w-3.5" />
+                  <span>粘贴好友链接</span>
                 </button>
-              )}
+                {apiEngines.length > 0 && !inlineApiOpen && (
+                  <button
+                    type="button"
+                    onClick={() => focusInlineApiInput(null)}
+                    className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>添加另一把 Key</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {apiEngines.length > 0 && (
@@ -471,10 +688,11 @@ export const EngineQuotaView: React.FC = () => {
                   const q = quotaMap.get(eng.id);
                   const used3h = q ? (q.window3hUsedTokens / 1000).toFixed(1) : '0.0';
                   const used7d = q ? (q.window7dUsedTokens / 1000).toFixed(1) : '0.0';
+                  const isPeer = eng.envVars?.COVE_PEER_AGENT === '1';
                   const keyHint = eng.envVars?.COVE_API_KEY_HINT;
                   const vendor = resolveEngineVendor({
                     id: eng.id,
-                    type: eng.type,
+                    type: eng.envVars?.COVE_PEER_ENGINE_TYPE || eng.type,
                     name: eng.name,
                     baseUrl: eng.envVars?.COVE_API_BASE_URL,
                   });
@@ -492,9 +710,10 @@ export const EngineQuotaView: React.FC = () => {
 
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--cw-text)]">
-                                {eng.name}
-                              </span>
+                              {renderInlineRenameTitle(
+                                eng,
+                                'text-[13.5px] font-semibold tracking-tight text-[var(--cw-text)]'
+                              )}
                               <span
                                 className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${toneBadgeClass(
                                   health.tone
@@ -502,10 +721,16 @@ export const EngineQuotaView: React.FC = () => {
                               >
                                 {health.label}
                               </span>
-                              {keyHint && (
-                                <span className="font-mono text-[10.5px] text-[var(--cw-text-faint)]">
-                                  {keyHint}
+                              {isPeer ? (
+                                <span className="shrink-0 rounded-md bg-blue-500/12 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
+                                  好友共享
                                 </span>
+                              ) : (
+                                keyHint && (
+                                  <span className="font-mono text-[10.5px] text-[var(--cw-text-faint)]">
+                                    {keyHint}
+                                  </span>
+                                )
                               )}
                             </div>
 
@@ -522,18 +747,20 @@ export const EngineQuotaView: React.FC = () => {
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => focusInlineApiInput(eng)}
-                            title="粘贴新密钥并刷新可用模型"
-                            className="rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
-                          >
-                            更换密钥
-                          </button>
+                          {!isPeer && (
+                            <button
+                              type="button"
+                              onClick={() => focusInlineApiInput(eng)}
+                              title="粘贴新密钥并刷新可用模型"
+                              className="rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
+                            >
+                              更换密钥
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleDeleteCustomEngine(eng)}
-                            title="移除该 API 连接"
+                            title={isPeer ? '移除好友共享 Agent' : '移除该 API 连接'}
                             className="rounded-lg p-1.5 text-[var(--cw-text-faint)] transition hover:bg-rose-500/12 hover:text-rose-500"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -543,10 +770,16 @@ export const EngineQuotaView: React.FC = () => {
 
                       <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-[var(--cw-border)] pt-2.5 text-[11px]">
                         <span
-                          title={eng.envVars?.COVE_API_BASE_URL || eng.binaryPath}
+                          title={
+                            eng.envVars?.COVE_PEER_HOST ||
+                            eng.envVars?.COVE_API_BASE_URL ||
+                            eng.binaryPath
+                          }
                           className="truncate font-mono text-[10.5px] text-[var(--cw-text-faint)]"
                         >
-                          {eng.envVars?.COVE_API_BASE_URL || eng.binaryPath}
+                          {isPeer
+                            ? `远端推理 · ${eng.envVars?.COVE_PEER_HOST || '好友节点'}`
+                            : eng.envVars?.COVE_API_BASE_URL || eng.binaryPath}
                         </span>
                         <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--cw-text-faint)]">
                           3h {used3h}k · 7d {used7d}k
@@ -585,8 +818,8 @@ export const EngineQuotaView: React.FC = () => {
                       </div>
                     )}
 
-                    <div className="flex items-center gap-2">
-                      <div className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3.5 py-2 transition focus-within:border-[var(--cw-text)]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex min-w-[260px] flex-1 items-center gap-2.5 rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3.5 py-2 transition focus-within:border-[var(--cw-text)]">
                         {livePreview ? (
                           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-[var(--cw-card-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--cw-text)]">
                             <EngineBrandIcon vendor={livePreview.vendor} size={13} />
@@ -607,7 +840,7 @@ export const EngineQuotaView: React.FC = () => {
                             setInlineApiKey(e.target.value);
                             if (inlineApiFeedback) setInlineApiFeedback(null);
                           }}
-                          placeholder="粘贴 API Key 即可一键自动连接（支持 Claude / OpenAI / Gemini / DeepSeek / OpenRouter / Kimi / Qwen…）"
+                          placeholder="粘贴 API Key 一键自动连接（Claude / OpenAI / Gemini / DeepSeek / OpenRouter…）"
                           className="min-w-0 flex-1 bg-transparent font-mono text-[12.5px] text-[var(--cw-text)] outline-none placeholder:font-sans placeholder:text-[var(--cw-text-faint)]"
                         />
 
@@ -628,12 +861,21 @@ export const EngineQuotaView: React.FC = () => {
                         )}
                       </div>
 
+                      <input
+                        type="text"
+                        disabled={connectingApi}
+                        value={inlineApiAlias}
+                        onChange={(e) => setInlineApiAlias(e.target.value)}
+                        placeholder="备注名（选填，如主力号）"
+                        className="w-44 shrink-0 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 text-xs text-[var(--cw-text)] outline-none transition focus:border-[var(--cw-border-strong)] placeholder:text-[var(--cw-text-faint)]"
+                      />
+
                       <button
                         type="submit"
                         disabled={
                           connectingApi || (!inlineApiKey.trim() && !inlineRelayUrl.trim())
                         }
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--cw-text)] px-4 py-2.5 text-xs font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-35"
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--cw-text)] px-4 py-2 text-xs font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-35"
                       >
                         {connectingApi && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                         <span>
@@ -702,7 +944,7 @@ export const EngineQuotaView: React.FC = () => {
                           <EngineBrandIcon vendor="openrouter" size={12} />
                           <span>OpenRouter</span>
                         </span>
-                        <span>· 自动识别协议并同步可用模型列表，密钥本地脱敏保存</span>
+                        <span>· 可重复添加多把同厂商 Key，密钥本地脱敏保存</span>
                       </div>
 
                       <button
@@ -749,13 +991,23 @@ export const EngineQuotaView: React.FC = () => {
                   {nodes.length} 台机器 · 在独立 Git Worktree 中执行与同步改动
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setSetupWizardStep(1)}
-                className="text-xs text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
-              >
-                环境配置向导
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => openRemoteModal('paste-link')}
+                  className="inline-flex items-center gap-1 text-xs text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
+                >
+                  <BookOpen className="h-3.5 w-3.5" />
+                  <span>好友连接与远程教程</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSetupWizardStep(1)}
+                  className="text-xs text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
+                >
+                  环境配置向导
+                </button>
+              </div>
             </div>
 
             <div className="cw-glass divide-y divide-[var(--cw-border)] overflow-hidden rounded-2xl">
@@ -852,6 +1104,17 @@ export const EngineQuotaView: React.FC = () => {
                       )}
 
                       <div className="flex items-center gap-0.5 pl-1">
+                        {node.kind === 'local' && (
+                          <button
+                            type="button"
+                            onClick={() => openRemoteModal('share-mine')}
+                            title="生成我的 Agent 分享链接发给朋友"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
+                          >
+                            <Share2 className="h-3 w-3" />
+                            <span>分享给好友</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={isProbing}
@@ -880,24 +1143,93 @@ export const EngineQuotaView: React.FC = () => {
             </div>
           </section>
 
-          {/* Section 3: Local CLI Engines (2-Column Apple Bento Cards + Status Tiering) */}
+          {/* Section 3: Local CLI Engines + Multi-Account Subscription Clones */}
           <section className="space-y-3">
             <div className="flex items-center justify-between px-1">
               <div className="flex flex-wrap items-baseline gap-2">
                 <h2 className="text-[13px] font-semibold text-[var(--cw-text)]">本机 CLI 引擎</h2>
                 <span className="text-xs text-[var(--cw-text-faint)]">
-                  已就绪 {readyCliEngines.length} / {cliEngines.length} · 直接复用本机已登录订阅，零 OAuth 导出
+                  已就绪 {readyCliEngines.length} / {cliEngines.length} · 支持新建独立分身同时登录多个订阅账号
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setAddingCli(true)}
-                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>挂载自定义 CLI</span>
-              </button>
+              <div className="flex shrink-0 items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setCreatingProfileOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  <span>新建订阅账号分身</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAddingCli(true)}
+                  className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-medium text-[var(--cw-text-muted)] transition hover:text-[var(--cw-text)]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>挂载自定义 CLI</span>
+                </button>
+              </div>
             </div>
+
+            {creatingProfileOpen && (
+              <form
+                onSubmit={handleCreateCliProfile}
+                className="cw-glass flex flex-wrap items-center justify-between gap-2.5 rounded-2xl p-3.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'claude', label: 'Claude Code 新账号', vendor: 'claude' as const },
+                      { id: 'codex', label: 'Codex 新账号', vendor: 'openai' as const },
+                      { id: 'gemini', label: 'Gemini 新账号', vendor: 'gemini' as const },
+                    ] as const
+                  ).map((opt) => {
+                    const active = profileType === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setProfileType(opt.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                          active
+                            ? 'border-[var(--cw-text)] bg-[var(--cw-text)] text-[var(--cw-bg)]'
+                            : 'border-[var(--cw-border)] bg-[var(--cw-surface)] text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
+                        }`}
+                      >
+                        <EngineBrandIcon vendor={opt.vendor} size={13} />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-1 items-center justify-end gap-2">
+                  <input
+                    type="text"
+                    value={profileName}
+                    onChange={(e) => setProfileName(e.target.value)}
+                    placeholder="账号备注（选填，如 Claude 团队订阅）"
+                    className="min-w-[180px] flex-1 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-1.5 text-xs text-[var(--cw-text)] outline-none focus:border-[var(--cw-border-strong)]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={creatingProfileBusy}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--cw-text)] px-3.5 py-1.5 text-xs font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-40"
+                  >
+                    {creatingProfileBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>创建独立分身</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCreatingProfileOpen(false)}
+                    className="rounded-xl px-2 py-1.5 text-xs text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                  >
+                    取消
+                  </button>
+                </div>
+              </form>
+            )}
 
             {readyCliEngines.length > 0 && (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -914,6 +1246,7 @@ export const EngineQuotaView: React.FC = () => {
                   const used7d = q ? (q.window7dUsedTokens / 1000).toFixed(1) : '0.0';
                   const caps = ENGINE_CAPABILITIES[eng.id] || ENGINE_CAPABILITIES[eng.type] || [];
                   const isRemovable = !BUILTIN_IDS.has(eng.id);
+                  const isProfileClone = Boolean(eng.envVars?.COVE_PROFILE_DIR);
 
                   return (
                     <div
@@ -928,9 +1261,10 @@ export const EngineQuotaView: React.FC = () => {
 
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--cw-text)]">
-                                {eng.name}
-                              </span>
+                              {renderInlineRenameTitle(
+                                eng,
+                                'text-[13.5px] font-semibold tracking-tight text-[var(--cw-text)]'
+                              )}
                               <span
                                 className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${toneBadgeClass(
                                   'ready'
@@ -938,6 +1272,11 @@ export const EngineQuotaView: React.FC = () => {
                               >
                                 就绪
                               </span>
+                              {isProfileClone && (
+                                <span className="shrink-0 rounded-md bg-[var(--cw-card-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cw-text-muted)]">
+                                  订阅分身
+                                </span>
+                              )}
                               {cleanVer && (
                                 <span className="font-mono text-[10.5px] text-[var(--cw-text-faint)]">
                                   {cleanVer}
@@ -960,16 +1299,29 @@ export const EngineQuotaView: React.FC = () => {
                           </div>
                         </div>
 
-                        {isRemovable && (
+                        <div className="flex shrink-0 items-center gap-1">
                           <button
                             type="button"
-                            onClick={() => void handleDeleteCustomEngine(eng)}
-                            title="移除自定义 CLI"
-                            className="shrink-0 rounded-lg p-1.5 text-[var(--cw-text-faint)] opacity-0 transition group-hover:opacity-100 hover:bg-rose-500/12 hover:text-rose-500"
+                            onClick={() => {
+                              setShareEngineId(eng.id);
+                              openRemoteModal('share-mine');
+                            }}
+                            title="生成该引擎的一键分享链接发给朋友"
+                            className="rounded-lg p-1.5 text-[var(--cw-text-faint)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <Share2 className="h-3.5 w-3.5" />
                           </button>
-                        )}
+                          {isRemovable && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteCustomEngine(eng)}
+                              title="移除该 CLI 分身"
+                              className="rounded-lg p-1.5 text-[var(--cw-text-faint)] opacity-0 transition group-hover:opacity-100 hover:bg-rose-500/12 hover:text-rose-500"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-[var(--cw-border)] pt-2.5 text-[11px]">
@@ -1017,8 +1369,13 @@ export const EngineQuotaView: React.FC = () => {
                         : rawHealth;
                     const cleanVer = formatCleanVersion(eng.version);
                     const loginCmd =
-                      eng.healthStatus === 'signedout' ? CLI_LOGIN_COMMANDS[eng.id] : undefined;
+                      eng.healthStatus === 'signedout'
+                        ? eng.envVars?.COVE_LOGIN_CMD ||
+                          CLI_LOGIN_COMMANDS[eng.id] ||
+                          CLI_LOGIN_COMMANDS[eng.type]
+                        : undefined;
                     const isRemovable = !BUILTIN_IDS.has(eng.id);
+                    const isProfileClone = Boolean(eng.envVars?.COVE_PROFILE_DIR);
 
                     return (
                       <div
@@ -1033,9 +1390,10 @@ export const EngineQuotaView: React.FC = () => {
 
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="truncate text-[13px] font-medium text-[var(--cw-text)]/85">
-                                  {eng.name}
-                                </span>
+                                {renderInlineRenameTitle(
+                                  eng,
+                                  'text-[13px] font-medium text-[var(--cw-text)]/85'
+                                )}
                                 <span
                                   className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${toneBadgeClass(
                                     health.tone
@@ -1043,6 +1401,11 @@ export const EngineQuotaView: React.FC = () => {
                                 >
                                   {health.label}
                                 </span>
+                                {isProfileClone && (
+                                  <span className="shrink-0 rounded-md bg-[var(--cw-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cw-text-muted)]">
+                                    独立分身
+                                  </span>
+                                )}
                                 {cleanVer && (
                                   <span className="font-mono text-[10.5px] text-[var(--cw-text-faint)]">
                                     {cleanVer}
@@ -1059,7 +1422,7 @@ export const EngineQuotaView: React.FC = () => {
                                 onClick={() => {
                                   void navigator.clipboard?.writeText(loginCmd);
                                   setCopiedCliCmdId(eng.id);
-                                  showToast(`已复制「${loginCmd}」，在终端执行后点击重新检测`);
+                                  showToast('已复制登录命令，在终端执行后点击重新检测即可启用');
                                   setTimeout(() => setCopiedCliCmdId(null), 1800);
                                 }}
                                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)]"
@@ -1069,7 +1432,13 @@ export const EngineQuotaView: React.FC = () => {
                                 ) : (
                                   <Copy className="h-3 w-3 text-[var(--cw-text-muted)]" />
                                 )}
-                                <span>{copiedCliCmdId === eng.id ? '已复制' : '复制登录命令'}</span>
+                                <span>
+                                  {copiedCliCmdId === eng.id
+                                    ? '已复制'
+                                    : isProfileClone
+                                      ? '复制分身登录命令'
+                                      : '复制登录命令'}
+                                </span>
                               </button>
                             ) : (
                               <button
@@ -1096,15 +1465,20 @@ export const EngineQuotaView: React.FC = () => {
                         </div>
 
                         <div
-                          title={eng.binaryPath}
-                          className="truncate text-[11px] text-[var(--cw-text-faint)]"
+                          title={loginCmd || eng.binaryPath}
+                          className="min-w-0 max-w-full overflow-hidden truncate text-[11px] text-[var(--cw-text-faint)]"
                         >
                           {loginCmd ? (
                             <>
-                              在终端运行 <code className="rounded bg-[var(--cw-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--cw-text-muted)]">{loginCmd}</code> 完成授权，或改用上方直连 API / 远程节点
+                              在终端运行{' '}
+                              <code className="inline-block max-w-[240px] truncate align-bottom rounded bg-[var(--cw-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--cw-text-muted)]">
+                                {isProfileClone ? `${eng.type} 分身登录命令（点右上复制）` : loginCmd}
+                              </code>{' '}
+                              {isProfileClone ? '与主账号完全隔离' : '完成授权'}
                             </>
                           ) : (
-                            eng.fixHint || `未检测到 ${formatCompactPath(eng.binaryPath)}，按需安装或挂载路径`
+                            eng.fixHint ||
+                            `未检测到 ${formatCompactPath(eng.binaryPath)}，按需安装或挂载路径`
                           )}
                         </div>
                       </div>
@@ -1117,180 +1491,504 @@ export const EngineQuotaView: React.FC = () => {
         </div>
       </div>
 
-      {/* Add Remote SSH Execution Node Sheet */}
-      {addingNode && (
+      {/* Unified Friend Agent 1-Link + Beginner Tutorial + SSH Modal */}
+      {remoteModalOpen && (
         <div
           onClick={(e) => {
-            if (e.target === e.currentTarget) setAddingNode(false);
+            if (e.target === e.currentTarget) setRemoteModalOpen(false);
           }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm"
         >
-          <form
-            onSubmit={handleSaveNode}
-            className="cw-popover cw-modal-pop w-full max-w-lg rounded-2xl p-6 text-xs"
-          >
+          <div className="cw-popover cw-modal-pop max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl p-6 text-xs">
             <div className="mb-4 flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-[15px] font-semibold text-[var(--cw-text)]">
-                  添加远程 SSH 节点
+                <h3 className="text-[15px] font-semibold tracking-tight text-[var(--cw-text)]">
+                  连接好友 Agent 与远程节点
                 </h3>
                 <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--cw-text-muted)]">
-                  通过 SSH / Tailscale 连接远程机器上的 Claude Code、Codex、Antigravity 或直连 API 引擎，全程走远端机器原生环境
+                  推荐直接用「一条分享链接」添加好友托管的 Claude / Codex / API，无需配置复杂 SSH，代码留在你本机修改
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setAddingNode(false)}
+                onClick={() => setRemoteModalOpen(false)}
                 className="rounded-lg p-1.5 text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="space-y-3.5">
-              <div className="grid grid-cols-3 gap-3">
-                <div className="col-span-2">
-                  <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                    节点名称
+            {/* 3-Tab Apple Segmented Switcher */}
+            <div className="mb-5 grid grid-cols-3 gap-1 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)] p-1">
+              {(
+                [
+                  { id: 'paste-link', label: '粘贴好友分享链接', tag: '推荐' },
+                  { id: 'share-mine', label: '生成我的分享链接' },
+                  { id: 'ssh-advanced', label: '高级：SSH 远程机器' },
+                ] as const
+              ).map((tab) => {
+                const active = remoteTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setRemoteTab(tab.id)}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-[11.5px] font-medium transition ${
+                      active
+                        ? 'bg-[var(--cw-surface)] text-[var(--cw-text)] shadow-xs'
+                        : 'text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
+                    }`}
+                  >
+                    <span className="truncate">{tab.label}</span>
+                    {'tag' in tab && tab.tag && (
+                      <span className="shrink-0 rounded bg-emerald-500/14 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                        {tab.tag}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* TAB 1: PASTE FRIEND INVITE LINK (ZERO SSH) */}
+            {remoteTab === 'paste-link' && (
+              <form onSubmit={handleConnectInvite} className="space-y-4">
+                <div className="rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)]/65 p-4">
+                  <div className="mb-2.5 text-xs font-semibold text-[var(--cw-text)]">
+                    三步看懂：怎么直接借用朋友的海外 Claude / Codex 订阅
+                  </div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] p-3">
+                      <div className="text-[11px] font-semibold text-[var(--cw-text)]">
+                        第一步 · 朋友生成链接
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--cw-text-muted)]">
+                        让朋友在他的 CoveStack 点上方「生成我的分享链接」，选好已登录的 Claude 发给你
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] p-3">
+                      <div className="text-[11px] font-semibold text-[var(--cw-text)]">
+                        第二步 · 粘贴到下方
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--cw-text-muted)]">
+                        不用装 SSH、不用传代码仓库，把 <code className="font-mono">cove://agent/...</code> 粘贴进来点添加即可
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] p-3">
+                      <div className="text-[11px] font-semibold text-[var(--cw-text)]">
+                        第三步 · 对话随时切换
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--cw-text-muted)]">
+                        回到聊天输入框左下角模型菜单，随时切到朋友的 Agent 直接改你本机代码
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block font-medium text-[var(--cw-text-muted)]">
+                    好友发来的 Agent 分享链接
                   </label>
                   <input
                     required
-                    value={nodeName}
-                    onChange={(e) => setNodeName(e.target.value)}
-                    placeholder="例如：美国 Mac mini (Claude Max)"
-                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 outline-none focus:border-[var(--cw-border-strong)]"
+                    autoFocus
+                    spellCheck={false}
+                    value={inviteLinkInput}
+                    onChange={(e) => {
+                      setInviteLinkInput(e.target.value);
+                      if (inviteError) setInviteError(null);
+                    }}
+                    placeholder="cove://agent/eyJ2IjoxLCJ1cmwiOi..."
+                    className="w-full rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3.5 py-2.5 font-mono text-xs text-[var(--cw-text)] outline-none focus:border-[var(--cw-text)]"
                   />
                 </div>
+
                 <div>
-                  <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                    最大并发
+                  <label className="mb-1.5 block font-medium text-[var(--cw-text-muted)]">
+                    本地显示备注（选填）
                   </label>
                   <input
-                    type="number"
-                    min={1}
-                    max={16}
-                    value={maxConcurrency}
-                    onChange={(e) => setMaxConcurrency(Number(e.target.value))}
-                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono tabular-nums outline-none focus:border-[var(--cw-border-strong)]"
+                    type="text"
+                    value={inviteAliasInput}
+                    onChange={(e) => setInviteAliasInput(e.target.value)}
+                    placeholder="例如：美国好友的 Claude Max（留空则沿用好友设置的名称）"
+                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3.5 py-2 text-xs text-[var(--cw-text)] outline-none focus:border-[var(--cw-border-strong)]"
                   />
                 </div>
-              </div>
-              <p className="text-[11px] text-[var(--cw-text-faint)]">
-                托管个人 Claude / Codex 订阅建议保持并发为 1，自动排队串行执行更稳妥
-              </p>
 
-              <div>
-                <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                  SSH 主机别名或 user@host
-                </label>
-                <input
-                  required
-                  value={sshHost}
-                  onChange={(e) => setSshHost(e.target.value)}
-                  placeholder="例如：us-mac-mini 或 friend@100.x.y.z"
-                  className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
-                />
-              </div>
+                {inviteError && (
+                  <div className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/8 p-3 text-[11.5px] text-rose-600 dark:text-rose-400">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>{inviteError}</span>
+                  </div>
+                )}
 
-              <div>
-                <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
-                  远端 Git 仓库绝对路径
-                </label>
-                <input
-                  required
-                  value={repoPath}
-                  onChange={(e) => setRepoPath(e.target.value)}
-                  placeholder="/Users/friend/workspace/covestack"
-                  className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
-                />
-              </div>
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setRemoteModalOpen(false)}
+                    className="rounded-xl px-3.5 py-2 text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!inviteLinkInput.trim() || connectingInvite}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--cw-text)] px-4 py-2 font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-35"
+                  >
+                    {connectingInvite && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>{connectingInvite ? '正在验证并连接…' : '一键添加好友 Agent'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
 
-              {draftProbe && (
-                <div
-                  className={`rounded-xl border p-3.5 ${
-                    draftProbe.ok
-                      ? 'border-emerald-500/30 bg-emerald-500/8'
-                      : 'border-rose-500/30 bg-rose-500/8'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span
-                      className={`inline-flex items-center gap-1.5 font-medium ${
-                        draftProbe.ok
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-rose-600 dark:text-rose-400'
-                      }`}
+            {/* TAB 2: GENERATE MY SHARE LINK */}
+            {remoteTab === 'share-mine' && (
+              <form onSubmit={handleGenerateInvite} className="space-y-4">
+                <div className="rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)]/65 p-3.5 text-[11.5px] leading-relaxed text-[var(--cw-text-muted)]">
+                  将你本机已就绪的订阅 CLI（如海外 Claude Code / Codex）或 API 打包成专属链接发给好友。好友只借用模型推理能力修改他自己电脑上的文件，不会改动你本机仓库，也不会暴露你的原始密钥。
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1.5 block font-medium text-[var(--cw-text-muted)]">
+                      选择要分享的本机引擎
+                    </label>
+                    <select
+                      value={shareEngineId}
+                      onChange={(e) => setShareEngineId(e.target.value)}
+                      className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 text-xs text-[var(--cw-text)] outline-none focus:border-[var(--cw-border-strong)]"
                     >
-                      {draftProbe.ok ? (
-                        <CheckCircle2 className="h-4 w-4" />
-                      ) : (
-                        <AlertCircle className="h-4 w-4" />
-                      )}
-                      <span>{draftProbe.ok ? '连接与环境验证通过' : '环境验证未通过'}</span>
-                    </span>
-                    {draftProbe.branch && (
-                      <span className="font-mono text-[11px] text-[var(--cw-text-muted)]">
-                        {draftProbe.branch}
-                        {draftProbe.headSha ? ` @ ${draftProbe.headSha.slice(0, 7)}` : ''}
-                      </span>
+                      {shareableEngines.map((eng) => (
+                        <option key={eng.id} value={eng.id}>
+                          {eng.name} ({eng.healthStatus === 'ok' ? '已就绪' : '待登录/未就绪'})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="mb-1.5 block font-medium text-[var(--cw-text-muted)]">
+                      给好友看到的名称（选填）
+                    </label>
+                    <input
+                      type="text"
+                      value={shareAlias}
+                      onChange={(e) => setShareAlias(e.target.value)}
+                      placeholder="例如：美国 Claude Max 共享"
+                      className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 text-xs text-[var(--cw-text)] outline-none focus:border-[var(--cw-border-strong)]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="sm:col-span-2">
+                    <label className="mb-1.5 block font-medium text-[var(--cw-text-muted)]">
+                      好友访问你的网络地址
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={shareUrl}
+                      onChange={(e) => setShareUrl(e.target.value)}
+                      placeholder="http://100.x.y.z:4321 或 https://your-tunnel.trycloudflare.com"
+                      className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono text-xs text-[var(--cw-text)] outline-none focus:border-[var(--cw-border-strong)]"
+                    />
+                    {networkCandidates.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {networkCandidates.map((cand) => (
+                          <button
+                            key={cand.url}
+                            type="button"
+                            onClick={() => setShareUrl(cand.url)}
+                            className={`rounded-lg border px-2 py-0.5 text-[10.5px] transition ${
+                              shareUrl === cand.url
+                                ? 'border-[var(--cw-text)] bg-[var(--cw-surface)] font-medium text-[var(--cw-text)]'
+                                : 'border-[var(--cw-border)] bg-[var(--cw-card-soft)] text-[var(--cw-text-muted)] hover:text-[var(--cw-text)]'
+                            }`}
+                          >
+                            {cand.label}
+                          </button>
+                        ))}
+                      </div>
                     )}
                   </div>
-                  <p className="mt-1 text-[11.5px] text-[var(--cw-text-muted)]">
-                    {draftProbe.message}
-                  </p>
-                  {draftProbe.engines.length > 0 && (
-                    <div className="mt-2.5 flex flex-wrap gap-1.5">
-                      {draftProbe.engines.map((eng) => (
-                        <span
-                          key={eng.engineType}
-                          className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium ${
-                            eng.available && eng.signedIn
-                              ? toneBadgeClass('ready')
-                              : eng.available
-                                ? toneBadgeClass('warn')
-                                : toneBadgeClass('muted')
-                          }`}
-                        >
-                          {formatCapabilityName(eng.engineType)} ·{' '}
-                          {eng.available ? (eng.signedIn ? '已登录' : '未登录') : '未安装'}
+
+                  <div>
+                    <label className="mb-1.5 block font-medium text-[var(--cw-text-muted)]">
+                      每日调用次数上限
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10000}
+                      value={shareRunLimit}
+                      onChange={(e) => setShareRunLimit(Number(e.target.value))}
+                      className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono text-xs tabular-nums text-[var(--cw-text)] outline-none focus:border-[var(--cw-border-strong)]"
+                    />
+                  </div>
+                </div>
+
+                {!hostBoundAll && (
+                  <div className="rounded-xl border border-amber-500/25 bg-amber-500/8 px-3.5 py-2.5 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+                    异地跨国连入小贴士：推荐双方安装免费 <strong>Tailscale</strong> 登录同一组网（或使用 Cloudflare Tunnel 公网转发），并以 <code className="rounded bg-[var(--cw-surface)] px-1.5 py-0.5 font-mono">COVE_HOST=0.0.0.0</code> 启动本服务让好友设备可连入
+                  </div>
+                )}
+
+                {generatedInviteLink && (
+                  <div className="space-y-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/8 p-3.5">
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="h-4 w-4" />
+                        <span>专属分享链接已就绪（发给好友粘贴即可）</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(generatedInviteLink);
+                          setCopiedInviteLink(true);
+                          setTimeout(() => setCopiedInviteLink(false), 2000);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--cw-text)] px-2.5 py-1 text-[11px] font-medium text-[var(--cw-bg)]"
+                      >
+                        {copiedInviteLink ? (
+                          <Check className="h-3 w-3" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        <span>{copiedInviteLink ? '已复制' : '复制链接'}</span>
+                      </button>
+                    </div>
+                    <div className="break-all rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] p-2.5 font-mono text-[11px] text-[var(--cw-text)]">
+                      {generatedInviteLink}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setRemoteModalOpen(false)}
+                    className="rounded-xl px-3.5 py-2 text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                  >
+                    关闭
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!shareEngineId || generatingInvite}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--cw-text)] px-4 py-2 font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-35"
+                  >
+                    {generatingInvite && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>生成并复制分享链接</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* TAB 3: ADVANCED SSH NODE WITH PLAIN-CHINESE BEGINNER GUIDE */}
+            {remoteTab === 'ssh-advanced' && (
+              <form onSubmit={handleSaveNode} className="space-y-3.5">
+                <div className="rounded-2xl border border-[var(--cw-border)] bg-[var(--cw-card-soft)]/70 p-3.5">
+                  <button
+                    type="button"
+                    onClick={() => setSshGuideOpen((v) => !v)}
+                    className="flex w-full items-center justify-between text-left text-xs font-semibold text-[var(--cw-text)]"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <BookOpen className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
+                      <span>白话教程：什么时候才用 SSH？下面三格分别填什么？</span>
+                    </span>
+                    {sshGuideOpen ? (
+                      <ChevronUp className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 text-[var(--cw-text-muted)]" />
+                    )}
+                  </button>
+
+                  {sshGuideOpen && (
+                    <div className="mt-2.5 space-y-2.5 border-t border-[var(--cw-border)] pt-2.5 text-[11px] leading-relaxed text-[var(--cw-text-muted)]">
+                      <p>
+                        如果<strong>只是想借用朋友的海外 Claude 账号改你自己电脑上的代码</strong>，不需要配置 SSH，请直接切回第一个标签<strong>「粘贴链接用好友 Agent」</strong>。只有当你想把代码放到另一台远程服务器 / Mac mini 的硬盘上编译运行时，才填下面三项：
+                      </p>
+                      <div className="space-y-1.5 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] p-2.5">
+                        <div>
+                          <strong className="text-[var(--cw-text)]">节点名称</strong>：给那台远程电脑起个好记的名字（例如 <code className="font-mono">美国 Mac mini</code>）
+                        </div>
+                        <div>
+                          <strong className="text-[var(--cw-text)]">SSH 主机 (user@host)</strong>：远程电脑的「登录用户名@IP 地址」（例如 <code className="font-mono">alex@100.86.12.5</code>）
+                        </div>
+                        <div>
+                          <strong className="text-[var(--cw-text)]">远端 Git 仓库路径</strong>：代码文件夹在那台远程电脑里的完整路径（例如 <code className="font-mono">/Users/alex/my-app</code>）
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2">
+                        <span className="text-[11px] text-[var(--cw-text-muted)]">
+                          不知道后两项？在远端电脑项目文件夹打开终端运行这条命令即可一键打出：
                         </span>
-                      ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(SSH_INFO_HELPER_CMD);
+                            setCopiedSshHelper(true);
+                            showToast('已复制自查命令，去远端电脑终端粘贴回车即可看到 user@ip:路径');
+                            setTimeout(() => setCopiedSshHelper(false), 2000);
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-card-soft)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--cw-text)] hover:bg-[var(--cw-surface-hover)]"
+                        >
+                          {copiedSshHelper ? (
+                            <Check className="h-3 w-3 text-emerald-500" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>{copiedSshHelper ? '已复制命令' : '复制自查命令'}</span>
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
-              )}
-            </div>
 
-            <div className="mt-5 flex items-center justify-between gap-2">
-              <button
-                type="button"
-                disabled={!sshHost.trim() || !repoPath.trim() || probingDraft}
-                onClick={() => void handleProbeDraftNode()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3.5 py-2 font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)] disabled:opacity-40"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${probingDraft ? 'animate-spin' : ''}`} />
-                <span>{probingDraft ? '验证中…' : '测试连接与登录态'}</span>
-              </button>
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="col-span-2">
+                    <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
+                      节点名称（好记的备注）
+                    </label>
+                    <input
+                      required
+                      value={nodeName}
+                      onChange={(e) => setNodeName(e.target.value)}
+                      placeholder="例如：美国 Mac mini (Claude Max)"
+                      className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 outline-none focus:border-[var(--cw-border-strong)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
+                      最大并发
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={16}
+                      value={maxConcurrency}
+                      onChange={(e) => setMaxConcurrency(Number(e.target.value))}
+                      className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono tabular-nums outline-none focus:border-[var(--cw-border-strong)]"
+                    />
+                  </div>
+                </div>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setAddingNode(false)}
-                  className="rounded-lg px-3.5 py-2 text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={!canSaveNode || savingNode}
-                  title={!canSaveNode ? '请先完成连接与登录态测试' : undefined}
-                  className="rounded-lg bg-[var(--cw-text)] px-4 py-2 font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-35"
-                >
-                  {savingNode ? '保存中…' : '保存节点'}
-                </button>
-              </div>
-            </div>
-          </form>
+                <div>
+                  <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
+                    远端电脑用户名与地址（user@host）
+                  </label>
+                  <input
+                    required
+                    value={sshHost}
+                    onChange={(e) => setSshHost(e.target.value)}
+                    placeholder="例如：friend@100.86.12.5 或 ~/.ssh/config 中的别名"
+                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block font-medium text-[var(--cw-text-muted)]">
+                    远端电脑上的代码文件夹路径
+                  </label>
+                  <input
+                    required
+                    value={repoPath}
+                    onChange={(e) => setRepoPath(e.target.value)}
+                    placeholder="/Users/friend/workspace/my-project"
+                    className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 font-mono outline-none focus:border-[var(--cw-border-strong)]"
+                  />
+                </div>
+
+                {draftProbe && (
+                  <div
+                    className={`rounded-xl border p-3.5 ${
+                      draftProbe.ok
+                        ? 'border-emerald-500/30 bg-emerald-500/8'
+                        : 'border-rose-500/30 bg-rose-500/8'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span
+                        className={`inline-flex items-center gap-1.5 font-medium ${
+                          draftProbe.ok
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {draftProbe.ok ? (
+                          <CheckCircle2 className="h-4 w-4" />
+                        ) : (
+                          <AlertCircle className="h-4 w-4" />
+                        )}
+                        <span>{draftProbe.ok ? '连接与环境验证通过' : '环境验证未通过'}</span>
+                      </span>
+                      {draftProbe.branch && (
+                        <span className="font-mono text-[11px] text-[var(--cw-text-muted)]">
+                          {draftProbe.branch}
+                          {draftProbe.headSha ? ` @ ${draftProbe.headSha.slice(0, 7)}` : ''}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[11.5px] text-[var(--cw-text-muted)]">
+                      {draftProbe.message}
+                    </p>
+                    {draftProbe.engines.length > 0 && (
+                      <div className="mt-2.5 flex flex-wrap gap-1.5">
+                        {draftProbe.engines.map((eng) => (
+                          <span
+                            key={eng.engineType}
+                            className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium ${
+                              eng.available && eng.signedIn
+                                ? toneBadgeClass('ready')
+                                : eng.available
+                                  ? toneBadgeClass('warn')
+                                  : toneBadgeClass('muted')
+                            }`}
+                          >
+                            {formatCapabilityName(eng.engineType)} ·{' '}
+                            {eng.available ? (eng.signedIn ? '已登录' : '未登录') : '未安装'}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="mt-5 flex items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={!sshHost.trim() || !repoPath.trim() || probingDraft}
+                    onClick={() => void handleProbeDraftNode()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3.5 py-2 font-medium text-[var(--cw-text)] transition hover:bg-[var(--cw-surface-hover)] disabled:opacity-40"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${probingDraft ? 'animate-spin' : ''}`} />
+                    <span>{probingDraft ? '验证中…' : '测试连接与登录态'}</span>
+                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setRemoteModalOpen(false)}
+                      className="rounded-xl px-3.5 py-2 text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={!canSaveNode || savingNode}
+                      title={!canSaveNode ? '请先完成连接与登录态测试' : undefined}
+                      className="rounded-xl bg-[var(--cw-text)] px-4 py-2 font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-35"
+                    >
+                      {savingNode ? '保存中…' : '保存节点'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+          </div>
         </div>
       )}
 

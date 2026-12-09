@@ -140,6 +140,7 @@ export const ChatWorkspace: React.FC = () => {
 
   const [input, setInput] = useState('');
   const [selectedRoleId, setSelectedRoleId] = useState('role-pmo');
+  const [engineOverride, setEngineOverride] = useState<string>('');
   const [modelOverride, setModelOverride] = useState<string>('');
   const [effortOverride, setEffortOverride] = useState<string>('');
   const [permissionPreset, setPermissionPreset] = useState<'auto' | 'skip_confirm' | 'read_only'>(
@@ -320,6 +321,8 @@ export const ChatWorkspace: React.FC = () => {
     } else if (session?.roleId) {
       setSelectedRoleId(session.roleId);
     }
+    setEngineOverride('');
+    setModelOverride('');
     setMoreMenuOpen(false);
     setComposerOptsOpen(false);
   }, [draftTask, session?.id, session?.roleId, session?.pmoRole, activeGoal?.assignedRoleId]);
@@ -631,6 +634,7 @@ export const ChatWorkspace: React.FC = () => {
             }
           : {}),
         roleId: !pubId ? selectedRoleId : undefined,
+        engineOverride: !pubId ? engineOverride || undefined : undefined,
         modelOverride: !pubId ? modelOverride || undefined : undefined,
         effortOverride: !pubId ? effortOverride || undefined : undefined,
         permissionPreset,
@@ -654,6 +658,7 @@ export const ChatWorkspace: React.FC = () => {
           ? { execNodeId: selectedExecNodeId }
           : {}),
       roleId: selectedRoleId,
+      engineOverride: engineOverride || undefined,
       modelOverride: modelOverride || undefined,
       effortOverride: effortOverride || undefined,
       permissionPreset,
@@ -899,6 +904,7 @@ export const ChatWorkspace: React.FC = () => {
                       await sendChat(activeSessionId, {
                         content: `【澄清回复】\n${res.formattedReply}`,
                         roleId: selectedRoleId,
+                        engineOverride: engineOverride || undefined,
                         modelOverride: modelOverride || undefined,
                         effortOverride: effortOverride || undefined,
                         permissionPreset,
@@ -1725,6 +1731,7 @@ export const ChatWorkspace: React.FC = () => {
                     value={selectedRoleId}
                     onChange={(val) => {
                       setSelectedRoleId(val);
+                      setEngineOverride('');
                       setModelOverride('');
                       setEffortOverride('');
                     }}
@@ -1746,18 +1753,37 @@ export const ChatWorkspace: React.FC = () => {
 
                 {!isWorkerCabin &&
                   (() => {
-                    const currentEngId = activeEngine?.id || activeRole?.primaryEngineId || 'gemini';
-                    const currentModel = modelOverride || activeRole?.primaryModel || '';
+                    const effectiveEngine =
+                      (engineOverride ? engineMap.get(engineOverride) : undefined) || activeEngine;
+                    const currentEngId =
+                      effectiveEngine?.id || activeRole?.primaryEngineId || 'gemini';
+                    const currentModel =
+                      modelOverride ||
+                      (engineOverride
+                        ? effectiveEngine?.defaultModel ||
+                          effectiveEngine?.availableModels?.[0] ||
+                          ''
+                        : activeRole?.primaryModel || effectiveEngine?.defaultModel || '');
                     const candidateEngines = [
                       ...(activeEngine ? [activeEngine] : []),
                       ...engines.filter(
                         (e) =>
                           e.id !== 'mock' &&
                           e.id !== activeEngine?.id &&
-                          (e.healthStatus === 'ok' || e.type === 'api')
+                          (e.healthStatus === 'ok' || e.type === 'api' || e.id === engineOverride)
                       ),
                     ];
                     const multiEngine = candidateEngines.length > 1;
+                    const modelCounts = new Map<string, number>();
+                    for (const eng of candidateEngines) {
+                      const ms =
+                        eng.availableModels.length > 0
+                          ? eng.availableModels
+                          : [eng.defaultModel || 'default'];
+                      for (const m of ms) {
+                        modelCounts.set(m, (modelCounts.get(m) || 0) + 1);
+                      }
+                    }
                     const modelOptions =
                       candidateEngines.length > 0
                         ? candidateEngines.flatMap((eng) => {
@@ -1767,22 +1793,38 @@ export const ChatWorkspace: React.FC = () => {
                                 : [eng.defaultModel || 'default'];
                             const vendor = resolveEngineVendor({
                               id: eng.id,
-                              type: eng.type,
+                              type: eng.envVars?.COVE_PEER_ENGINE_TYPE || eng.type,
                               name: eng.name,
                               baseUrl: eng.envVars?.COVE_API_BASE_URL,
                             });
-                            return models.map((m) => ({
-                              value: `${eng.id}::${m}`,
-                              label: m,
-                              subLabel: multiEngine ? eng.name : undefined,
-                              icon: multiEngine ? (
-                                <EngineBrandIcon
-                                  vendor={vendor}
-                                  size={13}
-                                  className="text-[var(--cw-text-muted)]"
-                                />
-                              ) : undefined,
-                            }));
+                            const isPeer = eng.envVars?.COVE_PEER_AGENT === '1';
+                            const isProfile = Boolean(eng.envVars?.COVE_PROFILE_DIR);
+                            const sourceTag = isPeer
+                              ? '好友共享'
+                              : eng.type === 'api'
+                                ? '直连 API'
+                                : isProfile
+                                  ? '订阅分身'
+                                  : '本机订阅';
+                            return models.map((m) => {
+                              const isRoleDefault =
+                                eng.id === activeRole?.primaryEngineId &&
+                                m === activeRole?.primaryModel;
+                              const duplicateModel = (modelCounts.get(m) || 0) > 1;
+                              return {
+                                value: `${eng.id}::${m}`,
+                                label: duplicateModel ? `${m} · ${eng.name}` : m,
+                                subLabel: multiEngine ? `${eng.name} · ${sourceTag}` : undefined,
+                                badge: isRoleDefault ? '默认' : isPeer ? '好友' : undefined,
+                                icon: (
+                                  <EngineBrandIcon
+                                    vendor={vendor}
+                                    size={13}
+                                    className="text-[var(--cw-text-muted)]"
+                                  />
+                                ),
+                              };
+                            });
                           })
                         : [
                             {
@@ -1796,7 +1838,8 @@ export const ChatWorkspace: React.FC = () => {
                         size="sm"
                         variant="ghost"
                         placement="top"
-                        menuMinWidth={220}
+                        menuMinWidth={248}
+                        ariaLabel="按轮次自由切换引擎与模型"
                         value={`${currentEngId}::${currentModel}`}
                         onChange={(compositeVal) => {
                           const sepIdx = compositeVal.indexOf('::');
@@ -1806,25 +1849,15 @@ export const ChatWorkspace: React.FC = () => {
                             sepIdx >= 0 ? compositeVal.slice(sepIdx + 2) : compositeVal;
                           if (
                             activeRole &&
-                            chosenEngId &&
-                            chosenEngId !== activeRole.primaryEngineId
+                            chosenEngId === activeRole.primaryEngineId &&
+                            chosenModel === activeRole.primaryModel
                           ) {
+                            setEngineOverride('');
                             setModelOverride('');
-                            void api
-                              .updateRole(activeRole.id, {
-                                primaryEngineId: chosenEngId,
-                                primaryModel: chosenModel,
-                              })
-                              .then(() => refreshRoles())
-                              .then(() => {
-                                const engName =
-                                  engines.find((e) => e.id === chosenEngId)?.name || chosenEngId;
-                                showToast(`已为「${activeRole.name}」切换模型至 ${chosenModel} (${engName})`);
-                              })
-                              .catch((err) =>
-                                showToast(err instanceof Error ? err.message : '切换模型失败')
-                              );
                           } else {
+                            setEngineOverride(
+                              chosenEngId === activeRole?.primaryEngineId ? '' : chosenEngId
+                            );
                             setModelOverride(chosenModel);
                           }
                         }}

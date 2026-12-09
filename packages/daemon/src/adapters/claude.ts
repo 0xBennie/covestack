@@ -44,8 +44,12 @@ export class ClaudeAdapter implements CliAdapter {
             status: 'signedout',
             binaryPath: bin,
             version,
-            message: 'Claude Code CLI 已安装，但尚未登录',
-            fixHint: '在终端运行 claude auth login 完成登录授权',
+            message: engine.envVars?.COVE_PROFILE_DIR
+              ? '独立订阅分身尚未登录账号'
+              : 'Claude Code CLI 已安装，但尚未登录',
+            fixHint: engine.envVars?.COVE_LOGIN_CMD
+              ? `在终端运行：${engine.envVars.COVE_LOGIN_CMD}`
+              : '在终端运行 claude auth login 完成登录授权',
           };
         }
       } catch {

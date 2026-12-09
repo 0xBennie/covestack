@@ -1,4 +1,5 @@
 import { Access,isAllowedControlOrigin,isAllowedControlRequest,loopback,unauthorized } from './access.js';
+import { ensurePeerTables, isAuthenticatedPeerRequest, mountPeerAndProfileRoutes } from './peer-bridge.js';
 import { mountCollaboration } from './collaboration.js';
 import { CollaborationStore } from '../db/collaboration.js';
 import { PublishedRuns } from '../orchestrator/published-runs.js';
@@ -212,9 +213,10 @@ export function createDaemonRuntime(options: {
 
   const access=new Access(db,options.paths.dataDir);
   const store=new CollaborationStore(db);
+  ensurePeerTables(db);
   const app = express();
   app.use((req, res, next) => {
-    if (isAllowedControlRequest(req)) {
+    if (isAllowedControlRequest(req) || isAuthenticatedPeerRequest(req, db)) {
       next();
     } else {
       res.status(403).json({ error: 'CoveStack daemon only accepts requests from local clients' });
@@ -1537,18 +1539,8 @@ export function createDaemonRuntime(options: {
       });
     }
 
-    const existingAll = listEngines(db);
     let targetId = parsed.data.engineId?.trim() || '';
-    const existingById = targetId ? getEngineById(db, targetId) : null;
-    const existingSameBase = !existingById
-      ? existingAll.find(
-          (e) =>
-            e.type === 'api' &&
-            (e.envVars?.COVE_API_BASE_URL || e.binaryPath || '').replace(/\/+$/, '') ===
-              discovered.baseUrl!.replace(/\/+$/, '')
-        )
-      : null;
-    const existing = existingById || existingSameBase;
+    const existing = targetId ? getEngineById(db, targetId) : null;
 
     const envVars: Record<string, string> = {
       COVE_API_FORMAT: discovered.apiFormat,
@@ -1559,18 +1551,20 @@ export function createDaemonRuntime(options: {
       discovered.availableModels && discovered.availableModels.length > 0
         ? discovered.availableModels
         : [discovered.defaultModel];
-    const displayName = discovered.providerName || 'Direct API';
-    const healthMsg = `${displayName} 直连就绪 · 默认 ${discovered.defaultModel}`;
+    const providerLabel = discovered.providerName || 'Direct API';
+    const customAlias = parsed.data.alias?.trim() || '';
 
     if (existing) {
       targetId = existing.id;
+      const nextName = customAlias || existing.name || providerLabel;
+      const healthMsg = `${providerLabel} 直连就绪 · 默认 ${discovered.defaultModel}`;
       db.prepare(
         `UPDATE engines SET
           name = ?, binary_path = ?, default_model = ?, available_models = ?,
           args_template = ?, env_vars = ?, health_status = 'ok', health_message = ?, fix_hint = NULL
          WHERE id = ?`
       ).run(
-        existingById ? existing.name : displayName,
+        nextName,
         discovered.baseUrl,
         discovered.defaultModel,
         JSON.stringify(models),
@@ -1586,10 +1580,14 @@ export function createDaemonRuntime(options: {
         .replace(/^-|-$/g, '')
         .slice(0, 36);
       targetId = baseId || 'direct-api';
-      let suffix = 2;
+      let suffix = 1;
       while (getEngineById(db, targetId)) {
-        targetId = `${baseId}-${suffix++}`;
+        suffix += 1;
+        targetId = `${baseId}-${suffix}`;
       }
+      const displayName =
+        customAlias || (suffix > 1 ? `${providerLabel} #${suffix}` : providerLabel);
+      const healthMsg = `${providerLabel} 直连就绪 · 默认 ${discovered.defaultModel}`;
       db.prepare(
         `INSERT INTO engines (
           id, name, type, binary_path, default_model, default_effort,
@@ -1618,12 +1616,20 @@ export function createDaemonRuntime(options: {
     res.json({
       ok: true,
       engine: saved ? sanitizeEngineForClient(saved) : null,
-      providerName: displayName,
+      providerName: saved?.name || providerLabel,
       defaultModel: discovered.defaultModel,
       availableModels: models,
       latencyMs: discovered.latencyMs,
       message: discovered.message,
     });
+  });
+
+  mountPeerAndProfileRoutes({
+    app,
+    db,
+    access,
+    dataDir: options.paths.dataDir,
+    broadcast,
   });
 
   app.post('/api/engines', async (req, res) => {

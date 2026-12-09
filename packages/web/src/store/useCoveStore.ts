@@ -246,6 +246,7 @@ interface CoveState {
     syncLocalChanges?: boolean;
     parallelTarget?: { publishedAgentId: string; execNodeId?: string };
     roleId?: string;
+    engineOverride?: string;
     modelOverride?: string;
     effortOverride?: string;
     permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';
@@ -268,6 +269,7 @@ interface CoveState {
       publishedAgentId?: string;
       execNodeId?: string;
       roleId?: string;
+      engineOverride?: string;
       modelOverride?: string;
       effortOverride?: string;
       permissionPreset?: 'auto' | 'skip_confirm' | 'read_only';

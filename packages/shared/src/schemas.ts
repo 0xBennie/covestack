@@ -299,6 +299,7 @@ export const LaunchTaskSchema = z.object({
   track: GoalTrackSchema.default('main'),
   parentGoalId: z.string().nullable().optional(),
   roleId: z.string().optional(),
+  engineOverride: z.string().optional(),
   modelOverride: z.string().optional(),
   effortOverride: z.string().optional(),
   permissionPreset: z.enum(['auto', 'skip_confirm', 'read_only']).optional(),
@@ -316,6 +317,7 @@ export const ChatRequestSchema = z.object({
   clientRequestId: z.string().min(1).max(256).optional(),
   content: z.string().min(1),
   roleId: z.string().optional(),
+  engineOverride: z.string().optional(),
   modelOverride: z.string().optional(),
   effortOverride: z.string().optional(),
   permissionPreset: z.enum(['auto', 'skip_confirm', 'read_only']).optional(),
@@ -356,6 +358,25 @@ export const AutoConnectApiEngineSchema = z.object({
   apiKey: z.string().min(1),
   baseUrl: z.string().optional(),
   engineId: z.string().optional(),
+  alias: z.string().max(80).optional(),
+});
+
+export const CreateCliProfileSchema = z.object({
+  type: z.enum(['claude', 'codex', 'gemini']),
+  name: z.string().min(1).max(80),
+});
+
+export const CreatePeerInviteSchema = z.object({
+  engineId: z.string().min(1),
+  alias: z.string().max(80).optional(),
+  publicUrl: z.string().optional(),
+  dailyRunLimit: z.number().int().min(1).max(10000).default(80),
+  dailyTokenLimit: z.number().int().min(1000).max(500_000_000).default(3_000_000),
+});
+
+export const ConnectPeerInviteSchema = z.object({
+  inviteLink: z.string().min(6),
+  alias: z.string().max(80).optional(),
 });
 
 export const UpdateEngineSchema = z.object({
