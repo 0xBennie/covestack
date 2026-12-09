@@ -234,13 +234,6 @@ export const Sidebar: React.FC = () => {
           badge: boardBadge || undefined,
           badgeTone: stalledGoals > 0 || pendingDecisions > 0 ? 'amber' : 'neutral',
         },
-        {
-          id: 'ideas',
-          label: '备忘池',
-          icon: <Lightbulb className="h-3.5 w-3.5" />,
-          badge: inboxIdeas || undefined,
-          badgeTone: 'neutral',
-        },
       ];
 
   const handleQuickOpenFolder = async () => {
@@ -1072,6 +1065,15 @@ export const Sidebar: React.FC = () => {
                             },
                           },
                           {
+                            label: '打开此文件夹备忘池',
+                            icon: <Lightbulb className="h-3.5 w-3.5" />,
+                            onClick: async () => {
+                              if (!isCurrent) await selectProject(proj.id);
+                              setCollapsedProjects((prev) => ({ ...prev, [proj.id]: false }));
+                              setActiveNav('ideas');
+                            },
+                          },
+                          {
                             label: '工作区设置…',
                             icon: <Settings2 className="h-3.5 w-3.5" />,
                             onClick: () => openManageProject(proj),
@@ -1093,9 +1095,11 @@ export const Sidebar: React.FC = () => {
                       onClick={() => {
                         if (!isCurrent) {
                           setCollapsedProjects((prev) => ({ ...prev, [proj.id]: false }));
-                          setActiveNav('chat');
+                          if (activeNav !== 'ideas' && activeNav !== 'board') {
+                            setActiveNav('chat');
+                          }
                           void selectProject(proj.id);
-                        } else if (activeNav !== 'chat') {
+                        } else if (activeNav !== 'chat' && activeNav !== 'ideas') {
                           setCollapsedProjects((prev) => ({ ...prev, [proj.id]: false }));
                           void openPmoConsole();
                         } else {
@@ -1208,6 +1212,27 @@ export const Sidebar: React.FC = () => {
                             </button>
                           </span>
                         </div>
+
+                        {/* Per-Folder Exclusive Memo / Idea Pool */}
+                        <button
+                          type="button"
+                          onClick={() => setActiveNav('ideas')}
+                          className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12.5px] transition ${
+                            activeNav === 'ideas'
+                              ? 'bg-[var(--cw-active-pill)] font-medium text-[var(--cw-active-pill-text)]'
+                              : 'text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]'
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Lightbulb className="h-3.5 w-3.5 shrink-0 text-amber-500/80" />
+                            <span className="truncate">备忘池</span>
+                          </span>
+                          {inboxIdeas > 0 && (
+                            <span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-[var(--cw-surface-hover)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cw-text-muted)]">
+                              {inboxIdeas}
+                            </span>
+                          )}
+                        </button>
 
                         {/* Main Quests */}
                         {activeMainGoals.length > 0 && (
