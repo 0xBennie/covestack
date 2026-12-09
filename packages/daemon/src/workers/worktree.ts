@@ -206,6 +206,20 @@ export async function createWorktree(input: CreateWorktreeInput): Promise<Worktr
 
   await runGit(repoPath, ['worktree', 'add', '-b', rawBranch, destDir, baseBranch]);
 
+  // Bootstrap gitignored local environment files (Crystal / Vibe Kanban pattern) so isolated
+  // worktree tests/scripts inherit .env* / .secrets without dirtying git status or diffs.
+  for (const envEntry of ['.env', '.env.local', '.env.development.local', '.env.test.local', '.secrets']) {
+    const srcEnv = path.join(repoPath, envEntry);
+    const dstEnv = path.join(destDir, envEntry);
+    if (!fs.existsSync(srcEnv) || fs.existsSync(dstEnv)) continue;
+    try {
+      await runGit(repoPath, ['check-ignore', '-q', envEntry]);
+      fs.symlinkSync(srcEnv, dstEnv);
+    } catch {
+      // Only link when explicitly gitignored in repoPath so worktree git status stays clean
+    }
+  }
+
   const now = Date.now();
   db.prepare(`
     INSERT INTO worktrees (id, project_id, goal_id, branch_name, path, base_branch, status, created_at, base_commit_sha)

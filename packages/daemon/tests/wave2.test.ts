@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,8 @@ import { createDaemonRuntime } from '../src/api/server.js';
 import { createDatabase } from '../src/db/database.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { ContextManager } from '../src/orchestrator/context.js';
+import { LocalWorkerNode } from '../src/workers/local-worker.js';
+import { createWorktree } from '../src/workers/worktree.js';
 
 const engine: EngineConfig = {
   id: 'wave2', name: 'Fixture', type: 'api', binaryPath: '', argsTemplate: 'openai',
@@ -227,4 +230,148 @@ it('carries the full committed anchor and subsequent messages through an actual 
     expect(next.systemPrompt).toContain('saved-reply');
     expect(readThread()).toMatchObject({ external_session_id: 'thread-codex' });
   } finally { await runtime.close(); }
+});
+
+describe('unified workbench architecture (local asset bridge, dual-lane pool, worktree env bootstrap)', () => {
+  it('streams local media via /api/local-file while blocking sensitive .env and key files', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wave2-asset-'));
+    disposable.push(dataDir);
+    const imgPath = path.join(dataDir, 'lookbook_12x.jpg');
+    const envPath = path.join(dataDir, '.env');
+    fs.writeFileSync(imgPath, 'fake-jpeg-bytes');
+    fs.writeFileSync(envPath, 'SECRET=123');
+
+    const runtime = createDaemonRuntime({
+      defaultRepoPath: dataDir,
+      seedDemoData: false,
+      skipInitialHealthCheck: true,
+      disableAutoResume: true,
+      disableAutoUpdateCheck: true,
+      paths: {
+        port: 0,
+        dataDir,
+        dbPath: ':memory:',
+        worktreeRoot: path.join(dataDir, 'trees'),
+        snapshotRoot: path.join(dataDir, 'snapshots'),
+        mcpConfigRoot: path.join(dataDir, 'mcp'),
+        stallThresholdMs: 90000,
+        heartbeatIntervalMs: 30000,
+      },
+    });
+    await new Promise<void>((resolve) => runtime.server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = runtime.server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const okRes = await fetch(
+        `http://127.0.0.1:${port}/api/local-file?path=${encodeURIComponent(`file://${imgPath}#L1`)}`
+      );
+      expect(okRes.status).toBe(200);
+      expect(await okRes.text()).toBe('fake-jpeg-bytes');
+
+      const blockedRes = await fetch(
+        `http://127.0.0.1:${port}/api/local-file?path=${encodeURIComponent(envPath)}`
+      );
+      expect(blockedRes.status).toBe(404);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('never starves interactive primary chat when background worktree pool is full', async () => {
+    const db = createDatabase(':memory:');
+    try {
+      const node = new LocalWorkerNode(new ContextManager(db), 1);
+      const mockEngine: EngineConfig = { ...engine, id: 'mock', type: 'mock', defaultModel: 'cove-sim-v1' };
+      let releaseBg!: () => void;
+      const bgGate = new Promise<void>((r) => {
+        releaseBg = r;
+      });
+      const registryMod = await import('../src/adapters/registry.js');
+      const fakeAdapter = {
+        type: 'mock' as const,
+        checkHealth: async () => ({ status: 'ok' as const, binaryPath: 'mock', message: 'ok' }),
+        run: async (opts: { prompt: string; onEvent: (ev: { type: 'done'; finalText: string }) => void }) => {
+          if (opts.prompt === 'bg-long') await bgGate;
+          opts.onEvent({ type: 'done', finalText: `done:${opts.prompt}` });
+          return `done:${opts.prompt}`;
+        },
+      };
+      vi.spyOn(registryMod, 'getCliAdapter').mockReturnValue(fakeAdapter);
+
+      const hooks = {
+        onHeartbeat: () => {},
+        onTextDelta: () => {},
+        onTraceStep: () => {},
+        onExternalSessionId: () => {},
+        onRateLimit: () => {},
+      };
+      const bgPromise = node.execute(
+        {
+          runId: 'run-bg',
+          sessionId: 's-bg',
+          projectId: 'p1',
+          roleId: 'role-backend',
+          roleSlug: 'backend',
+          engine: mockEngine,
+          permission: 'worktree_write',
+          cwd: os.tmpdir(),
+          prompt: 'bg-long',
+          lane: 'background',
+        },
+        hooks
+      );
+      const fastRes = await node.execute(
+        {
+          runId: 'run-fast',
+          sessionId: 's-primary',
+          projectId: 'p1',
+          roleId: 'role-pmo',
+          roleSlug: 'pmo',
+          engine: mockEngine,
+          permission: 'worktree_write',
+          cwd: os.tmpdir(),
+          prompt: 'interactive-chat',
+          lane: 'interactive',
+        },
+        hooks
+      );
+      expect(fastRes.finalText).toBe('done:interactive-chat');
+      releaseBg();
+      const bgRes = await bgPromise;
+      expect(bgRes.finalText).toBe('done:bg-long');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('auto-bootstraps gitignored .env into isolated worktrees without dirtying git status', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wave2-wt-env-'));
+    disposable.push(root);
+    const repo = path.join(root, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'dev@covestack.local'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Cove Dev'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, '.gitignore'), '.env\n');
+    fs.writeFileSync(path.join(repo, 'index.ts'), 'export const x = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, '.env'), 'LOCAL_KEY=works\n');
+
+    const db = createDatabase(':memory:');
+    seedDatabase(db, { defaultRepoPath: repo, seedDemoData: false });
+    try {
+      const wt = await createWorktree({
+        db,
+        worktreeRoot: path.join(root, 'worktrees'),
+        projectId: 'proj-coveworker',
+        repoPath: repo,
+      });
+      expect(fs.readFileSync(path.join(wt.path, '.env'), 'utf8')).toBe('LOCAL_KEY=works\n');
+      const statusOut = execFileSync('git', ['status', '--porcelain'], { cwd: wt.path, encoding: 'utf8' });
+      expect(statusOut.trim()).toBe('');
+    } finally {
+      db.close();
+    }
+  });
 });

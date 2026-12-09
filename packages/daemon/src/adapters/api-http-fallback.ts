@@ -105,7 +105,10 @@ export async function runHttpFallback(conn: ResolvedApiConnection, model: string
   const anthropic = conn.apiFormat === 'anthropic';
   const endpoint = anthropic ? buildAnthropicEndpoint(conn.baseUrl) : buildOpenAiEndpoint(conn.baseUrl);
   const canWrite = options.permission !== 'read_only' && options.permissionPreset !== 'read_only';
-  const tools = buildCodingTools(canWrite).map(t => anthropic
+  const tools = buildCodingTools(canWrite, {
+    mcpHttpUrl: options.mcpHttpUrl,
+    canOrchestrate: options.allowMcpOrchestration,
+  }).map(t => anthropic
     ? { name: t.name, description: t.description, input_schema: t.parameters }
     : { type: 'function', function: t });
   const system = [options.systemPrompt || 'You are a senior software engineering agent working inside a repository.',
@@ -185,7 +188,14 @@ export async function runHttpFallback(conn: ResolvedApiConnection, model: string
       options.abortSignal?.throwIfAborted();
       const detail = String(call.input.path || call.input.command || call.input.pattern || JSON.stringify(call.input));
       options.onEvent({ type: 'trace_step', kind: 'tool', label: call.name, detail: detail.slice(0, 160) });
-      const output = await executeCodingTool(options.cwd, canWrite, call.name, call.input, options.abortSignal);
+      const output = await executeCodingTool(
+        options.cwd,
+        canWrite,
+        call.name,
+        call.input,
+        options.abortSignal,
+        options.mcpHttpUrl
+      );
       options.onEvent({ type: 'tool_output', toolName: call.name, rawOutput: output });
       if (anthropic) results.push({ type: 'tool_result', tool_use_id: call.id, content: output });
       else messages.push({ role: 'tool', tool_call_id: call.id, content: output });

@@ -12,7 +12,10 @@ interface ToolDefinition {
   parameters: Record<string, unknown>;
 }
 
-export function buildCodingTools(canWrite: boolean): ToolDefinition[] {
+export function buildCodingTools(
+  canWrite: boolean,
+  mcpOptions?: { mcpHttpUrl?: string | null; canOrchestrate?: boolean }
+): ToolDefinition[] {
   const tools: ToolDefinition[] = [
     {
       name: 'list_files',
@@ -99,6 +102,83 @@ export function buildCodingTools(canWrite: boolean): ToolDefinition[] {
         },
       }
     );
+  }
+
+  if (mcpOptions?.mcpHttpUrl) {
+    tools.push({
+      name: 'board_read',
+      description: 'Read current CoveWorker project Kanban board snapshot (goals, worktrees, decisions).',
+      parameters: { type: 'object', properties: {} },
+    });
+    if (canWrite || mcpOptions.canOrchestrate) {
+      tools.push(
+        {
+          name: 'goal_upsert',
+          description: 'Create or update a task goal on the CoveWorker project board.',
+          parameters: {
+            type: 'object',
+            properties: {
+              goalId: { type: 'string', description: 'Optional existing Goal ID to update' },
+              title: { type: 'string', description: 'Concise task title' },
+              description: { type: 'string', description: 'Task instructions and acceptance criteria' },
+              assignedRoleId: {
+                type: 'string',
+                description: 'Assigned specialist role ID (e.g. role-backend, role-frontend, role-tester, role-reviewer)',
+              },
+              track: { type: 'string', enum: ['main', 'side'], description: 'Task track (default side)' },
+              status: { type: 'string', description: 'Optional goal status' },
+            },
+            required: ['title'],
+          },
+        },
+        {
+          name: 'lead_dispatch',
+          description: 'Dispatch a Goal into an isolated Git Worktree branch asynchronously (set wait=false for parallel fan-out).',
+          parameters: {
+            type: 'object',
+            properties: {
+              goalId: { type: 'string', description: 'Target Goal ID' },
+              prompt: { type: 'string', description: 'Clear task instructions for the specialist' },
+              wait: { type: 'boolean', description: 'false = async background dispatch (recommended)' },
+            },
+            required: ['goalId', 'prompt'],
+          },
+        },
+        {
+          name: 'worktree_diff',
+          description: 'Inspect git diff and changed files of an isolated Git Worktree branch.',
+          parameters: {
+            type: 'object',
+            properties: { worktreeId: { type: 'string', description: 'Worktree ID' } },
+            required: ['worktreeId'],
+          },
+        },
+        {
+          name: 'worktree_merge',
+          description: 'Merge a verified Git Worktree branch back into the local main branch (auto-stashes dirty local edits).',
+          parameters: {
+            type: 'object',
+            properties: {
+              worktreeId: { type: 'string', description: 'Worktree ID to merge' },
+              commitMessage: { type: 'string', description: 'Optional merge commit message' },
+            },
+            required: ['worktreeId'],
+          },
+        },
+        {
+          name: 'worktree_cleanup',
+          description: 'Archive snapshot and remove an obsolete Git Worktree branch.',
+          parameters: {
+            type: 'object',
+            properties: {
+              worktreeId: { type: 'string', description: 'Worktree ID to archive and remove' },
+              reason: { type: 'string', description: 'Optional cleanup reason' },
+            },
+            required: ['worktreeId'],
+          },
+        }
+      );
+    }
   }
 
   return tools;
@@ -204,8 +284,42 @@ export async function executeCodingTool(
   canWrite: boolean,
   name: string,
   args: Record<string, unknown>,
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  mcpHttpUrl?: string | null
 ): Promise<string> {
+  const MCP_PROXY_TOOLS = new Set([
+    'board_read',
+    'goal_upsert',
+    'lead_dispatch',
+    'worktree_diff',
+    'worktree_merge',
+    'worktree_cleanup',
+  ]);
+  if (mcpHttpUrl && MCP_PROXY_TOOLS.has(name)) {
+    try {
+      const res = await fetch(mcpHttpUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+        signal: abortSignal,
+      });
+      const raw = await res.text();
+      return raw.length > MAX_CMD_OUTPUT_CHARS
+        ? `${raw.slice(0, MAX_CMD_OUTPUT_CHARS)}\n...(truncated)`
+        : raw;
+    } catch (err) {
+      return `Error calling CoveWorker MCP tool ${name}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
   const root = fs.realpathSync(cwd);
 
   if (name === 'list_files') {

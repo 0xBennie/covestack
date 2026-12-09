@@ -909,4 +909,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ targetPeerId }),
     }),
+  openLocalFile: (filePath: string, reveal = false) =>
+    request<{ ok: boolean; realPath: string; action: 'revealed' | 'opened' }>(
+      '/api/local-file/open',
+      {
+        method: 'POST',
+        body: JSON.stringify({ path: filePath, reveal }),
+      }
+    ),
 };

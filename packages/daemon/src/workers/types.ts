@@ -31,6 +31,7 @@ export interface WorkerTaskSpec {
   mcpConfigPath?: string | null;
   mcpHttpUrl?: string | null;
   mcpEnv?: Record<string, string>;
+  lane?: 'interactive' | 'background';
 }
 
 export interface WorkerTaskHooks {

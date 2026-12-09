@@ -1156,6 +1156,8 @@ export class PmoOrchestrator {
           mcpConfigPath,
           mcpHttpUrl: mcpHttpUrl + '&mcpToken=' + token,
           mcpEnv,
+          lane:
+            params.session.pmoRole === 'primary' && !params.goalId ? 'interactive' : 'background',
         },
         {
           onQueued: params.onQueued,

@@ -11,6 +11,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -2291,6 +2292,127 @@ export function createDaemonRuntime(options: {
       return res.status(404).json({ error: 'Attachment not found' });
     }
     res.sendFile(filePath);
+  });
+
+  // Local Asset & file:// Bridge (OpenCode / Tauri Asset Protocol style, owner-only)
+  const SENSITIVE_LOCAL_PATH_RE =
+    /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.secrets)(?:\/|$)|\/owner\.key$|\/id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$)|\/\.env(?:\.|$)|\/\.netrc$|\/\.npmrc$/i;
+
+  function resolveSafeLocalAssetPath(rawInput: unknown): { realPath: string; stat: fs.Stats } | null {
+    if (typeof rawInput !== 'string') return null;
+    let raw = rawInput.trim();
+    if (!raw) return null;
+    const hashIdx = raw.indexOf('#');
+    if (hashIdx >= 0) raw = raw.slice(0, hashIdx);
+    const qIdx = raw.indexOf('?');
+    if (qIdx >= 0 && raw.startsWith('file://')) raw = raw.slice(0, qIdx);
+
+    if (raw.startsWith('file://')) {
+      try {
+        raw = decodeURIComponent(new URL(raw).pathname);
+      } catch {
+        raw = decodeURIComponent(raw.replace(/^file:\/+/, '/'));
+      }
+    } else {
+      try {
+        if (/%[0-9A-Fa-f]{2}/.test(raw)) raw = decodeURIComponent(raw);
+      } catch {
+        // keep raw as-is if malformed percent sequence
+      }
+    }
+    if (raw.startsWith('~/')) {
+      raw = path.join(os.homedir(), raw.slice(2));
+    }
+    if (!path.isAbsolute(raw)) return null;
+    const normalized = path.resolve(raw);
+    if (SENSITIVE_LOCAL_PATH_RE.test(normalized.replace(/\\/g, '/'))) return null;
+    if (!fs.existsSync(normalized)) return null;
+
+    let realPath: string;
+    let stat: fs.Stats;
+    try {
+      realPath = fs.realpathSync(normalized);
+      stat = fs.statSync(realPath);
+    } catch {
+      return null;
+    }
+    if (SENSITIVE_LOCAL_PATH_RE.test(realPath.replace(/\\/g, '/'))) return null;
+
+    const projectRoots = (
+      db.prepare('SELECT repo_path FROM projects').all() as Array<{ repo_path: string }>
+    )
+      .map((r) => r.repo_path)
+      .filter(Boolean);
+    const allowedRoots = [
+      os.homedir(),
+      os.tmpdir(),
+      options.paths.dataDir,
+      '/tmp',
+      '/private/tmp',
+      '/var/folders',
+      '/private/var/folders',
+      ...projectRoots,
+    ]
+      .map((root) => {
+        try {
+          return fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
+        } catch {
+          return path.resolve(root);
+        }
+      });
+
+    const inAllowedRoot = allowedRoots.some(
+      (root) => realPath === root || realPath.startsWith(root + path.sep)
+    );
+    if (!inAllowedRoot) return null;
+    return { realPath, stat };
+  }
+
+  app.get('/api/local-file', (req, res) => {
+    const resolved = resolveSafeLocalAssetPath(req.query.path);
+    if (!resolved || resolved.stat.isDirectory()) {
+      return res.status(404).json({ error: 'Local asset not found or restricted' });
+    }
+    res.setHeader('Cache-Control', 'private, max-age=60');
+    res.sendFile(resolved.realPath);
+  });
+
+  app.post('/api/local-file/open', async (req, res) => {
+    const rawPath = (req.body as { path?: unknown; reveal?: unknown } | undefined)?.path;
+    const reveal = Boolean((req.body as { reveal?: unknown } | undefined)?.reveal);
+    const resolved = resolveSafeLocalAssetPath(rawPath);
+    if (!resolved) {
+      return res.status(404).json({ error: '本地文件不存在或路径受保护' });
+    }
+    const isPreviewableMedia = /\.(?:png|jpe?g|webp|gif|svg|mp4|mov|webm|m4v|mp3|wav|m4a|pdf|html?)$/i.test(
+      resolved.realPath
+    );
+    const shouldReveal = reveal || resolved.stat.isDirectory() || !isPreviewableMedia;
+    try {
+      if (process.platform === 'darwin') {
+        await execFileAsync('open', shouldReveal ? ['-R', resolved.realPath] : [resolved.realPath]);
+      } else if (process.platform === 'win32') {
+        await execFileAsync('explorer', [
+          shouldReveal ? `/select,${resolved.realPath}` : resolved.realPath,
+        ]);
+      } else {
+        const target = resolved.stat.isDirectory()
+          ? resolved.realPath
+          : shouldReveal
+            ? path.dirname(resolved.realPath)
+            : resolved.realPath;
+        await execFileAsync('xdg-open', [target]);
+      }
+      res.json({
+        ok: true,
+        realPath: resolved.realPath,
+        action: shouldReveal ? 'revealed' : 'opened',
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '打开本地文件失败',
+      });
+    }
   });
 
   // Tabbit Browser Automation (/api/tabbit/*)

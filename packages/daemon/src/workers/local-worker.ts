@@ -14,10 +14,12 @@ export class LocalWorkerNode implements WorkerNode {
   private activeControllers = new Map<string, AbortController>();
 
   private readonly pool: CliPool;
+  private readonly interactivePool: CliPool;
   private stopped = false;
 
   constructor(private readonly contextManager: ContextManager, capacity = 3) {
     this.pool = new CliPool(capacity);
+    this.interactivePool = new CliPool(2);
   }
 
   stop(): void {
@@ -52,7 +54,7 @@ export class LocalWorkerNode implements WorkerNode {
       kind: this.kind,
       status: this.activeControllers.size > 0 ? 'busy' : 'online',
       capabilities: ['claude', 'codex', 'gemini', 'api', 'generic', 'mock'],
-      activeRunCount: this.pool.activeCount,
+      activeRunCount: this.pool.activeCount + this.interactivePool.activeCount,
       lastSeenAt: Date.now(),
     };
   }
@@ -80,9 +82,10 @@ export class LocalWorkerNode implements WorkerNode {
     let outputTokens = 0;
     let externalSessionId: string | undefined;
 
+    const targetPool = spec.lane === 'interactive' ? this.interactivePool : this.pool;
     let release: (() => void) | undefined;
     try {
-      release = await this.pool.acquire(spec.engine.id, controller.signal, hooks.onQueued);
+      release = await targetPool.acquire(spec.engine.id, controller.signal, hooks.onQueued);
       if (controller.signal.aborted) throw new Error('Aborted');
       hooks.onStart?.();
       const adapter = getCliAdapter(spec.engine.type);
@@ -155,6 +158,7 @@ export class LocalWorkerNode implements WorkerNode {
               break;
             case 'rate_limit':
               this.pool.defer(spec.engine.id, event.cooldownMs);
+              this.interactivePool.defer(spec.engine.id, event.cooldownMs);
               hooks.onRateLimit(spec.engine.id, event.message, event.cooldownMs);
               break;
             default:
