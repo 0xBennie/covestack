@@ -522,3 +522,53 @@ export const UpdateAppUpdaterConfigSchema = z.object({
   autoCheckEnabled: z.boolean().optional(),
   checkIntervalMs: z.number().int().min(30_000).max(86_400_000).optional(),
 });
+
+export const CoopGeniePermissionSchema = z.enum(['off', 'ask', 'auto']);
+
+export const CoopHostRoomSchema = z.object({
+  projectId: z.string().min(1),
+  hostName: z.string().trim().min(1).max(60).default('Host'),
+  relayUrl: z.string().trim().optional(),
+  enablePublicTunnel: z.boolean().optional(),
+  passcode: z.string().trim().max(64).optional(),
+  roomCode: z.string().trim().max(24).optional(),
+});
+
+export const CoopJoinRoomSchema = z.object({
+  roomCode: z.string().trim().min(4).max(24),
+  peerName: z.string().trim().min(1).max(60),
+  relayUrl: z.string().trim().min(5),
+  passcode: z.string().trim().max(64).optional(),
+  permissions: z.record(CoopGeniePermissionSchema).optional(),
+  dailyRunLimit: z.number().int().min(1).max(5000).optional(),
+});
+
+export const CoopUpdatePermissionsSchema = z.object({
+  permissions: z.record(CoopGeniePermissionSchema),
+  dailyRunLimit: z.number().int().min(1).max(5000).optional(),
+});
+
+export const CoopRespondApprovalSchema = z.object({
+  approved: z.boolean(),
+});
+
+export const CoopDispatchTaskSchema = z.object({
+  projectId: z.string().min(1),
+  goalId: z.string().optional(),
+  title: z.string().trim().min(1).max(160).optional(),
+  prompt: z.string().trim().min(1),
+  targetPeerId: z.string().min(1),
+  offerId: z.string().min(1),
+  modelOverride: z.string().optional(),
+});
+
+export const CoopClaimGoalSchema = z.object({
+  engineId: z.string().min(1),
+  roleId: z.string().optional(),
+  prompt: z.string().trim().optional(),
+  modelOverride: z.string().optional(),
+});
+
+export const CoopHandoffHostSchema = z.object({
+  targetPeerId: z.string().min(1),
+});

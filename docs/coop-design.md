@@ -1,6 +1,6 @@
-# CoveStack 联机协作设计方案（Co-op Room · 远期/下一期蓝图）
+# CoveStack 联机协作与订阅/API 算力共享架构方案（Co-op Room · 已落地）
 
-> 本文档沉淀 CoveStack「单机为主 + 一键联机协作」的架构设计，目标是让安装 CoveStack 的成员通过轻量中继服务器快速进入同一个项目房间，实现**任务看板共享、自由建单/接单、非对称 CLI 控制权与代码 Patch 安全合入**。
+> 本文档沉淀 CoveStack「轻量调度壳 + 免 Tailscale 中继联机 + 按任务沙箱隔离 + 主机 PMO 审核合并」的核心实现架构：支持成员将本机**已认证的官方订阅 CLI（Claude Code / Codex / Antigravity）**与**直连 API 引擎**同时开放给队友按任务隔离调用，同时支持本地 API 引擎一键切换**借壳本机原生 CLI Harness（`--bare` / 隔离 `CODEX_HOME`）**与内置 HTTP 直连双模式，互不冲突。
 
 ---
 

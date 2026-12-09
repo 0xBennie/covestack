@@ -1,5 +1,7 @@
 import type {
   AppUpdateState,
+  CoopApprovalRequest,
+  CoopRoomState,
   Decision,
   DeliveryRun,
   EngineConfig,
@@ -140,5 +142,17 @@ export type ServerWsEvent =
       type: 'system:update';
       payload: {
         update: AppUpdateState;
+      };
+    }
+  | {
+      type: 'coop:state';
+      payload: {
+        state: CoopRoomState;
+      };
+    }
+  | {
+      type: 'coop:approval_request';
+      payload: {
+        request: CoopApprovalRequest;
       };
     };

@@ -18,6 +18,7 @@ export interface EngineConfig {
   defaultEffort: string;
   availableModels: string[];
   availableEfforts: string[];
+  modelEfforts?: Record<string, string[]>;
   argsTemplate?: string | null;
   envVars?: Record<string, string>;
   healthStatus: EngineHealthStatus;
@@ -797,4 +798,94 @@ export interface AppUpdateState {
   lastOutputTail: string | null;
   stashRef: string | null;
   restartRequired: boolean;
+}
+
+export type CoopRoomRole = 'offline' | 'host' | 'peer';
+
+export type CoopGeniePermission = 'off' | 'ask' | 'auto';
+
+export interface CoopSharedEngineOffer {
+  offerId: string;
+  peerId: string;
+  peerName: string;
+  engineId: string;
+  engineName: string;
+  engineType: EngineType;
+  isSubscriptionCli: boolean;
+  defaultModel: string;
+  availableModels: string[];
+  roleId?: string | null;
+  roleName?: string | null;
+  permission: CoopGeniePermission;
+  dailyRunLimit: number;
+  remainingRuns24h: number;
+}
+
+export interface CoopPeerInfo {
+  peerId: string;
+  name: string;
+  isHost: boolean;
+  online: boolean;
+  joinedAt: number;
+  lastSeenAt: number;
+  offers: CoopSharedEngineOffer[];
+}
+
+export interface CoopTaskAssignment {
+  goalId: string;
+  taskTitle: string;
+  assigneePeerId: string;
+  assigneeName: string;
+  offerId: string;
+  engineName: string;
+  engineType: EngineType;
+  status: 'pending_approval' | 'running' | 'patch_ready' | 'merged' | 'failed' | 'node_offline';
+  worktreeId?: string | null;
+  decisionId?: string | null;
+  filesTouched: string[];
+  summary?: string | null;
+  error?: string | null;
+  updatedAt: number;
+}
+
+export interface CoopFileCollision {
+  filePath: string;
+  goalIds: string[];
+  owners: string[];
+  detectedAt: number;
+}
+
+export interface CoopApprovalRequest {
+  requestId: string;
+  roomCode: string;
+  requesterName: string;
+  goalId: string;
+  taskTitle: string;
+  promptPreview: string;
+  offerId: string;
+  engineId: string;
+  engineName: string;
+  createdAt: number;
+}
+
+export interface CoopRoomState {
+  mode: CoopRoomRole;
+  connected: boolean;
+  roomCode: string | null;
+  relayUrl: string | null;
+  embeddedRelayUrl?: string | null;
+  projectId: string | null;
+  projectName: string | null;
+  selfPeerId: string | null;
+  selfName: string;
+  hostName: string | null;
+  hostOnline: boolean;
+  peers: CoopPeerInfo[];
+  localPermissions: Record<string, CoopGeniePermission>;
+  localDailyRunLimit: number;
+  assignments: CoopTaskAssignment[];
+  collisions: CoopFileCollision[];
+  pendingApprovals: CoopApprovalRequest[];
+  remoteBoardSnapshot?: ProjectBoardSnapshot | null;
+  lastError?: string | null;
 }
