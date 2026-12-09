@@ -114,6 +114,8 @@ import {
   listGoalDependencies,
 } from '../orchestrator/dependencies.js';
 import { buildGenieRecommendations } from '../orchestrator/genie-recommender.js';
+import { WorktreeMaintenance } from '../workers/worktree-maintenance.js';
+import { WaveRunner } from '../orchestrator/wave-runner.js';
 import { HeartbeatWatchdog } from '../orchestrator/heartbeat.js';
 import { LoopScheduler } from '../orchestrator/loop-scheduler.js';
 import { buildCliInjectionPreview, PmoOrchestrator } from '../orchestrator/pmo.js';
@@ -145,6 +147,8 @@ export interface DaemonRuntime {
   workerRegistry: WorkerRegistry;
   pmo: PmoOrchestrator;
   loopScheduler: LoopScheduler;
+  waveRunner: WaveRunner;
+  maintenance: WorktreeMaintenance;
   deliveryEngine: DeliveryEngine;
   remoteChannels: RemoteChannelManager;
   autoUpdater: AppAutoUpdater;
@@ -254,7 +258,9 @@ export function createDaemonRuntime(options: {
     actors.set(ws,actor);
   });
   let coopManagerRef: CoopRoomManager | null = null;
+  let waveRunner: WaveRunner;
   const broadcast = (event: ServerWsEvent) => {
+    if (event.type === 'board:updated') waveRunner?.requestTick();
     const raw = JSON.stringify(event);
     for (const client of wss.clients) {
       if (client.readyState === WebSocket.OPEN && actors.has(client) && access.event(actors.get(client)!,event)) {
@@ -277,7 +283,8 @@ export function createDaemonRuntime(options: {
     broadcast
   );
   const workerRegistry = new WorkerRegistry(broadcast);
-  workerRegistry.registerNode(new LocalWorkerNode(contextManager));
+  const localWorker = new LocalWorkerNode(contextManager, options.paths.localCliSlots);
+  workerRegistry.registerNode(localWorker);
 
   const pmo = new PmoOrchestrator(
     db,
@@ -297,6 +304,11 @@ export function createDaemonRuntime(options: {
   });
   // Persist interrupted running/stalled tasks as 'pending' recovery before clearing orphaned locks
   pmo.markInterruptedRunsForRecovery(Date.now());
+  const boardChanged = (projectId: string) => broadcast({ type: 'board:updated', payload: { projectId } });
+  waveRunner = new WaveRunner(db,
+    (id, prompt, beforeCliStart) => pmo.leadDispatch(id, { prompt, beforeCliStart }),
+    boardChanged, (id, msg) => pmo.notifyPrimaryPmo(id, msg), 2 * (options.paths.localCliSlots ?? 3));
+  const maintenance = new WorktreeMaintenance(db, options.paths.worktreeRoot, pmo.getWriteLock(), boardChanged);
   const remoteChannels = new RemoteChannelManager(db, pmo, options.paths.port, broadcast);
   const loopScheduler = new LoopScheduler(db, pmo, broadcast);
   const deliveryEngine = new DeliveryEngine(
@@ -326,6 +338,7 @@ export function createDaemonRuntime(options: {
   }, decision=>void remoteChannels.notifyDecision(decision));
 
   const coopManager = new CoopRoomManager({
+    localWorker,
     db,
     dataDir: options.paths.dataDir,
     worktreeRoot: options.paths.worktreeRoot,
@@ -623,10 +636,11 @@ export function createDaemonRuntime(options: {
           .prepare('SELECT * FROM worktrees WHERE project_id = ? ORDER BY created_at DESC')
           .all(req.params.id) as Record<string, unknown>[]
       ).map(mapWorktreeRow),
+      worktreeCollisions: maintenance.collisions.get(req.params.id) ?? [],
       activeRuns: (
         db
           .prepare(
-            `SELECT * FROM task_runs WHERE project_id = ? AND status IN ('running', 'stalled') ORDER BY started_at DESC`
+            `SELECT * FROM task_runs WHERE project_id = ? AND status IN ('queued', 'running', 'stalled') ORDER BY started_at DESC`
           )
           .all(req.params.id) as Record<string, unknown>[]
       ).map(mapTaskRunRow),
@@ -1354,7 +1368,7 @@ export function createDaemonRuntime(options: {
   app.post('/api/sessions/:id/cancel', (req, res) => {
     pmo.clearPendingRecoveryForSession(req.params.id);
     const runs = db
-      .prepare(`SELECT id FROM task_runs WHERE session_id = ? AND status IN ('running', 'stalled')`)
+      .prepare(`SELECT id FROM task_runs WHERE session_id = ? AND status IN ('queued', 'running', 'stalled')`)
       .all(req.params.id) as { id: string }[];
     let cancelled = 0;
     for (const r of runs) {
@@ -1433,7 +1447,7 @@ export function createDaemonRuntime(options: {
       .get(req.params.id) as { id: string; project_id: string } | undefined;
     if (!existing) return res.status(404).json({ error: 'Session not found' });
     const runs = db
-      .prepare(`SELECT id FROM task_runs WHERE session_id = ? AND status IN ('running', 'stalled')`)
+      .prepare(`SELECT id FROM task_runs WHERE session_id = ? AND status IN ('queued', 'running', 'stalled')`)
       .all(req.params.id) as { id: string }[];
     for (const r of runs) {
       workerRegistry.cancelRunAnywhere(r.id);
@@ -1878,6 +1892,7 @@ export function createDaemonRuntime(options: {
   });
 
   mountPeerAndProfileRoutes({
+    localWorker,
     app,
     db,
     access,
@@ -2695,6 +2710,8 @@ export function createDaemonRuntime(options: {
     });
   }
 
+  waveRunner.start();
+  maintenance.start();
   heartbeatWatchdog.start();
   remoteChannels.start();
   loopScheduler.start();
@@ -2724,6 +2741,8 @@ export function createDaemonRuntime(options: {
     workerRegistry,
     pmo,
     loopScheduler,
+    waveRunner,
+    maintenance,
     deliveryEngine,
     remoteChannels,
     autoUpdater,
@@ -2732,6 +2751,8 @@ export function createDaemonRuntime(options: {
       await coopManager.leaveRoom(false);
       pmo.dispose();
       pmo.markGracefulShutdownInterruptedRuns();
+      localWorker.stop();
+      await Promise.all([waveRunner.stop(), maintenance.stop()]);
       heartbeatWatchdog.stop();
       remoteChannels.stop();
       loopScheduler.stop();

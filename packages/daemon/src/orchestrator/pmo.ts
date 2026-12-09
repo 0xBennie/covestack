@@ -1,5 +1,6 @@
 import { resolveModelProfile } from '../adapters/model-capabilities.js';
 import { RunTokens } from '../mcp/scope.js';
+import { assertWaveParentsAccepted } from './wave-runner.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -728,6 +729,17 @@ export class PmoOrchestrator {
     ].join('\n\n');
   }
 
+  private releaseGoalRun(goalId: string, runId: string, now: number): void {
+    const next = this.db.prepare(`SELECT id, status, last_heartbeat_at FROM task_runs
+      WHERE goal_id = ? AND status IN ('running','queued','stalled')
+      ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'stalled' THEN 1 ELSE 2 END,
+        started_at, id LIMIT 1`).get(goalId) as
+      { id: string; status: string; last_heartbeat_at: number } | undefined;
+    const health = !next ? 'idle' : next.status === 'stalled' ? 'stalled' : 'active';
+    this.db.prepare(`UPDATE goals SET active_run_id = ?, runtime_health = ?, last_heartbeat_at = ?, updated_at = ?
+      WHERE id = ? AND active_run_id = ?`).run(next?.id ?? null, health, next?.last_heartbeat_at ?? now, now, goalId, runId);
+  }
+
   async dispatchRoleTask(params: {
     session: Session;
     project: Project;
@@ -745,6 +757,9 @@ export class PmoOrchestrator {
     forceIsolatedWorktree?: boolean;
     capsuleMode?: 'none' | 'facts_only' | 'full';
     extraContextNote?: string;
+    requireWorktree?: boolean;
+    beforeCliStart?: () => void;
+    onQueued?: () => void;
     streamToChat?: boolean;
     invokedSkills?: SkillDescriptor[];
     originKind?: TaskRunOriginKind;
@@ -840,6 +855,10 @@ export class PmoOrchestrator {
       }
     }
 
+    if (params.requireWorktree && (!worktreeId || cwd === params.project.repoPath)) {
+      throw new Error('自动派发需要可用的隔离 Git 工作树');
+    }
+
     const physicalLockKey = !isWritable
       ? null
       : worktreeId
@@ -863,7 +882,7 @@ export class PmoOrchestrator {
         `INSERT INTO task_runs (
           id, session_id, project_id, goal_id, role_id, worker_node_id,
           engine_id, model, worktree_id, status, origin_kind, recovery_attempt, started_at, last_heartbeat_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`
       )
       .run(
         runId,
@@ -1098,6 +1117,16 @@ export class PmoOrchestrator {
           mcpEnv,
         },
         {
+          onQueued: params.onQueued,
+          onStart: () => {
+            params.beforeCliStart?.();
+            const started = Date.now();
+            this.db.prepare("UPDATE task_runs SET status = 'running', started_at = ?, last_heartbeat_at = ? WHERE id = ?")
+              .run(started, started, runId);
+            this.broadcast?.({ type: 'run:status', payload: {
+              run: { ...mapTaskRunRow(runRowInitial), status: 'running', startedAt: started, lastHeartbeatAt: started },
+            } });
+          },
           onHeartbeat: () => this.heartbeatWatchdog.recordHeartbeat(runId),
           onTextDelta: (delta) => {
             if (params.streamToChat !== false) {
@@ -1191,11 +1220,7 @@ export class PmoOrchestrator {
       );
 
       if (params.goalId) {
-        this.db
-          .prepare(
-            `UPDATE goals SET active_run_id = NULL, runtime_health = 'idle', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`
-          )
-          .run(finishedAt, finishedAt, params.goalId);
+        this.releaseGoalRun(params.goalId, runId, finishedAt);
         const goalRow = this.db
           .prepare('SELECT * FROM goals WHERE id = ?')
           .get(params.goalId) as Record<string, unknown> | undefined;
@@ -1240,11 +1265,7 @@ export class PmoOrchestrator {
       }
 
       if (params.goalId) {
-        this.db
-          .prepare(
-            `UPDATE goals SET active_run_id = NULL, runtime_health = 'idle', updated_at = ? WHERE id = ?`
-          )
-          .run(finishedAt, params.goalId);
+        this.releaseGoalRun(params.goalId, runId, finishedAt);
       }
 
       const failRow = this.db
@@ -1255,6 +1276,7 @@ export class PmoOrchestrator {
     } finally { this.runTokens.active.delete(token); }
     };
 
+    if (physicalLockKey && this.writeLock.isLocked(physicalLockKey)) params.onQueued?.();
     return physicalLockKey
       ? this.writeLock.withLock(physicalLockKey, executeLockedOrParallel)
       : executeLockedOrParallel();
@@ -1848,7 +1870,7 @@ export class PmoOrchestrator {
          SET status = 'cancelled',
              finished_at = ?,
              error = COALESCE(error, 'Daemon restarted'),
-             recovery_status = 'pending'
+             recovery_status = CASE WHEN origin_kind = 'dependency_wave' AND status = 'queued' THEN 'skipped' ELSE 'pending' END
          WHERE status IN ('running', 'queued', 'stalled')
            AND published_agent_id IS NULL
            AND NOT EXISTS (SELECT 1 FROM exec_nodes n WHERE n.id = task_runs.worker_node_id)`
@@ -1889,7 +1911,7 @@ export class PmoOrchestrator {
            SET status = 'cancelled',
                finished_at = ?,
                error = COALESCE(error, ?),
-               recovery_status = 'pending'
+               recovery_status = CASE WHEN origin_kind = 'dependency_wave' AND status = 'queued' THEN 'skipped' ELSE 'pending' END
            WHERE status IN ('running', 'queued', 'stalled')
              AND published_agent_id IS NULL
              AND NOT EXISTS (SELECT 1 FROM exec_nodes n WHERE n.id = task_runs.worker_node_id)`
@@ -2790,6 +2812,24 @@ export class PmoOrchestrator {
     );
   }
 
+  // Return a background receipt only when a nested CLI would wait behind a lock
+  // or occupied slot. Available capacity preserves the synchronous call contract.
+  private async dispatchWithReceipt<T, R>(
+    parentId: string | undefined, wait: boolean | undefined,
+    run: (onQueued?: () => void) => Promise<T>, receipt: R
+  ): Promise<T | R> {
+    if (wait === false) {
+      void run();
+      return receipt;
+    }
+    const parentActive = parentId && this.db.prepare(`SELECT 1 FROM task_runs WHERE session_id = ?
+      AND worker_node_id = 'local-main' AND status IN ('running','stalled') LIMIT 1`).get(parentId);
+    if (!parentActive) return run();
+    let notifyQueued!: () => void;
+    const queued = new Promise<R>(resolve => { notifyQueued = () => resolve(receipt); });
+    return Promise.race([run(notifyQueued), queued]);
+  }
+
   async spawnSubagent(input: {
     projectId: string;
     parentSessionId: string;
@@ -2964,9 +3004,10 @@ export class PmoOrchestrator {
       });
     }
 
-    const executeChild = async () => {
+    const executeChild = async (onQueued?: () => void) => {
       try {
         const res = await this.dispatchRoleTask({
+          onQueued,
           session: childSession,
           project,
           role: resolvedRole,
@@ -3126,18 +3167,10 @@ export class PmoOrchestrator {
       }
     };
 
-    if (input.wait === false) {
-      void executeChild();
-      return {
-        childSessionId: childId,
-        status: 'running',
-        roleId: resolvedRole.id,
-        roleName: resolvedRole.name,
-        worktreeId: inheritedWorktreeId,
-      };
-    }
-
-    return executeChild();
+    return this.dispatchWithReceipt(parent.id, input.wait, executeChild, {
+      childSessionId: childId, status: 'running' as const, roleId: resolvedRole.id,
+      roleName: resolvedRole.name, worktreeId: inheritedWorktreeId,
+    });
   }
 
   async sendToSubagent(
@@ -3173,9 +3206,10 @@ export class PmoOrchestrator {
       },
     });
 
-    const runTurn = async () => {
+    const runTurn = async (onQueued?: () => void) => {
       try {
         const res = await this.dispatchRoleTask({
+          onQueued,
           session: child,
           project,
           role,
@@ -3260,17 +3294,14 @@ export class PmoOrchestrator {
       }
     };
 
-    if (input.wait === false) {
-      void runTurn();
-      return { childSessionId, status: 'running' };
-    }
-
-    return runTurn();
+    return this.dispatchWithReceipt(input.parentSessionId, input.wait, runTurn, {
+      childSessionId, status: 'running' as const,
+    });
   }
 
   async leadDispatch(
     goalId: string,
-    input: { prompt: string; parentSessionId?: string; wait?: boolean }
+    input: { prompt: string; parentSessionId?: string; wait?: boolean; beforeCliStart?: () => void }
   ): Promise<{
     goalId: string;
     overviewSessionId: string;
@@ -3280,10 +3311,12 @@ export class PmoOrchestrator {
     finalText?: string;
     error?: string;
   }> {
+    assertWaveParentsAccepted(this.db, goalId);
     const overview = this.ensureTaskOverviewSession(goalId);
     const project = this.getProjectOrThrow(overview.projectId);
     const roles = this.listRoles();
     const leadRole = this.resolveSessionRole(overview, roles);
+    const isolateWave = Boolean(input.beforeCliStart) && leadRole.permission !== 'read_only';
 
     const senderLabel = input.parentSessionId
       ? this.getSessionOrThrow(input.parentSessionId).title
@@ -3312,19 +3345,22 @@ export class PmoOrchestrator {
     const shouldWake =
       input.wait === false || Boolean(primary && input.parentSessionId !== primary.id);
 
-    const runLead = async () => {
+    const runLead = async (onQueued?: () => void) => {
       try {
         const res = await this.dispatchRoleTask({
+          onQueued,
           session: overview,
+          beforeCliStart: input.beforeCliStart ?? (() => assertWaveParentsAccepted(this.db, goalId)),
           project,
-          role: leadRole,
+          role: isolateWave ? { ...leadRole, permission: 'worktree_write' } : leadRole,
+          requireWorktree: isolateWave,
           prompt: promptText,
           goalId,
           permissionPreset: leadRole.permission === 'read_only' ? 'read_only' : 'auto',
           resumeSessionId: overview.externalSessionId,
-          useWorktree: leadRole.permission === 'worktree_write',
+          useWorktree: isolateWave || leadRole.permission === 'worktree_write',
           streamToChat: true,
-          originKind: 'lead_dispatch',
+          originKind: input.beforeCliStart ? 'dependency_wave' : 'lead_dispatch',
         });
 
         this.saveRoleReplyMessage({
@@ -3411,18 +3447,10 @@ export class PmoOrchestrator {
       }
     };
 
-    if (input.wait === false) {
-      void runLead();
-      return {
-        goalId,
-        overviewSessionId: overview.id,
-        leadRoleId: leadRole.id,
-        leadRoleName: leadRole.name,
-        status: 'running',
-      };
-    }
-
-    return runLead();
+    return this.dispatchWithReceipt(input.parentSessionId, input.wait, runLead, {
+      goalId, overviewSessionId: overview.id, leadRoleId: leadRole.id,
+      leadRoleName: leadRole.name, status: 'running' as const,
+    });
   }
 
   markDownstreamStagesStale(goalId: string, triggerLabel: string): Goal | null {

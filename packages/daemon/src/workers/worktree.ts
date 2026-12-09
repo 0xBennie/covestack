@@ -7,6 +7,8 @@ import type { WorktreeDiff, WorktreeRecord } from '@coveworker/shared';
 import { buildEnrichedEnv } from '../config.js';
 import { mapWorktreeRow, type DbHandle } from '../db/database.js';
 
+import { findWorktreeCollisions } from './worktree-maintenance.js';
+
 const execFileAsync = promisify(execFile);
 
 async function runGit(cwd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
@@ -384,6 +386,12 @@ export async function mergeWorktreeToLocal(
   if (wt.status !== 'active' || !fs.existsSync(wt.path)) {
     throw new Error('工作树已归档或目录不存在，无法合并');
   }
+
+  const collisions = await findWorktreeCollisions(opts.db, wt.projectId, wt.id);
+  if (collisions.length) {
+    throw new Error('工作树文件重叠，请先协调改动：' + collisions.slice(0, 10).map(c => c.file).join('、'));
+  }
+
 
   // Fast-path: if the isolated worktree itself is 100% clean AND at the exact same commit as target HEAD
   // (e.g. a pure MCP / Genie configuration task with zero repository file edits), archive it cleanly

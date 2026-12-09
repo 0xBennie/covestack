@@ -31,6 +31,7 @@ import type {
   TaskRun,
   TraceStep,
   WorkerNodeInfo,
+  WorktreeCollision,
   WorktreeRecord,
 } from '@coveworker/shared';
 import {
@@ -226,6 +227,7 @@ interface CoveState {
   dependencies: GoalDependency[];
   ideas: Idea[];
   decisions: Decision[];
+  worktreeCollisions: WorktreeCollision[];
   worktrees: WorktreeRecord[];
   activeRuns: TaskRun[];
   openIncidents: PmoIncident[];
@@ -404,6 +406,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
   dependencies: [],
   ideas: [],
   decisions: [],
+  worktreeCollisions: [],
   worktrees: [],
   activeRuns: [],
   openIncidents: [],
@@ -834,6 +837,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
         dependencies: board.dependencies ?? [],
         ideas: board.ideas,
         decisions: board.decisions,
+        worktreeCollisions: board.worktreeCollisions ?? [],
         worktrees: board.worktrees,
         activeRuns: board.activeRuns,
         openIncidents: board.openIncidents ?? [],
@@ -875,6 +879,7 @@ export const useCoveStore = create<CoveState>((set, get) => ({
       dependencies: board.dependencies ?? [],
       ideas: board.ideas,
       decisions: board.decisions,
+      worktreeCollisions: board.worktreeCollisions ?? [],
       worktrees: board.worktrees,
       activeRuns: board.activeRuns,
       openIncidents: board.openIncidents ?? [],

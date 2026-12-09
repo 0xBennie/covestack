@@ -88,6 +88,7 @@ export class SshWorkerNode implements WorkerNode {
     return true;
   }
   async execute(spec: WorkerTaskSpec, hooks: WorkerTaskHooks): Promise<WorkerTaskResult> {
+    hooks.onStart?.();
     const profile = resolveModelProfile(spec.engine, spec.model || spec.engine.defaultModel, spec.effort);
     return this.stream(spec.runId, spec.engine.id, hooks, { ...spec, model: profile.model, effort: profile.effort });
   }

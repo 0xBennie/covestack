@@ -406,6 +406,7 @@ export type TaskRunStatus =
 export type TaskRunRecoveryStatus = 'pending' | 'resumed' | 'skipped' | 'exhausted';
 export type TaskRunOriginKind =
   | 'chat'
+  | 'dependency_wave'
   | 'lead_dispatch'
   | 'subagent_spawn'
   | 'subagent_send'
@@ -465,7 +466,13 @@ export interface WorkerNodeInfo {
   lastSeenAt: number;
 }
 
+export interface WorktreeCollision {
+  file: string;
+  worktreeIds: string[];
+}
+
 export interface ProjectBoardSnapshot {
+  worktreeCollisions?: WorktreeCollision[];
   project: Project;
   goals: Goal[];
   dependencies: GoalDependency[];
