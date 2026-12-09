@@ -319,7 +319,39 @@ export const EngineQuotaView: React.FC = () => {
 
   const handleAutoConnectApi = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (connectingApi || (!inlineApiKey.trim() && !inlineRelayUrl.trim())) return;
+    if (connectingApi) return;
+
+    // Allow updating just the remark name (alias) of an existing API card without re-pasting the secret key
+    const hasKeyOrUrl = Boolean(inlineApiKey.trim() || (showCustomRelay && inlineRelayUrl.trim()));
+    if (updatingApiEngine && !hasKeyOrUrl) {
+      const nextAlias = inlineApiAlias.trim();
+      if (!nextAlias) return;
+      if (nextAlias === updatingApiEngine.name) {
+        setUpdatingApiEngine(null);
+        setInlineApiOpen(false);
+        return;
+      }
+      setConnectingApi(true);
+      try {
+        await api.updateEngine(updatingApiEngine.id, { name: nextAlias });
+        setInlineApiAlias('');
+        setUpdatingApiEngine(null);
+        setInlineApiOpen(false);
+        setInlineApiFeedback(null);
+        await refreshEnginesAndQuota();
+        showToast(`已将备注名更新为「${nextAlias}」`);
+      } catch (err) {
+        setInlineApiFeedback({
+          ok: false,
+          message: err instanceof Error ? err.message : '保存备注名失败',
+        });
+      } finally {
+        setConnectingApi(false);
+      }
+      return;
+    }
+
+    if (!hasKeyOrUrl) return;
     setConnectingApi(true);
     setInlineApiFeedback(null);
     try {
@@ -338,6 +370,7 @@ export const EngineQuotaView: React.FC = () => {
         return;
       }
 
+      const savedLabel = res.engine?.name || inlineApiAlias.trim() || res.providerName || 'API';
       setInlineApiKey('');
       setInlineApiAlias('');
       setInlineRelayUrl('');
@@ -346,7 +379,7 @@ export const EngineQuotaView: React.FC = () => {
       setInlineApiOpen(false);
       setInlineApiFeedback(null);
       await refreshEnginesAndQuota();
-      showToast(`${res.message} · 可在对话模型下拉框中随时按轮次切换`);
+      showToast(`已保存「${savedLabel}」· 可在对话模型下拉框中随时按轮次切换`);
     } catch (err) {
       setInlineApiFeedback({
         ok: false,
@@ -585,16 +618,27 @@ export const EngineQuotaView: React.FC = () => {
     }
     return (
       <span className="inline-flex min-w-0 items-center gap-1">
-        <span className={`truncate ${textClass}`}>{eng.name}</span>
+        <span
+          onClick={() => {
+            if (canRename) {
+              setRenamingEngineId(eng.id);
+              setRenameDraft(eng.name);
+            }
+          }}
+          title={canRename ? '点击直接修改备注名' : undefined}
+          className={`truncate ${textClass} ${canRename ? 'cursor-text hover:underline hover:decoration-dashed hover:underline-offset-4' : ''}`}
+        >
+          {eng.name}
+        </span>
         {canRename && (
           <button
             type="button"
-            title="重命名备注"
+            title="修改备注名"
             onClick={() => {
               setRenamingEngineId(eng.id);
               setRenameDraft(eng.name);
             }}
-            className="shrink-0 rounded p-0.5 text-[var(--cw-text-faint)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
+            className="shrink-0 rounded p-0.5 text-[var(--cw-text-muted)] transition hover:bg-[var(--cw-surface-hover)] hover:text-[var(--cw-text)]"
           >
             <Pencil className="h-3 w-3" />
           </button>
@@ -753,6 +797,17 @@ export const EngineQuotaView: React.FC = () => {
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingEngineId(eng.id);
+                              setRenameDraft(eng.name);
+                            }}
+                            title="修改备注名称"
+                            className="rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
+                          >
+                            改备注
+                          </button>
                           {!isPeer && (
                             <button
                               type="button"
@@ -760,7 +815,7 @@ export const EngineQuotaView: React.FC = () => {
                               title="粘贴新密钥并刷新可用模型"
                               className="rounded-lg border border-[var(--cw-border)] bg-[var(--cw-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--cw-text-muted)] transition hover:border-[var(--cw-border-strong)] hover:text-[var(--cw-text)]"
                             >
-                              更换密钥
+                              换密钥
                             </button>
                           )}
                           <button
@@ -873,25 +928,39 @@ export const EngineQuotaView: React.FC = () => {
                         value={inlineApiAlias}
                         onChange={(e) => setInlineApiAlias(e.target.value)}
                         placeholder="备注名（选填，如主力号）"
-                        className="w-44 shrink-0 rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 text-xs text-[var(--cw-text)] outline-none transition focus:border-[var(--cw-border-strong)] placeholder:text-[var(--cw-text-faint)]"
+                        className="w-48 shrink-0 rounded-xl border border-[var(--cw-border-strong)] bg-[var(--cw-surface)] px-3 py-2 text-xs text-[var(--cw-text)] outline-none transition focus:border-[var(--cw-text)] placeholder:text-[var(--cw-text-faint)]"
                       />
 
-                      <button
-                        type="submit"
-                        disabled={
-                          connectingApi || (!inlineApiKey.trim() && !inlineRelayUrl.trim())
-                        }
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--cw-text)] px-4 py-2 text-xs font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-35"
-                      >
-                        {connectingApi && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                        <span>
-                          {connectingApi
-                            ? '自动识别连接中…'
-                            : updatingApiEngine
-                              ? '更新并连接'
-                              : '连接'}
-                        </span>
-                      </button>
+                      {(() => {
+                        const hasKeyOrUrl = Boolean(
+                          inlineApiKey.trim() || (showCustomRelay && inlineRelayUrl.trim())
+                        );
+                        const aliasOnlyChanged = Boolean(
+                          updatingApiEngine &&
+                            !hasKeyOrUrl &&
+                            inlineApiAlias.trim() &&
+                            inlineApiAlias.trim() !== updatingApiEngine.name
+                        );
+                        const canSubmit = !connectingApi && (hasKeyOrUrl || aliasOnlyChanged);
+                        return (
+                          <button
+                            type="submit"
+                            disabled={!canSubmit}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--cw-text)] px-4 py-2 text-xs font-medium text-[var(--cw-bg)] transition hover:opacity-90 disabled:opacity-35"
+                          >
+                            {connectingApi && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                            <span>
+                              {connectingApi
+                                ? '处理中…'
+                                : aliasOnlyChanged
+                                  ? '保存备注'
+                                  : updatingApiEngine
+                                    ? '更新并连接'
+                                    : '连接'}
+                            </span>
+                          </button>
+                        );
+                      })()}
 
                       {apiEngines.length > 0 && !updatingApiEngine && (
                         <button
