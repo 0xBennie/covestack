@@ -147,7 +147,7 @@ export const DeliveryProfileView: React.FC = () => {
           <h1 className="text-[15px] font-semibold tracking-tight text-[var(--cw-text)]">
             交付配置与门禁
           </h1>
-          <p className="mt-0.5 truncate text-xs text-[var(--cw-text-muted)]">
+          <p className="mt-0.5 text-xs leading-relaxed text-[var(--cw-text-muted)]">
             配置 GitHub PR 自动创建、破坏性数据库变更拦截、代码审查轮次与远程通知通道
           </p>
         </div>

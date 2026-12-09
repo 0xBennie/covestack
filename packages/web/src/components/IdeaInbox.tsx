@@ -62,7 +62,7 @@ export const IdeaInbox: React.FC = () => {
           <h1 className="text-[15px] font-semibold tracking-tight text-[var(--cw-text)]">
             备忘与待办池
           </h1>
-          <p className="mt-0.5 truncate text-xs text-[var(--cw-text-muted)]">
+          <p className="mt-0.5 text-xs leading-relaxed text-[var(--cw-text-muted)]">
             随时记录改进点或待办事项，支持按当前看板优先级自动归类排期
           </p>
         </div>

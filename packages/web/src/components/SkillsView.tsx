@@ -70,7 +70,7 @@ export const SkillsView: React.FC = () => {
             </h1>
             <span className="text-xs text-[var(--cw-text-faint)]">{skills.length} 项</span>
           </div>
-          <p className="mt-0.5 truncate text-xs text-[var(--cw-text-muted)]">
+          <p className="mt-0.5 text-xs leading-relaxed text-[var(--cw-text-muted)]">
             自动扫描 ~/.agents / ~/.codex / ~/.claude / ~/.gemini 与项目本地目录（按需渐进注入）
           </p>
         </div>

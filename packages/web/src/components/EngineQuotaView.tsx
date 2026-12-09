@@ -610,7 +610,7 @@ export const EngineQuotaView: React.FC = () => {
           <h1 className="text-[15px] font-semibold tracking-tight text-[var(--cw-text)]">
             引擎与节点
           </h1>
-          <p className="mt-0.5 truncate text-xs text-[var(--cw-text-muted)]">
+          <p className="mt-0.5 text-xs leading-relaxed text-[var(--cw-text-muted)]">
             保存多把 API 与多个订阅账号，在对话中按轮次自由切换模型
           </p>
         </div>

@@ -22,6 +22,7 @@ import { api } from '../lib/api';
 import { useCoveStore } from '../store/useCoveStore';
 import { MascotAvatar } from './MascotAvatar';
 import { ColorSwatchPicker } from './ui/ColorSwatchPicker';
+import { EngineBrandIcon, resolveEngineVendor } from './ui/EngineBrandIcon';
 import { GlassSelect } from './ui/GlassSelect';
 
 export const RoleBadgeWall: React.FC = () => {
@@ -56,8 +57,8 @@ export const RoleBadgeWall: React.FC = () => {
             </h1>
             <span className="text-xs text-[var(--cw-text-faint)]">{roles.length} 位</span>
           </div>
-          <p className="mt-0.5 truncate text-xs text-[var(--cw-text-muted)]">
-            点击任意 Genie 工牌可实时调整底层引擎（直连 API / Claude Code / Codex / Antigravity）、工作树权限、Skills 与团队共享
+          <p className="mt-0.5 text-xs leading-relaxed text-[var(--cw-text-muted)]">
+            点击任意工牌可调整默认引擎与模型、仓库读写权限、绑定技能及团队共享配额
           </p>
         </div>
 
@@ -91,17 +92,26 @@ export const RoleBadgeWall: React.FC = () => {
 
       {/* Hanging Lanyard Genie Badge Wall */}
       <div className="flex-1 overflow-y-auto px-8 pt-3 pb-10">
-        <div className="mx-auto grid max-w-7xl grid-cols-1 gap-x-5 gap-y-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+        <div className="mx-auto grid max-w-7xl grid-cols-1 gap-x-5 gap-y-6 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
           {roles.map((role) => {
             const eng = engineMap.get(role.primaryEngineId);
             const isBusy = busyRoleIds.has(role.id);
             const isShared = publishedRoleIds.has(role.id);
+            const vendor = resolveEngineVendor({
+              id: eng?.id || role.primaryEngineId,
+              type: eng?.envVars?.COVE_PEER_ENGINE_TYPE || eng?.type,
+              name: eng?.name,
+              baseUrl: eng?.envVars?.COVE_API_BASE_URL || eng?.binaryPath,
+            });
+            const isCustomAccount =
+              Boolean(eng) &&
+              !['claude', 'codex', 'gemini', 'catpaw', 'dsh', 'mock'].includes(eng!.id);
 
             return (
               <div
                 key={role.id}
                 onClick={() => setEditingRole(role)}
-                className="group relative flex min-w-0 cursor-pointer flex-col items-center pt-7"
+                className="group relative flex h-full min-w-0 cursor-pointer flex-col items-center pt-7"
               >
                 {/* Colored Lanyard Strap */}
                 <div
@@ -117,7 +127,7 @@ export const RoleBadgeWall: React.FC = () => {
 
                 {/* Genie ID Card */}
                 <div
-                  className="relative flex w-full min-w-0 flex-col overflow-hidden rounded-2xl border border-[var(--cw-border)] transition-all duration-300 group-hover:-translate-y-1.5 group-hover:rotate-[-0.4deg] group-hover:border-[var(--cw-border-strong)]"
+                  className="relative flex h-full w-full min-w-0 flex-col overflow-hidden rounded-2xl border border-[var(--cw-border)] transition-all duration-300 group-hover:-translate-y-1.5 group-hover:rotate-[-0.4deg] group-hover:border-[var(--cw-border-strong)]"
                   style={{
                     background: 'var(--cw-badge-card)',
                     boxShadow: 'var(--cw-badge-shadow), var(--cw-specular)',
@@ -129,7 +139,7 @@ export const RoleBadgeWall: React.FC = () => {
                   </div>
 
                   {/* Plush Avatar Stage */}
-                  <div className="relative mx-4 mt-3 flex h-32 items-center justify-center overflow-hidden rounded-xl bg-[var(--cw-card-soft)] ring-1 ring-[var(--cw-border)]">
+                  <div className="relative mx-4 mt-3 flex h-32 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-[var(--cw-card-soft)] ring-1 ring-[var(--cw-border)]">
                     <div
                       aria-hidden
                       className="pointer-events-none absolute h-24 w-24 rounded-full opacity-25 blur-2xl"
@@ -171,47 +181,67 @@ export const RoleBadgeWall: React.FC = () => {
                     )}
                   </div>
 
-                  {/* Name, Permission, Description */}
-                  <div className="px-4 pt-3.5 pb-3 text-center">
-                    <div className="flex flex-wrap items-center justify-center gap-1.5">
-                      <span className="text-[14.5px] font-semibold tracking-tight text-[var(--cw-text)]">
+                  {/* Name, Permission, Full Unclamped Description & Bound Skills */}
+                  <div className="flex flex-1 flex-col px-4 pt-3.5 pb-3">
+                    <div className="flex flex-wrap items-center justify-center gap-1.5 text-center">
+                      <span className="text-[15px] font-semibold tracking-tight text-[var(--cw-text)]">
                         {role.name}
                       </span>
                       {role.isCoordinator && (
-                        <span className="rounded-md bg-[var(--cw-active-pill)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cw-active-pill-text)]">
+                        <span className="rounded-md bg-[var(--cw-active-pill)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--cw-active-pill-text)]">
                           总控
                         </span>
                       )}
                       {role.permission === 'read_only' && (
-                        <span className="rounded-md border border-[var(--cw-border-strong)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cw-text-muted)]">
+                        <span className="rounded-md border border-[var(--cw-border-strong)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--cw-text-muted)]">
                           只读
                         </span>
                       )}
-                      {(role.skillNames?.length ?? 0) > 0 && (
-                        <span className="rounded-md bg-[var(--cw-card-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--cw-text-muted)]">
-                          {role.skillNames.length} skills
-                        </span>
-                      )}
                     </div>
-                    <div className="mt-0.5 truncate text-[11px] text-[var(--cw-text-faint)]">
+                    <div className="mt-0.5 text-center text-[11.5px] text-[var(--cw-text-muted)]">
                       @{role.slug} · {role.title}
                     </div>
-                    <p className="mt-2 line-clamp-2 min-h-[34px] text-left text-[11.5px] leading-relaxed text-[var(--cw-text-muted)]">
+
+                    <p className="mt-2.5 text-left text-[12.5px] leading-relaxed text-[var(--cw-text)]/88">
                       {role.description}
                     </p>
+
+                    {(role.skillNames?.length ?? 0) > 0 && (
+                      <div className="mt-2.5 flex flex-wrap gap-1">
+                        {role.skillNames.map((sk) => (
+                          <span
+                            key={sk}
+                            className="rounded-md border border-[var(--cw-border)] bg-[var(--cw-card-soft)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--cw-text-muted)]"
+                          >
+                            /{sk}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
-                  {/* Bottom Engine + Model Strip */}
+                  {/* Bottom Engine Logo + Full Visible Model Name */}
                   <div
-                    className="mx-3 mb-3 flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium"
+                    title={`${eng?.name || role.primaryEngineId} · ${role.primaryModel}`}
+                    className="mx-3.5 mb-3.5 mt-auto flex flex-wrap items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium"
                     style={{
-                      backgroundColor: `${role.accentColor}16`,
+                      backgroundColor: `${role.accentColor}14`,
                       color: 'var(--cw-text)',
-                      border: `1px solid ${role.accentColor}30`,
+                      border: `1px solid ${role.accentColor}2e`,
                     }}
                   >
-                    <span className="truncate font-mono text-[10.5px]">
-                      {eng?.name || role.primaryEngineId} · {role.primaryModel}
+                    <EngineBrandIcon
+                      vendor={vendor}
+                      size={15}
+                      className="text-[var(--cw-text)]"
+                    />
+                    {isCustomAccount && eng && (
+                      <span className="text-[11px] font-medium text-[var(--cw-text-muted)]">
+                        {eng.name} ·
+                      </span>
+                    )}
+                    <span className="break-all text-center font-mono text-[11.5px] font-medium text-[var(--cw-text)]">
+                      {role.primaryModel}
                     </span>
                   </div>
                 </div>
@@ -488,8 +518,19 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
                     .filter((e) => e.id !== 'mock' || primaryEngineId === 'mock')
                     .map((eng) => ({
                       value: eng.id,
-                      label: eng.name,
-                      badge: eng.healthStatus === 'ok' ? '就绪' : undefined,
+                      label: eng.name.replace(/\s*\([^)]*\)\s*$/, '').trim(),
+                      icon: (
+                        <EngineBrandIcon
+                          vendor={resolveEngineVendor({
+                            id: eng.id,
+                            type: eng.envVars?.COVE_PEER_ENGINE_TYPE || eng.type,
+                            name: eng.name,
+                            baseUrl: eng.envVars?.COVE_API_BASE_URL || eng.binaryPath,
+                          })}
+                          size={14}
+                          className="text-[var(--cw-text)]"
+                        />
+                      ),
                     }))}
                 />
               </div>
@@ -616,11 +657,12 @@ const RoleEditorModal: React.FC<RoleEditorModalProps> = ({
 
           <div>
             <label className="mb-1 block text-[var(--cw-text-muted)]">职责简述</label>
-            <input
+            <textarea
               required
+              rows={2}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 outline-none focus:border-[var(--cw-border-strong)]"
+              className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 leading-relaxed outline-none focus:border-[var(--cw-border-strong)]"
             />
           </div>
 
