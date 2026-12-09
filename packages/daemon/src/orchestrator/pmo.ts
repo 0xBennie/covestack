@@ -1889,11 +1889,21 @@ export class PmoOrchestrator {
         `请按第一性原理快速判断：\n1. 若可通过调整派工、切换策略/角色或调用 lead_dispatch / subagent_send 自主解决，可直接协调推进；\n2. 若涉及环境/登录/外部依赖/方向风险需人类确认，请用 decision_create 生成决策卡或用简洁人话向用户说明卡点与恢复建议；\n3. 切勿假装成功，也不要对同一卡点无脑死循环重试。`,
       ].join('\n\n');
 
+      const lastUserChatRun = this.db
+        .prepare(
+          `SELECT engine_id, model FROM task_runs
+           WHERE session_id = ? AND origin_kind = 'chat'
+           ORDER BY started_at DESC LIMIT 1`
+        )
+        .get(primary.id) as { engine_id: string; model: string } | undefined;
+
       const res = await this.dispatchRoleTask({
         session: primary,
         project,
         role: pmoRole,
         prompt: wakePrompt,
+        engineOverride: lastUserChatRun?.engine_id || undefined,
+        modelOverride: lastUserChatRun?.model || undefined,
         resumeSessionId: primary.externalSessionId,
         useWorktree: false,
         streamToChat: true,

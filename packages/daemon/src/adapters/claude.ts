@@ -145,6 +145,7 @@ export class ClaudeAdapter implements CliAdapter {
     let resultError: string | null = null;
     const stderrLines: string[] = [];
     const spawnedSubagents = new Map<string, SubagentTraceInfo>();
+    const toolNamesById = new Map<string, string>();
 
     const code = await spawnLineBuffered({
       binary: bin,
@@ -193,6 +194,9 @@ export class ClaudeAdapter implements CliAdapter {
               });
             } else if (b.type === 'tool_use') {
               const toolName = String(b.name || 'tool');
+              if (typeof b.id === 'string' && b.id) {
+                toolNamesById.set(b.id, toolName);
+              }
               if (toolName === 'TodoWrite' && b.input && typeof b.input === 'object') {
                 const todos = (b.input as Record<string, unknown>).todos;
                 if (Array.isArray(todos)) {
@@ -287,9 +291,10 @@ export class ClaudeAdapter implements CliAdapter {
                   subagent: { ...matchedSub, status: nextStatus },
                 });
               }
+              const resolvedToolName = (toolUseId && toolNamesById.get(toolUseId)) || 'tool_result';
               options.onEvent({
                 type: 'tool_output',
-                toolName: toolUseId || 'tool_result',
+                toolName: resolvedToolName,
                 rawOutput: raw,
               });
             }

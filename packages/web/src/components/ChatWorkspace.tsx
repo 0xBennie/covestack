@@ -71,9 +71,12 @@ interface SlashMenuItem {
 function humanizeTraceLabel(rawLabel: string | undefined, detail?: string): string {
   const label = (rawLabel || '').trim();
   const det = (detail || '').trim();
-  const target = label || det;
+  const normalizedTarget = (label || det)
+    .replace(/^(?:调用工具|调用|执行)\s+/, '')
+    .replace(/^mcp__coveworker__/, 'coveworker/')
+    .trim();
 
-  if (/^(?:调用\s*)?manage_task$/i.test(label) || /^manage_task$/i.test(target)) {
+  if (/^(?:调用\s*)?manage_task$/i.test(label) || /^manage_task$/i.test(normalizedTarget)) {
     return '等待后台命令完成';
   }
   if (/^(?:调用工具\s*)?(?:Read|read_file)$/i.test(label)) return '读取文件';
@@ -82,21 +85,19 @@ function humanizeTraceLabel(rawLabel: string | undefined, detail?: string): stri
     return '编辑文件';
   }
   if (/^(?:调用工具\s*)?(?:Grep|Glob|LS)$/i.test(label)) return '检索代码';
-  if (/^coveworker\/board_read$/i.test(target)) return '读取任务看板';
-  if (/^coveworker\/plan_update$/i.test(target)) return '更新任务清单';
-  if (/^coveworker\/worktree_merge$/i.test(target)) return '合并工作树分支';
-  if (/^coveworker\/worktree_diff$/i.test(target)) return '检查工作树变更';
-  if (/^coveworker\/(?:context_read|context_publish)$/i.test(target)) return '同步任务上下文';
-  if (/^coveworker\/goal_upsert$/i.test(target)) return '更新看板目标';
-  if (/^coveworker\/(?:lead_dispatch|subagent_spawn|subagent_send|role_dispatch)$/i.test(target)) {
-    return '协同专才推进';
+  if (/^coveworker\/board_read$/i.test(normalizedTarget)) return '读取任务看板';
+  if (/^coveworker\/plan_update$/i.test(normalizedTarget)) return '更新任务清单';
+  if (/^coveworker\/worktree_merge$/i.test(normalizedTarget)) return '合并工作树分支';
+  if (/^coveworker\/worktree_cleanup$/i.test(normalizedTarget)) return '清理过期工作树分支';
+  if (/^coveworker\/worktree_diff$/i.test(normalizedTarget)) return '检查工作树变更';
+  if (/^coveworker\/(?:context_read|context_publish)$/i.test(normalizedTarget)) return '同步任务上下文';
+  if (/^coveworker\/goal_upsert$/i.test(normalizedTarget)) return '创建/更新看板任务';
+  if (/^coveworker\/goal_dependency$/i.test(normalizedTarget)) return '编排任务前后置依赖';
+  if (/^coveworker\/(?:lead_dispatch|subagent_spawn|subagent_send|role_dispatch)$/i.test(normalizedTarget)) {
+    return '派发独立分支专才推进';
   }
-  if (/^coveworker\/decision_create$/i.test(target)) return '生成拍板决策卡';
+  if (/^coveworker\/decision_create$/i.test(normalizedTarget)) return '生成拍板决策卡';
   if (/^toolu_[A-Za-z0-9_-]+$/.test(label)) return '工具返回结果';
-  if (label.startsWith('调用 ') || label.startsWith('执行 ')) {
-    const rest = label.replace(/^(?:调用|执行)\s+/, '').trim();
-    if (/^coveworker\//i.test(rest)) return humanizeTraceLabel(rest, detail);
-  }
   return label || '执行步骤';
 }
 
@@ -3817,6 +3818,51 @@ export const ChatWorkspace: React.FC = () => {
                   const msgAttachments = Array.isArray(msg.metadata?.attachments)
                     ? (msg.metadata.attachments as ChatAttachment[])
                     : [];
+                  const decisionConfirmMatch = msg.content
+                    .trim()
+                    .match(
+                      /^【(?:拍板确认|决策卡已拍板)：([^】]+)】([^\n]+)\n(?:decisionId:\s*[^\n]+\n)?(?:选定方案：([^\n]+))?(?:\n补充说明：([\s\S]+))?$/
+                    );
+                  if (decisionConfirmMatch && msgAttachments.length === 0) {
+                    const statusBadge = decisionConfirmMatch[1]?.trim() || '已拍板';
+                    const decisionTopic = decisionConfirmMatch[2]?.trim() || '';
+                    const chosenLabel = decisionConfirmMatch[3]?.trim() || '';
+                    const extraNote = decisionConfirmMatch[4]?.trim() || '';
+                    const isRejected = /驳回|拒绝/.test(statusBadge);
+                    return (
+                      <div key={msg.id} className="flex justify-end">
+                        <div className="max-w-[85%] rounded-2xl bg-[var(--cw-user-bubble)] px-4 py-2.5 text-[13px] leading-relaxed">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                                isRejected
+                                  ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                                  : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              }`}
+                            >
+                              <CheckCircle2 className="h-3 w-3 shrink-0" />
+                              <span>{statusBadge}</span>
+                            </span>
+                            {chosenLabel && (
+                              <span className="font-medium text-[var(--cw-text)]">
+                                {chosenLabel}
+                              </span>
+                            )}
+                          </div>
+                          {decisionTopic && (
+                            <div className="mt-1 text-[11.5px] text-[var(--cw-text-muted)]">
+                              {decisionTopic}
+                            </div>
+                          )}
+                          {extraNote && (
+                            <div className="mt-1.5 border-t border-[var(--cw-border)] pt-1.5 text-[12.5px] whitespace-pre-wrap">
+                              {extraNote}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
                   return (
                     <div key={msg.id} className="flex justify-end">
                       <div className="max-w-[85%] space-y-2 rounded-2xl bg-[var(--cw-user-bubble)] px-4 py-2.5 text-[13.5px] leading-relaxed">
