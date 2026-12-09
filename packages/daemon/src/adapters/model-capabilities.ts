@@ -100,6 +100,9 @@ export function inferModelEffortsForApiOrCli(
     return [];
   }
 
+  if (/^claude-(?:opus|fable)-(?:4-[6789]|[56])/i.test(core)) {
+    return ['low', 'medium', 'high', 'xhigh', 'max'];
+  }
   if (/^claude-(?:opus|fable)-[456]/i.test(core)) {
     return ['low', 'medium', 'high', 'max'];
   }

@@ -331,6 +331,9 @@ function fallbackClientEfforts(eng: EngineConfig, model: string): string[] {
   ) {
     return [];
   }
+  if (/^claude-(?:opus|fable)-(?:4-[6789]|[56])/i.test(core)) {
+    return ['low', 'medium', 'high', 'xhigh', 'max'];
+  }
   if (/^claude-(?:opus|fable)-[456]/i.test(core)) return ['low', 'medium', 'high', 'max'];
   if (/^claude-(?:3-7-sonnet|sonnet-[456])/i.test(core)) return ['low', 'medium', 'high'];
   if (/^gpt-(?:5\.[234]|6)(?!.*(?:mini|nano|chat))/i.test(core)) {
@@ -364,6 +367,7 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [browsingChannelId, setBrowsingChannelId] = useState<string>('');
+  const [hoveredEntryKey, setHoveredEntryKey] = useState<string>('');
   const [favorites, setFavorites] = useState<string[]>(() => loadFavorites());
   const [coords, setCoords] = useState<{
     left: number;
@@ -653,6 +657,7 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
   useEffect(() => {
     if (!open) return;
     setQuery('');
+    setHoveredEntryKey('');
     setBrowsingChannelId(activeEntry?.engineId || channels[0]?.engineId || '');
     updatePosition();
     requestAnimationFrame(() => searchInputRef.current?.focus());
@@ -679,7 +684,49 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
     };
   }, [open]);
 
-  const availableEfforts = activeEntry?.availableEfforts ?? [];
+  const previewEntry = useMemo(() => {
+    const visiblePool = query.trim() ? searchResults : rightPaneItems;
+    if (hoveredEntryKey) {
+      const hovered = visiblePool.find((e) => e.key === hoveredEntryKey);
+      if (hovered) return hovered;
+    }
+    if (!query.trim()) {
+      if (
+        activeEntry &&
+        (activeBrowsingChannelId === '__favorites__'
+          ? visiblePool.some((e) => e.key === activeEntry.key)
+          : activeEntry.engineId === activeBrowsingChannelId)
+      ) {
+        return activeEntry;
+      }
+      if (visiblePool[0]) return visiblePool[0];
+    } else if (visiblePool.length > 0) {
+      if (activeEntry && visiblePool.some((e) => e.key === activeEntry.key)) {
+        return activeEntry;
+      }
+      return visiblePool[0];
+    }
+    return activeEntry;
+  }, [
+    query,
+    searchResults,
+    rightPaneItems,
+    hoveredEntryKey,
+    activeEntry,
+    activeBrowsingChannelId,
+  ]);
+
+  const previewEffectiveEffort = useMemo(() => {
+    if (!previewEntry || previewEntry.availableEfforts.length === 0) {
+      return '';
+    }
+    if (previewEntry.key === activeEntry?.key) {
+      return effectiveEffort;
+    }
+    return clampEffortToAllowed(currentEffort, previewEntry.availableEfforts);
+  }, [previewEntry, activeEntry?.key, effectiveEffort, currentEffort]);
+
+  const availableEfforts = previewEntry?.availableEfforts ?? [];
   const hasConfigurableEffort = availableEfforts.length > 1;
   const useCompactLabels = availableEfforts.length >= 5;
 
@@ -696,8 +743,16 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
   };
 
   const handlePickEffort = (ef: string) => {
-    if (activeEntry?.variantByEffort?.[ef]) {
-      onSelectModel(activeEntry.engineId, activeEntry.variantByEffort[ef], ef);
+    const target = previewEntry || activeEntry;
+    if (!target) return;
+    if (target.key !== activeEntry?.key) {
+      const targetConcreteModel = target.variantByEffort?.[ef] || target.model;
+      onSelectModel(target.engineId, targetConcreteModel, ef);
+      setOpen(false);
+      return;
+    }
+    if (target.variantByEffort?.[ef]) {
+      onSelectModel(target.engineId, target.variantByEffort[ef], ef);
     } else {
       onChangeEffort(ef);
     }
@@ -720,6 +775,7 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
         key={`${keyPrefix}:${entry.key}`}
         role="option"
         aria-selected={isSelected}
+        onMouseEnter={() => setHoveredEntryKey(entry.key)}
         onClick={() => handlePickEntry(entry)}
         className={`group flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition select-none ${
           isSelected
@@ -870,7 +926,10 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
                   {favoriteEntries.length > 0 && (
                     <button
                       type="button"
-                      onClick={() => setBrowsingChannelId('__favorites__')}
+                      onClick={() => {
+                        setBrowsingChannelId('__favorites__');
+                        setHoveredEntryKey('');
+                      }}
                       className={`flex w-full items-center justify-between gap-1.5 rounded-xl px-2.5 py-2 text-left text-[12px] transition ${
                         activeBrowsingChannelId === '__favorites__'
                           ? 'bg-[var(--cw-surface-strong)] font-medium text-[var(--cw-text)] shadow-2xs ring-1 ring-[var(--cw-border)]'
@@ -894,7 +953,10 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
                       <button
                         key={ch.engineId}
                         type="button"
-                        onClick={() => setBrowsingChannelId(ch.engineId)}
+                        onClick={() => {
+                          setBrowsingChannelId(ch.engineId);
+                          setHoveredEntryKey('');
+                        }}
                         className={`flex w-full items-center justify-between gap-1.5 rounded-xl px-2.5 py-2 text-left text-[12px] transition ${
                           isBrowsing
                             ? 'bg-[var(--cw-surface-strong)] font-medium text-[var(--cw-text)] shadow-2xs ring-1 ring-[var(--cw-border)]'
@@ -950,12 +1012,19 @@ export const ModelCascadePicker: React.FC<ModelCascadePickerProps> = ({
             {/* Bottom Full-Width Per-Model Reasoning Effort Bar (auto-hides on models without reasoning tiers) */}
             {hasConfigurableEffort && (
               <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--cw-border)] bg-[var(--cw-card-soft)]/55 px-3.5 py-2">
-                <span className="shrink-0 text-[11px] font-medium text-[var(--cw-text-muted)]">
-                  推理强度
-                </span>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="shrink-0 text-[11px] font-medium text-[var(--cw-text-muted)]">
+                    推理强度
+                  </span>
+                  {previewEntry && previewEntry.key !== activeEntry?.key && (
+                    <span className="max-w-[96px] truncate text-[10.5px] text-[var(--cw-text-faint)]">
+                      · {previewEntry.displayName}
+                    </span>
+                  )}
+                </div>
                 <div className="inline-flex min-w-0 items-center rounded-lg bg-[var(--cw-card-soft)] p-0.5">
                   {availableEfforts.map((ef) => {
-                    const activeEf = effectiveEffort === ef;
+                    const activeEf = previewEffectiveEffort === ef;
                     const meta = EFFORT_META[ef];
                     const label = meta
                       ? useCompactLabels

@@ -128,7 +128,16 @@ export async function runHttpFallback(conn: ResolvedApiConnection, model: string
   const cached = effortOverrides.get(key);
   let effort = cached && cached.expires > Date.now() ? cached.effort : profile.effort;
   const send = () => {
-    const budget = effort === 'low' ? 2048 : effort === 'medium' ? 6144 : effort === 'high' ? 16000 : 24576;
+    const budget =
+      effort === 'low'
+        ? 2048
+        : effort === 'medium'
+          ? 6144
+          : effort === 'high'
+            ? 16000
+            : effort === 'xhigh'
+              ? 24576
+              : 31999;
     const params = anthropic ? {
       system, messages, max_tokens: effort ? Math.max(16384, budget + 8192) : 8192,
       ...(effort ? { thinking: { type: 'enabled', budget_tokens: budget } } : {}),
