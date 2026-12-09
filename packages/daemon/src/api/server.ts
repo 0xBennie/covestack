@@ -1360,6 +1360,7 @@ export function createDaemonRuntime(options: {
     for (const r of runs) {
       if (workerRegistry.cancelRunAnywhere(r.id)) cancelled += 1;
     }
+    db.prepare('UPDATE sessions SET external_session_id = NULL WHERE id = ?').run(req.params.id);
     res.json({ ok: true, cancelled });
   });
 

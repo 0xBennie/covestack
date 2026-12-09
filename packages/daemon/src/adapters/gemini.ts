@@ -626,14 +626,18 @@ export class GeminiAdapter implements CliAdapter {
       options.resumeSessionId &&
       !options.abortSignal?.aborted &&
       !attempt.accumulated &&
-      /(conversation .* not found|session .* not found|context canceled)/i.test(combinedErr)
+      /(conversation .* not found|session .* not found|context canceled|interrupted|already running|conversation is busy)/i.test(combinedErr)
     ) {
       options.onEvent({
         type: 'trace_step',
         kind: 'warning',
-        label: '原对话线程已过期或属于其他引擎，自动开启新对话',
+        label: '原对话线程已过期或曾被中断，自动开启新对话继续',
       });
       attempt = await this.runAttempt(bin, useAgy, options, null);
+    }
+
+    if (options.abortSignal?.aborted && !attempt.accumulated) {
+      throw new Error('Run aborted');
     }
 
     if ((attempt.code !== 0 || attempt.resultError) && !attempt.accumulated) {

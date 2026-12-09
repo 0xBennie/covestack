@@ -1227,12 +1227,17 @@ export class PmoOrchestrator {
     } catch (err) {
       const finishedAt = Date.now();
       const errMsg = err instanceof Error ? err.message : String(err);
-      const isCancelled = /aborted/i.test(errMsg);
+      const isCancelled = /aborted|interrupted/i.test(errMsg);
       this.db
         .prepare(
           `UPDATE task_runs SET status = ?, finished_at = ?, error = ? WHERE id = ?`
         )
         .run(isCancelled ? 'cancelled' : 'failed', finishedAt, errMsg, runId);
+      if (isCancelled && targetSessIdForResume) {
+        this.db
+          .prepare('UPDATE sessions SET external_session_id = NULL WHERE id = ?')
+          .run(targetSessIdForResume);
+      }
 
       if (params.goalId) {
         this.db
@@ -4147,7 +4152,7 @@ export class PmoOrchestrator {
       return { userMessage, assistantMessages, runs };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      if (!/aborted/i.test(errMsg)) {
+      if (!/aborted|interrupted/i.test(errMsg)) {
         this.insertMessage({
           sessionId,
           senderType: 'system',
