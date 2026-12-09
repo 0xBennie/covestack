@@ -11,6 +11,7 @@ import {
   Settings2,
   Sparkles,
 } from 'lucide-react';
+import { api } from './lib/api';
 import { useCoveStore } from './store/useCoveStore';
 import { AmbientBackground } from './components/AmbientBackground';
 import { AuthGateModal } from './components/AuthGateModal';
@@ -296,9 +297,9 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     onClick={() =>
-                      void import('./lib/api').then(({ api }) =>
-                        api.respondCoopApproval(req.requestId, false).then(() => refreshCoopState())
-                      )
+                      void api
+                        .respondCoopApproval(req.requestId, false)
+                        .then(() => refreshCoopState())
                     }
                     className="rounded-lg border border-[var(--cw-border)] px-2.5 py-1 text-[11px] text-[var(--cw-text-muted)] hover:bg-[var(--cw-surface-hover)]"
                   >
@@ -307,9 +308,9 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     onClick={() =>
-                      void import('./lib/api').then(({ api }) =>
-                        api.respondCoopApproval(req.requestId, true).then(() => refreshCoopState())
-                      )
+                      void api
+                        .respondCoopApproval(req.requestId, true)
+                        .then(() => refreshCoopState())
                     }
                     className="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
                   >

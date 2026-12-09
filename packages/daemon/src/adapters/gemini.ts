@@ -620,13 +620,15 @@ export class GeminiAdapter implements CliAdapter {
 
     const useAgy = isAgyBinary(bin);
     let attempt = await this.runAttempt(bin, useAgy, options, options.resumeSessionId);
-    const combinedErr = `${attempt.resultError}\n${attempt.stderrLines.join('\n')}`;
+    let combinedErr = `${attempt.resultError}\n${attempt.stderrLines.join('\n')}`;
 
     if (
       options.resumeSessionId &&
       !options.abortSignal?.aborted &&
       !attempt.accumulated &&
-      /(conversation .* not found|session .* not found|context canceled|interrupted|already running|conversation is busy)/i.test(combinedErr)
+      /(conversation .* not found|session .* not found|requested entity was not found|not_found \(code 404\)|code 404.*not found|invalid conversation|context canceled|interrupted|already running|conversation is busy)/i.test(
+        combinedErr
+      )
     ) {
       options.onEvent({
         type: 'trace_step',
@@ -634,6 +636,23 @@ export class GeminiAdapter implements CliAdapter {
         label: '原对话线程已过期或曾被中断，自动开启新对话继续',
       });
       attempt = await this.runAttempt(bin, useAgy, options, null);
+      combinedErr = `${attempt.resultError}\n${attempt.stderrLines.join('\n')}`;
+    }
+
+    if (
+      !options.abortSignal?.aborted &&
+      !attempt.accumulated &&
+      /eligibility check failed[\s\S]*service unavailable/i.test(combinedErr)
+    ) {
+      options.onEvent({
+        type: 'trace_step',
+        kind: 'warning',
+        label: 'Google 鉴权接口瞬时繁忙 (503)，1.5 秒后自动重试',
+      });
+      await new Promise((r) => setTimeout(r, 1500));
+      if (!options.abortSignal?.aborted) {
+        attempt = await this.runAttempt(bin, useAgy, options, null);
+      }
     }
 
     if (options.abortSignal?.aborted && !attempt.accumulated) {

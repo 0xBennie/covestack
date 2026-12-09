@@ -1,5 +1,7 @@
-import { resolveModelProfile } from './model-capabilities.js';
 import fs from 'node:fs';
+import path from 'node:path';
+import { getDaemonPaths } from '../config.js';
+import { resolveModelProfile } from './model-capabilities.js';
 import {
   detectRateLimitMessage,
   resolveBinary,
@@ -97,6 +99,12 @@ export function buildCodexExecArgs(
   const { effort } = resolveModelProfile(options.engine, model, options.effort);
   if (effort) args.push('-c', 'model_reasoning_effort=' + JSON.stringify(effort));
 
+  if (!isResume) {
+    const uploadsDir = path.join(getDaemonPaths().dataDir, 'uploads');
+    if (fs.existsSync(uploadsDir) && path.resolve(uploadsDir) !== path.resolve(options.cwd)) {
+      args.push('--add-dir', uploadsDir);
+    }
+  }
   if (options.mcpHttpUrl) {
     args.push('-c', `mcp_servers.coveworker.url=${JSON.stringify(options.mcpHttpUrl)}`);
     args.push('-c', 'mcp_servers.coveworker.enabled=true');

@@ -148,6 +148,7 @@ export interface SpawnStreamingOptions {
   cwd: string;
   extraEnv?: Record<string, string>;
   abortSignal?: AbortSignal;
+  idleTimeoutMs?: number;
   onStdoutLine: (line: string) => void;
   onStderrLine?: (line: string) => void;
   onSpawn?: (controls: { terminateGracefully: (delayMs?: number) => void }) => void;
@@ -166,9 +167,31 @@ export function spawnLineBuffered(opts: SpawnStreamingOptions): Promise<number> 
     let stderrBuf = '';
     let gracefulTimer: ReturnType<typeof setTimeout> | null = null;
     let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let timedOutByIdle = false;
     let gracefullyStopped = false;
 
+    const configuredIdleMs =
+      opts.idleTimeoutMs ?? Number(process.env.COVE_CLI_IDLE_TIMEOUT_MS || 360_000);
+
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (!Number.isFinite(configuredIdleMs) || configuredIdleMs <= 0) return;
+      idleTimer = setTimeout(() => {
+        timedOutByIdle = true;
+        if (!child.killed) {
+          child.kill('SIGTERM');
+          forceKillTimer = setTimeout(() => {
+            if (!child.killed) child.kill('SIGKILL');
+          }, 1500);
+        }
+      }, configuredIdleMs);
+      idleTimer.unref?.();
+    };
+    resetIdleTimer();
+
     const flushLines = (chunk: string, isErr: boolean) => {
+      resetIdleTimer();
       if (isErr) {
         stderrBuf += chunk;
         const lines = stderrBuf.split(/\r?\n/);
@@ -224,6 +247,7 @@ export function spawnLineBuffered(opts: SpawnStreamingOptions): Promise<number> 
     }
 
     child.on('error', (err) => {
+      if (idleTimer) clearTimeout(idleTimer);
       if (gracefulTimer) clearTimeout(gracefulTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
       opts.abortSignal?.removeEventListener('abort', onAbort);
@@ -231,11 +255,20 @@ export function spawnLineBuffered(opts: SpawnStreamingOptions): Promise<number> 
     });
 
     child.on('close', (code) => {
+      if (idleTimer) clearTimeout(idleTimer);
       if (gracefulTimer) clearTimeout(gracefulTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
       opts.abortSignal?.removeEventListener('abort', onAbort);
       if (stdoutBuf.trim()) opts.onStdoutLine(stdoutBuf);
       if (stderrBuf.trim()) opts.onStderrLine?.(stderrBuf);
+      if (timedOutByIdle && !gracefullyStopped && !opts.abortSignal?.aborted) {
+        reject(
+          new Error(
+            `模型流式响应超时无输出（已超过 ${Math.round(configuredIdleMs / 60_000) || 6} 分钟），已自动释放卡死进程，请重试或切换其他引擎`
+          )
+        );
+        return;
+      }
       resolve(gracefullyStopped ? 0 : (code ?? 0));
     });
   });

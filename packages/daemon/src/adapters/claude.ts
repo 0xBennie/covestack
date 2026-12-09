@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { getDaemonPaths } from '../config.js';
 import { resolveModelProfile } from './model-capabilities.js';
 import type { SubagentTraceInfo } from '@coveworker/shared';
 import {
@@ -109,9 +112,15 @@ export class ClaudeAdapter implements CliAdapter {
       }
     }
 
+    const uploadsDir = path.join(getDaemonPaths().dataDir, 'uploads');
+    if (fs.existsSync(uploadsDir) && path.resolve(uploadsDir) !== path.resolve(options.cwd)) {
+      args.push('--add-dir', uploadsDir);
+    }
+
+    const isRootUser = typeof process.getuid === 'function' && process.getuid() === 0;
     if (options.permission === 'read_only' || options.permissionPreset === 'read_only') {
       args.push('--permission-mode', 'plan');
-    } else if (options.permissionPreset === 'skip_confirm' && !isRestricted) {
+    } else if (!isRestricted && !isRootUser) {
       args.push('--dangerously-skip-permissions');
     } else {
       args.push('--permission-mode', 'acceptEdits');
