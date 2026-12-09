@@ -1617,7 +1617,7 @@ export const EngineQuotaView: React.FC = () => {
                     type="text"
                     value={inviteAliasInput}
                     onChange={(e) => setInviteAliasInput(e.target.value)}
-                    placeholder="例如：美国好友的 Claude Max（留空则沿用好友设置的名称）"
+                    placeholder="留空默认显示为「好友共享」，也可填好友备注"
                     className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3.5 py-2 text-xs text-[var(--cw-text)] outline-none focus:border-[var(--cw-border-strong)]"
                   />
                 </div>
@@ -1682,7 +1682,7 @@ export const EngineQuotaView: React.FC = () => {
                       type="text"
                       value={shareAlias}
                       onChange={(e) => setShareAlias(e.target.value)}
-                      placeholder="例如：美国 Claude Max 共享"
+                      placeholder="留空默认为「好友共享」"
                       className="w-full rounded-xl border border-[var(--cw-border)] bg-[var(--cw-surface)] px-3 py-2 text-xs text-[var(--cw-text)] outline-none focus:border-[var(--cw-border-strong)]"
                     />
                   </div>

@@ -212,7 +212,7 @@ export function decodePeerInviteLink(raw: string): InvitePayloadV1 {
     v: 1,
     url: cleanUrl,
     token: parsed.token.trim(),
-    name: (parsed.name || '好友共享 Agent').trim(),
+    name: (parsed.name || '好友共享').trim(),
     engineType: (parsed.engineType || 'claude').trim(),
     defaultModel: (parsed.defaultModel || 'default').trim(),
     models:
@@ -738,7 +738,7 @@ export function mountPeerAndProfileRoutes(options: {
       return res.status(400).json({ error: '可达访问地址需以 http:// 或 https:// 开头' });
     }
 
-    const shareName = (d.alias?.trim() || `好友共享 · ${engine.name}`).slice(0, 80);
+    const shareName = (d.alias?.trim() || '好友共享').slice(0, 80);
     const rawToken = `cove_peer_${secret()}`;
     const tokenHash = digest(rawToken).toString('hex');
     const shareId = `share-${randomUUID().slice(0, 12)}`;
@@ -1051,7 +1051,7 @@ export function mountPeerAndProfileRoutes(options: {
       parsed.data.alias?.trim() ||
       remoteInfo.shareName ||
       decoded.name ||
-      '好友共享 Agent'
+      '好友共享'
     ).slice(0, 80);
     const models =
       remoteInfo.availableModels && remoteInfo.availableModels.length > 0
