@@ -1738,7 +1738,6 @@ export const ChatWorkspace: React.FC = () => {
                     options={roles.map((r) => ({
                       value: r.id,
                       label: r.name,
-                      subLabel: r.title,
                       icon: (
                         <MascotAvatar
                           avatarKey={r.avatarKey}
@@ -1746,7 +1745,6 @@ export const ChatWorkspace: React.FC = () => {
                           size={16}
                         />
                       ),
-                      badge: r.permission === 'read_only' ? '只读' : undefined,
                     }))}
                   />
                 )}
@@ -1774,16 +1772,6 @@ export const ChatWorkspace: React.FC = () => {
                       ),
                     ];
                     const multiEngine = candidateEngines.length > 1;
-                    const modelCounts = new Map<string, number>();
-                    for (const eng of candidateEngines) {
-                      const ms =
-                        eng.availableModels.length > 0
-                          ? eng.availableModels
-                          : [eng.defaultModel || 'default'];
-                      for (const m of ms) {
-                        modelCounts.set(m, (modelCounts.get(m) || 0) + 1);
-                      }
-                    }
                     const modelOptions =
                       candidateEngines.length > 0
                         ? candidateEngines.flatMap((eng) => {
@@ -1797,34 +1785,21 @@ export const ChatWorkspace: React.FC = () => {
                               name: eng.name,
                               baseUrl: eng.envVars?.COVE_API_BASE_URL || eng.binaryPath,
                             });
-                            const isPeer = eng.envVars?.COVE_PEER_AGENT === '1';
-                            const isProfile = Boolean(eng.envVars?.COVE_PROFILE_DIR);
-                            const sourceTag = isPeer
-                              ? '好友共享'
-                              : eng.type === 'api'
-                                ? '直连 API'
-                                : isProfile
-                                  ? '订阅分身'
-                                  : '本机订阅';
-                            return models.map((m) => {
-                              const isRoleDefault =
-                                eng.id === activeRole?.primaryEngineId &&
-                                m === activeRole?.primaryModel;
-                              const duplicateModel = (modelCounts.get(m) || 0) > 1;
-                              return {
-                                value: `${eng.id}::${m}`,
-                                label: duplicateModel ? `${m} · ${eng.name}` : m,
-                                subLabel: multiEngine ? `${eng.name} · ${sourceTag}` : undefined,
-                                badge: isRoleDefault ? '默认' : isPeer ? '好友' : undefined,
-                                icon: (
-                                  <EngineBrandIcon
-                                    vendor={vendor}
-                                    size={14}
-                                    className="text-[var(--cw-text)]"
-                                  />
-                                ),
-                              };
-                            });
+                            const cleanGroupTitle = eng.name
+                              .replace(/\s*\([^)]*\)\s*$/, '')
+                              .trim();
+                            return models.map((m) => ({
+                              value: `${eng.id}::${m}`,
+                              label: m,
+                              group: multiEngine ? cleanGroupTitle : undefined,
+                              icon: (
+                                <EngineBrandIcon
+                                  vendor={vendor}
+                                  size={14}
+                                  className="text-[var(--cw-text)]"
+                                />
+                              ),
+                            }));
                           })
                         : [
                             {
@@ -1838,7 +1813,7 @@ export const ChatWorkspace: React.FC = () => {
                         size="sm"
                         variant="ghost"
                         placement="top"
-                        menuMinWidth={248}
+                        menuMinWidth={216}
                         ariaLabel="按轮次自由切换引擎与模型"
                         value={`${currentEngId}::${currentModel}`}
                         onChange={(compositeVal) => {
